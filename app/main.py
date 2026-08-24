@@ -4953,6 +4953,11 @@ async def control_page(
     )
     slad_lbl    = "Stop" if slad_enabled else "Start"
     slad_cls    = "br2" if slad_enabled else "bg2"
+    goldm_enabled = state.is_goldm_hedge_enabled(settings.GOLDM_HEDGE_ENABLED)
+    goldm_pill   = "pg" if goldm_enabled else "pr"
+    goldm_label  = "RUNNING" if goldm_enabled else "STOPPED"
+    goldm_lbl    = "Stop" if goldm_enabled else "Start"
+    goldm_cls    = "br2" if goldm_enabled else "bg2"
     # Job subtitles quote live trigger values, not .env — otherwise a retuned
     # engine would keep advertising the default it no longer uses.
     from app import hedge_tunables as _ht
@@ -5352,6 +5357,10 @@ async def control_page(
         + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:03) &middot; SELL 1 lot new-ATM PE(up)/CE(down) on ±₹{settings.SILVERM_LADDER_TRIGGER_INR:.0f}/kg &middot; skew skip {settings.SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG:g}kg &middot; active: {settings.SILVERM_LADDER_ACTIVE_DATE or 'unset (never fires)'}</span></div>"
         + "<form method='post' action='/control/silverm-ladder/toggle' style='margin:0'>"
         + f"<button class='btn {slad_cls}' type='submit'>{slad_lbl}</button></form></div>"
+        + f"<div class='mdr'><div class='mdl'>GOLDM Delta Hedge&ensp;<span class='pill {goldm_pill}'>{goldm_label}</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 5 min (:45) &middot; BUY/SELL FUT on ±₹{settings.GOLDM_HEDGE_TRIGGER_INR:.0f}/10g F move &middot; min |δ| {settings.GOLDM_HEDGE_MIN_DELTA_UNITS:g}</span></div>"
+        + "<form method='post' action='/control/goldm-hedge/toggle' style='margin:0'>"
+        + f"<button class='btn {goldm_cls}' type='submit'>{goldm_lbl}</button></form></div>"
         + f"<div class='mdr'><div class='mdl'>Straddle Defense&ensp;<span class='pill {'pg' if sd_enabled else 'pr'}'>{'RUNNING' if sd_enabled else 'STOPPED'}</span>"
         + f"<span class='pill {'pa' if sd_mode != 'ALERT' else 'pm'}'>{sd_mode}</span>"
         + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;1-min monitor &middot; drawdown+IV trigger &middot; wing hedging</span></div>"
@@ -5789,6 +5798,30 @@ async def toggle_silverm_ladder(
         )
     except Exception as exc:
         log.warning("SILVERM ladder toggle: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/goldm-hedge/toggle")
+async def toggle_goldm_hedge(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Start/stop the GOLDM F-move-triggered FUT delta hedge.
+
+    Fires on front-month FUT movement from the last hedge fill, rebalances
+    delta by BUYing or SELLing GOLDM FUT (each lot = ±10 units of δ, exact).
+    """
+    from app.commodity_agents.notify import send_telegram
+
+    new_val = state.toggle_goldm_hedge_enabled(settings.GOLDM_HEDGE_ENABLED)
+    log.warning("GOLDM hedge toggled to %s via /control", new_val)
+    try:
+        send_telegram(
+            settings,
+            f"⚡ GOLDM Delta Hedge {'STARTED' if new_val else 'STOPPED'} via /control",
+        )
+    except Exception as exc:
+        log.warning("GOLDM hedge toggle: telegram notify failed: %s", exc)
     return Response(status_code=302, headers={"Location": "/control"})
 
 
