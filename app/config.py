@@ -565,16 +565,25 @@ class Settings(BaseSettings):
 
     # ── GOLDM delta hedge (MCX, 5-min cadence, price-movement triggered) ─────
     # Fires when F moves ±GOLDM_HEDGE_TRIGGER_INR from last hedge checkpoint.
-    # Rebalances via GOLDM front-month FUT (each lot = ±10 δ units, cleanest
-    # correction — no gamma/theta/vega side-effects). Skips if |δ| < min after
-    # F move (would overshoot with fractional lot).
+    # Rebalances by SELLing options at the new ATM (or nearest OTM within
+    # ±3 strikes if ATM fails liquidity/premium checks): δ>0 → sell CE,
+    # δ<0 → sell PE. Uses the option-expiry sampled from the open book.
+    # Adds short γ but collects premium. Trigger default 500 (was 300; user
+    # asked for wider band after early-day whipsaws).
     GOLDM_HEDGE_ENABLED: bool = False
-    GOLDM_HEDGE_TRIGGER_INR: float = 300.0
+    GOLDM_HEDGE_TRIGGER_INR: float = 500.0
     GOLDM_HEDGE_MIN_DELTA_UNITS: float = 5.0
     GOLDM_HEDGE_FREEZE_BEFORE_MIN: int = 30
     GOLDM_HEDGE_MAX_LOTS_PER_TICK: int = 5
     GOLDM_HEDGE_MAX_HEDGES_PER_DAY: int = 20
     GOLDM_HEDGE_STATE_PATH: str = "data/goldm_hedge_state.json"
+    # Option-sell filters: ATM tried first, then walk outward up to N strikes
+    # OTM (each step = 1 strike-interval, typically ₹1000 for GOLDM).
+    GOLDM_HEDGE_OPT_STRIKE_STEPS: int = 3
+    GOLDM_HEDGE_OPT_MIN_PREMIUM_PER_UNIT: float = 100.0  # ₹/10g; skip if below
+    GOLDM_HEDGE_OPT_MIN_OI: int = 200
+    # If option-expiry T falls below this, skip (premium too dust). In years.
+    GOLDM_HEDGE_OPT_MIN_T_YEARS: float = 4.0 / (365.25 * 24)  # 4 hours
 
     # ── Order-flow recorder (footprint from the live tick stream) ────────────
     # Rides the OrderWatcher WebSocket — no REST quota, no second connection.

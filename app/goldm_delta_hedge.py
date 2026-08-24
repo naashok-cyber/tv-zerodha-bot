@@ -293,9 +293,10 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             _LOG_PREFIX, trigger, move, F_checkpoint, total_delta,
         )
 
-        # ── Solve hedge lots ─────────────────────────────────────────────────
-        # Each FUT lot = 1 δ/unit × lot_units = 10 δ units for GOLDM.
-        # Target: |δ_after| minimized. lots = round(|δ| / 10), direction opposite.
+        # ── Solve hedge (SELL options at new ATM, ±steps OTM as fallback) ───
+        # Each SELL-option lot contributes ~-Δ×lot_units to book δ. Sell CE
+        # when book δ>0 (adds -δ), PE when book δ<0 (adds +δ). Lots solved
+        # dynamically from the chosen option's delta.
         min_delta = float(tun["min_delta_units"])
         if abs(total_delta) < min_delta:
             log.info(
@@ -307,58 +308,179 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             _save_state(settings, hedge_state)
             return
 
-        lots = round(abs(total_delta) / lot_units)
-        if lots <= 0:
-            log.info("%s [SKIP] solved 0 lots — advancing checkpoint", _LOG_PREFIX)
+        # Sample option expiry from open book. If book is FUT-only (no options),
+        # we can't sell options — skip with alert.
+        if not goldm_opts:
+            log.warning(
+                "%s book has no open options (FUT-only) — cannot sell options for hedge. "
+                "Advancing checkpoint without ordering.",
+                _LOG_PREFIX,
+            )
             hedge_state["F_checkpoint"] = F_now
             _save_state(settings, hedge_state)
             return
+        first_opt_inst = (
+            session.query(Instrument)
+            .filter_by(tradingsymbol=goldm_opts[0]["tradingsymbol"])
+            .first()
+        )
+        if first_opt_inst is None or first_opt_inst.expiry is None:
+            log.warning("%s can't resolve sampled option expiry — skipping", _LOG_PREFIX)
+            return
+        opt_expiry = first_opt_inst.expiry
+        opt_expiry_dt = datetime.combine(opt_expiry, dtime(close_h, close_m), tzinfo=IST)
+        T_opt = (opt_expiry_dt - now).total_seconds() / 31_557_600.0
+        min_T = float(getattr(settings, "GOLDM_HEDGE_OPT_MIN_T_YEARS", 4.0 / (365.25 * 24)))
+        if T_opt <= min_T:
+            log.warning(
+                "%s option expiry too close (T=%.4fy ≤ %.4fy) — premium is dust; "
+                "advancing checkpoint without hedging. Roll options to gain hedge capacity.",
+                _LOG_PREFIX, T_opt, min_T,
+            )
+            hedge_state["F_checkpoint"] = F_now
+            _save_state(settings, hedge_state)
+            _telegram(
+                settings,
+                f"<b>[GOLDM hedge · SKIPPED]</b> option expiry too close "
+                f"(T={T_opt*365.25*24:.1f}h left). Roll options.\n"
+                f"F: {F_checkpoint:.0f} → {F_now:.0f} ({move:+.0f}) | δ: {total_delta:+.1f}",
+            )
+            return
+
+        # Pick side + candidate strikes. ATM first, then walk outward on the
+        # OTM side (CE upward, PE downward) up to OPT_STRIKE_STEPS.
+        opt_type = "CE" if total_delta > 0 else "PE"
+        strike_steps = int(getattr(settings, "GOLDM_HEDGE_OPT_STRIKE_STEPS", 3))
+        min_prem = float(getattr(settings, "GOLDM_HEDGE_OPT_MIN_PREMIUM_PER_UNIT", 100.0))
+        min_oi = int(getattr(settings, "GOLDM_HEDGE_OPT_MIN_OI", 200))
+        # Strike interval — round(F)/1000 for GOLDM (₹1000 per strike step).
+        strike_step_size = 1000
+        atm_strike = int(round(F_now / strike_step_size) * strike_step_size)
+        if opt_type == "CE":
+            candidates = [atm_strike + i * strike_step_size for i in range(strike_steps + 1)]
+        else:
+            candidates = [atm_strike - i * strike_step_size for i in range(strike_steps + 1)]
+
+        picked_inst = None
+        picked_ltp = 0.0
+        picked_delta = 0.0
+        picked_oi = 0
+        for K in candidates:
+            cand_inst = (
+                session.query(Instrument)
+                .filter(
+                    Instrument.name == _UNDERLYING,
+                    Instrument.instrument_type == opt_type,
+                    Instrument.exchange == _EXCHANGE,
+                    Instrument.expiry == opt_expiry,
+                    Instrument.strike == K,
+                )
+                .first()
+            )
+            if cand_inst is None:
+                log.debug("%s no %s@%d for expiry %s", _LOG_PREFIX, opt_type, K, opt_expiry)
+                continue
+            cand_full = f"{_EXCHANGE}:{cand_inst.tradingsymbol}"
+            try:
+                q = throttled_quote_call(kite.quote, [cand_full]).get(cand_full) or {}
+            except Exception as exc:
+                log.warning("%s quote %s failed: %s", _LOG_PREFIX, cand_inst.tradingsymbol, exc)
+                continue
+            cand_ltp = float(q.get("last_price") or 0)
+            cand_oi = int(q.get("oi") or 0)
+            if cand_ltp < min_prem:
+                log.debug("%s skip %s: ltp %.1f < %.1f min", _LOG_PREFIX,
+                          cand_inst.tradingsymbol, cand_ltp, min_prem)
+                continue
+            if cand_oi < min_oi:
+                log.debug("%s skip %s: OI %d < %d min", _LOG_PREFIX,
+                          cand_inst.tradingsymbol, cand_oi, min_oi)
+                continue
+            cand_res = compute_delta(cand_inst, cand_ltp, F_now, T_opt)
+            if cand_res.delta is None or abs(cand_res.delta) < 0.05:
+                log.debug("%s skip %s: δ unusable", _LOG_PREFIX, cand_inst.tradingsymbol)
+                continue
+            picked_inst = cand_inst
+            picked_ltp = cand_ltp
+            picked_delta = cand_res.delta
+            picked_oi = cand_oi
+            log.info("%s wing PICKED: %s ltp=%.1f OI=%d δ=%+.3f",
+                     _LOG_PREFIX, cand_inst.tradingsymbol, cand_ltp, cand_oi, cand_res.delta)
+            break
+
+        if picked_inst is None:
+            log.warning(
+                "%s no usable %s strike in ATM+%d range — checkpoint NOT advanced",
+                _LOG_PREFIX, opt_type, strike_steps,
+            )
+            _telegram(
+                settings,
+                f"<b>[GOLDM hedge · NO WING]</b> no {opt_type} strike passed filters\n"
+                f"F: {F_checkpoint:.0f} → {F_now:.0f} ({move:+.0f}) | δ: {total_delta:+.1f}\n"
+                f"tried ATM {atm_strike} and {strike_steps} OTM steps.",
+            )
+            return
+
+        # Solve lots: SELL 1 lot removes (delta * lot_units) of δ from the book.
+        # Sign check: SELL adds -sign(delta) contribution.
+        delta_per_lot = -picked_delta * lot_units  # δ removed per SELL lot (signed)
+        # Need to add opposite of total_delta. Lots ≈ total_delta / delta_per_lot.
+        # If delta_per_lot direction is wrong, abort (shouldn't happen per side rules).
+        if delta_per_lot * total_delta >= 0:
+            log.error(
+                "%s direction mismatch: total_delta=%+.2f delta_per_lot=%+.2f — aborting",
+                _LOG_PREFIX, total_delta, delta_per_lot,
+            )
+            return
+        raw_lots = abs(total_delta) / abs(delta_per_lot)
+        lots = max(1, round(raw_lots))
         max_lots = int(tun["max_lots_per_tick"])
         lots = min(lots, max_lots)
+        added_delta = lots * delta_per_lot
+        expected_after = total_delta + added_delta
 
-        side = "SELL" if total_delta > 0 else "BUY"
-        expected_added = (-lots if side == "SELL" else lots) * lot_units  # in δ units
-        expected_after = total_delta + expected_added
+        credit_per_lot = picked_ltp * lot_units
+        total_credit = credit_per_lot * lots
 
         log.info(
-            "%s HEDGE PLAN: %s %d lot %s (adds %+d δ → proj δ=%+.1f)",
-            _LOG_PREFIX, side, lots, fut_inst.tradingsymbol, expected_added, expected_after,
+            "%s HEDGE PLAN: SELL %d lot %s (δ/lot=%+.2f, adds %+.1f → proj δ=%+.1f) | credit ≈ ₹%,.0f",
+            _LOG_PREFIX, lots, picked_inst.tradingsymbol, delta_per_lot, added_delta,
+            expected_after, total_credit,
         )
 
         if settings.DRY_RUN:
             log.info("%s DRY_RUN — order not placed", _LOG_PREFIX)
             _telegram(
                 settings,
-                f"<b>[GOLDM hedge · DRY]</b> would {side} {lots} lot {fut_inst.tradingsymbol}\n"
-                f"F moved: {F_checkpoint:.0f} → {F_now:.0f} ({move:+.0f})\n"
-                f"net δ before: {total_delta:+.1f}\n"
-                f"est δ after: {expected_after:+.1f}",
+                f"<b>[GOLDM hedge · DRY]</b> would SELL {lots} lot {picked_inst.tradingsymbol}\n"
+                f"F: {F_checkpoint:.0f} → {F_now:.0f} ({move:+.0f})\n"
+                f"δ before: {total_delta:+.1f} → est after: {expected_after:+.1f}\n"
+                f"credit ≈ ₹{total_credit:,.0f}",
             )
             return
 
         from app.delta_hedge import _limit_then_market
-        oid, mode = _limit_then_market(kite, fut_inst, side, lots, settings)
+        qty = lots * picked_inst.lot_size  # MCX opt lot_size=1, so qty=lots
+        oid, mode = _limit_then_market(kite, picked_inst, "SELL", qty, settings)
 
         if oid is None:
             log.error("%s hedge failed (mode=%s) — checkpoint NOT advanced", _LOG_PREFIX, mode)
             _telegram(
                 settings,
                 f"<b>[GOLDM hedge · FAILED]</b>\n"
-                f"F moved: {F_checkpoint:.0f} → {F_now:.0f} ({move:+.0f})\n"
+                f"F: {F_checkpoint:.0f} → {F_now:.0f} ({move:+.0f})\n"
                 f"net δ: {total_delta:+.1f} | mode: {mode}\n"
-                f"Wanted: {side} {lots} lot {fut_inst.tradingsymbol}. Manual attention.",
+                f"Wanted: SELL {lots} lot {picked_inst.tradingsymbol}. Manual attention.",
             )
             return
 
-        # Bookkeeping: update Position row for the FUT if it exists so EOD
-        # squareoff closes full broker qty. If not, this is a new FUT position
-        # that squareoff (which reads from kite.positions) still handles fine.
+        # Mirror to Position table so EOD squareoff closes the new short.
         pos = (
             session.query(Position)
             .join(Order, Position.order_id == Order.id)
             .outerjoin(ClosedTrade, Position.id == ClosedTrade.position_id)
             .filter(
-                Position.tradingsymbol == fut_inst.tradingsymbol,
+                Position.tradingsymbol == picked_inst.tradingsymbol,
                 Position.exchange == _EXCHANGE,
                 ClosedTrade.id == None,  # noqa: E711
                 Order.dry_run == False,  # noqa: E712
@@ -367,21 +489,18 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         )
         if pos is not None:
             old_qty = pos.quantity
-            signed_qty = lots if side == "BUY" else -lots
-            pos.quantity = old_qty + signed_qty
+            pos.quantity = old_qty - qty  # SELL is negative
             pos.last_updated_at = now
             session.commit()
-            log.info(
-                "%s Position.id=%d qty %d→%d (hedge %s %d)",
-                _LOG_PREFIX, pos.id, old_qty, pos.quantity, side, lots,
-            )
+            log.info("%s Position.id=%d qty %d→%d (SELL %d)",
+                     _LOG_PREFIX, pos.id, old_qty, pos.quantity, qty)
         else:
             log.warning(
                 "%s no open Position row for %s — squareoff will still close it via kite.positions",
-                _LOG_PREFIX, fut_inst.tradingsymbol,
+                _LOG_PREFIX, picked_inst.tradingsymbol,
             )
 
-        # Advance checkpoint to current F, log the fire, save state
+        # Advance checkpoint, save state
         hedge_state["F_checkpoint"] = F_now
         hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
         hedge_state["last_hedge_at"] = now.isoformat()
@@ -389,10 +508,9 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         _telegram(
             settings,
-            f"<b>[GOLDM hedge]</b> {side} {lots} lot {fut_inst.tradingsymbol} ({mode})\n"
-            f"F moved: {F_checkpoint:.0f} → {F_now:.0f} ({move:+.0f})\n"
-            f"net δ before: {total_delta:+.1f}\n"
-            f"net δ after (est): {expected_after:+.1f}\n"
-            f"hedge #{hedge_state['hedges_today']} today | order_id: {oid}\n"
+            f"<b>[GOLDM hedge]</b> SELL {lots} lot {picked_inst.tradingsymbol} ({mode})\n"
+            f"F: {F_checkpoint:.0f} → {F_now:.0f} ({move:+.0f}) | credit ≈ ₹{total_credit:,.0f}\n"
+            f"δ before: {total_delta:+.1f} → est after: {expected_after:+.1f}\n"
+            f"hedge #{hedge_state['hedges_today']} today | oid: {oid}\n"
             f"new checkpoint: {F_now:.0f}",
         )
