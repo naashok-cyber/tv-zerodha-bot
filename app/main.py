@@ -4940,6 +4940,19 @@ async def control_page(
     silverm_label   = "RUNNING" if silverm_enabled else "STOPPED"
     silverm_lbl     = "Stop"    if silverm_enabled else "Start"
     silverm_cls     = "br2"     if silverm_enabled else "bg2"
+    slad_enabled = state.is_silverm_ladder_enabled(settings.SILVERM_LADDER_ENABLED)
+    # Ladder is "armed" only when today matches ACTIVE_DATE; UI shows this so
+    # users see at a glance whether tonight's expiry ladder will actually fire.
+    from datetime import datetime as _dt
+    _today_s = _dt.now(IST).date().isoformat()
+    slad_armed = slad_enabled and settings.SILVERM_LADDER_ACTIVE_DATE == _today_s
+    slad_pill   = "pg" if slad_armed else ("pm" if slad_enabled else "pr")
+    slad_label  = (
+        "ARMED" if slad_armed
+        else ("ENABLED — not today" if slad_enabled else "STOPPED")
+    )
+    slad_lbl    = "Stop" if slad_enabled else "Start"
+    slad_cls    = "br2" if slad_enabled else "bg2"
     # Job subtitles quote live trigger values, not .env — otherwise a retuned
     # engine would keep advertising the default it no longer uses.
     from app import hedge_tunables as _ht
@@ -5335,6 +5348,10 @@ async def control_page(
         + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:30) &middot; BUY OTM wing on ±₹{silverm_tun['trigger_inr']:.0f}/kg F move &middot; residual ≤ {silverm_tun['max_residual_kg']:g}kg</span></div>"
         + "<form method='post' action='/control/silverm-hedge/toggle' style='margin:0'>"
         + f"<button class='btn {silverm_cls}' type='submit'>{silverm_lbl}</button></form></div>"
+        + f"<div class='mdr'><div class='mdl'>SILVERM Expiry Ladder&ensp;<span class='pill {slad_pill}'>{slad_label}</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:03) &middot; SELL 1 lot new-ATM PE(up)/CE(down) on ±₹{settings.SILVERM_LADDER_TRIGGER_INR:.0f}/kg &middot; skew skip {settings.SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG:g}kg &middot; active: {settings.SILVERM_LADDER_ACTIVE_DATE or 'unset (never fires)'}</span></div>"
+        + "<form method='post' action='/control/silverm-ladder/toggle' style='margin:0'>"
+        + f"<button class='btn {slad_cls}' type='submit'>{slad_lbl}</button></form></div>"
         + f"<div class='mdr'><div class='mdl'>Straddle Defense&ensp;<span class='pill {'pg' if sd_enabled else 'pr'}'>{'RUNNING' if sd_enabled else 'STOPPED'}</span>"
         + f"<span class='pill {'pa' if sd_mode != 'ALERT' else 'pm'}'>{sd_mode}</span>"
         + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;1-min monitor &middot; drawdown+IV trigger &middot; wing hedging</span></div>"
@@ -5746,6 +5763,32 @@ async def toggle_silverm_hedge(
         )
     except Exception as exc:
         log.warning("SILVERM hedge toggle: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/silverm-ladder/toggle")
+async def toggle_silverm_ladder(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Start/stop the SILVERM EXPIRY-DAY ladder (SELL-ATM-opposite fallback).
+
+    Fires only when today matches SILVERM_LADDER_ACTIVE_DATE (empty = never).
+    On each ±TRIGGER move, SELLs 1 lot new-ATM PE (up) or CE (down). Companion
+    to the main SILVERM hedger which no-ops on expiry day.
+    """
+    from app.commodity_agents.notify import send_telegram
+
+    new_val = state.toggle_silverm_ladder_enabled(settings.SILVERM_LADDER_ENABLED)
+    log.warning("SILVERM ladder toggled to %s via /control", new_val)
+    try:
+        send_telegram(
+            settings,
+            f"⚡ SILVERM Expiry Ladder {'STARTED' if new_val else 'STOPPED'} via /control "
+            f"(active_date={settings.SILVERM_LADDER_ACTIVE_DATE or 'UNSET'})",
+        )
+    except Exception as exc:
+        log.warning("SILVERM ladder toggle: telegram notify failed: %s", exc)
     return Response(status_code=302, headers={"Location": "/control"})
 
 

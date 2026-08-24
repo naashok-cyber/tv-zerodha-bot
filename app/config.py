@@ -431,6 +431,23 @@ class Settings(BaseSettings):
     SILVERM_HEDGE_MAX_HEDGES_PER_DAY: int = 15
     SILVERM_HEDGE_STATE_PATH: str = "data/silverm_hedge_state.json"
 
+    # ── SILVERM EXPIRY-DAY ladder (SELL ATM opposite side; expiry-only) ──────
+    # Fallback for the main SILVERM_HEDGE_* which no-ops when T ≤ 24h because
+    # buying wings is worthless at expiry. This job SELLS 1 lot at the new ATM
+    # on the OTM side per ±TRIGGER move — a "sell into strength" ladder that
+    # collects premium as F trends. Explicitly gated to a single ACTIVE_DATE
+    # (empty string = never fires) so it cannot silently re-arm on future
+    # expiries — user must set the date each time.
+    SILVERM_LADDER_ENABLED: bool = False
+    SILVERM_LADDER_ACTIVE_DATE: str = ""         # YYYY-MM-DD; empty = never fires
+    SILVERM_LADDER_TRIGGER_INR: float = 1500.0   # ₹/kg move from anchor
+    SILVERM_LADDER_MIN_PREMIUM_PER_KG: float = 500.0  # skip if new-ATM premium below
+    SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG: float = 8.0  # alert-only if |book δ| > this
+    SILVERM_LADDER_COOLDOWN_MIN: int = 15
+    SILVERM_LADDER_MAX_HEDGES_PER_DAY: int = 3
+    SILVERM_LADDER_FREEZE_BEFORE_MIN: int = 30   # no fires in last N min before squareoff
+    SILVERM_LADDER_STATE_PATH: str = "data/silverm_ladder_state.json"
+
     # ── NATURALGAS half-exit (profit-lock; piggybacks on delta-hedge cron) ────
     # Default True here (instead of in .env) so the running container picks it
     # up via a docker compose restart, without needing a recreate. Re-rebuilds

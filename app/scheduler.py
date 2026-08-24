@@ -854,6 +854,37 @@ def make_scheduler(
             settings.SILVERM_HEDGE_ENABLED,
         )
 
+        # SILVERM EXPIRY-DAY ladder — companion to silverm_hedge which no-ops
+        # when T ≤ 24h. This SELLs 1 lot new-ATM opposite-side per ±TRIGGER
+        # move. Hard-gated to a single SILVERM_LADDER_ACTIVE_DATE (empty =
+        # never fires) so it cannot silently re-arm on future expiries.
+        # second=3 keeps it clear of all round-5 cron slots (5..55).
+        from app.silverm_expiry_ladder import run_silverm_ladder_job
+        scheduler.add_job(
+            run_silverm_ladder_job,
+            trigger="cron",
+            day_of_week="mon-fri",
+            hour="9-23",
+            minute="*",
+            second=3,
+            kwargs={"settings": settings, "session_factory": session_factory},
+            id="silverm_ladder",
+            misfire_grace_time=30,
+            max_instances=1,
+        )
+        log.info(
+            "[scheduler] SILVERM ladder cron: every 1 min IST, Mon-Fri 09-23 "
+            "(trigger=±₹%.0f/kg, min_premium=₹%.0f, skew_cap=%.1fkg, "
+            "cooldown=%dm, daily_cap=%d, active_date=%r, enabled=%s)",
+            settings.SILVERM_LADDER_TRIGGER_INR,
+            settings.SILVERM_LADDER_MIN_PREMIUM_PER_KG,
+            settings.SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG,
+            settings.SILVERM_LADDER_COOLDOWN_MIN,
+            settings.SILVERM_LADDER_MAX_HEDGES_PER_DAY,
+            settings.SILVERM_LADDER_ACTIVE_DATE,
+            settings.SILVERM_LADDER_ENABLED,
+        )
+
     if settings.SCHEDULED_STRADDLE_ENABLED and session_factory is not None:
         from app.scheduled_straddle import run_scheduled_straddle, squareoff_scheduled_straddles
 
