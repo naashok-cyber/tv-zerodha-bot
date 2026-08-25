@@ -222,6 +222,23 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             log.info("%s daily cap %d reached — holding", _LOG_PREFIX, daily_cap)
             return
 
+        # Cooldown between fires — prevents rapid-fire on a fast tape (now that
+        # the cron ticks every minute instead of every 5 minutes, back-to-back
+        # fires within the same trend leg would over-hedge).
+        cooldown_min = int(tun.get("cooldown_min",
+                                    getattr(settings, "GOLDM_HEDGE_COOLDOWN_MIN", 2)))
+        last_hedge_at = hedge_state.get("last_hedge_at")
+        if cooldown_min > 0 and last_hedge_at:
+            try:
+                since = (now - datetime.fromisoformat(last_hedge_at)).total_seconds() / 60.0
+                if since < cooldown_min:
+                    log.info("%s [COOLDOWN] last hedge %.1f min ago (< %d) — holding",
+                             _LOG_PREFIX, since, cooldown_min)
+                    return
+            except (ValueError, TypeError):
+                log.warning("%s [COOLDOWN] unparseable last_hedge_at=%r",
+                            _LOG_PREFIX, last_hedge_at)
+
         # Movement check
         move = F_now - F_checkpoint
         trigger = float(tun["trigger_inr"])

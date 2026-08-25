@@ -5358,7 +5358,7 @@ async def control_page(
         + "<form method='post' action='/control/silverm-ladder/toggle' style='margin:0'>"
         + f"<button class='btn {slad_cls}' type='submit'>{slad_lbl}</button></form></div>"
         + f"<div class='mdr'><div class='mdl'>GOLDM Delta Hedge&ensp;<span class='pill {goldm_pill}'>{goldm_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 5 min (:45) &middot; BUY/SELL FUT on ±₹{settings.GOLDM_HEDGE_TRIGGER_INR:.0f}/10g F move &middot; min |δ| {settings.GOLDM_HEDGE_MIN_DELTA_UNITS:g}</span></div>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:45) &middot; SELL ATM opt on ±₹{settings.GOLDM_HEDGE_TRIGGER_INR:.0f}/10g F move &middot; min |δ| {settings.GOLDM_HEDGE_MIN_DELTA_UNITS:g}</span></div>"
         + "<form method='post' action='/control/goldm-hedge/toggle' style='margin:0'>"
         + f"<button class='btn {goldm_cls}' type='submit'>{goldm_lbl}</button></form></div>"
         + f"<div class='mdr'><div class='mdl'>Straddle Defense&ensp;<span class='pill {'pg' if sd_enabled else 'pr'}'>{'RUNNING' if sd_enabled else 'STOPPED'}</span>"

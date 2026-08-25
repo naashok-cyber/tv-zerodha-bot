@@ -188,7 +188,7 @@ ENGINES: tuple[Engine, ...] = (
     Engine(
         slug="goldm",
         title="GOLDM &middot; F-move",
-        subtitle="5-min &middot; rebalances with front-month FUT, not options",
+        subtitle="1-min &middot; SELLs ATM opt on trigger, walks OTM up to 3 strikes",
         tunables=(
             Tunable("trigger_inr", "F-move trigger", "&#8377;",
                     "GOLDM_HEDGE_TRIGGER_INR", "float", 10, 20_000, 10),
@@ -198,6 +198,8 @@ ENGINES: tuple[Engine, ...] = (
                     "GOLDM_HEDGE_MAX_LOTS_PER_TICK", "int", 1, 20, 1),
             Tunable("max_hedges_per_day", "Daily cap", "hedges",
                     "GOLDM_HEDGE_MAX_HEDGES_PER_DAY", "int", 0, 200, 1),
+            Tunable("cooldown_min", "Cooldown", "min",
+                    "GOLDM_HEDGE_COOLDOWN_MIN", "int", 0, 60, 1),
             Tunable("freeze_before_min", "Freeze before close", "min",
                     "GOLDM_HEDGE_FREEZE_BEFORE_MIN", "int", 0, 180, 1),
         ),

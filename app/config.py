@@ -576,6 +576,7 @@ class Settings(BaseSettings):
     GOLDM_HEDGE_FREEZE_BEFORE_MIN: int = 30
     GOLDM_HEDGE_MAX_LOTS_PER_TICK: int = 5
     GOLDM_HEDGE_MAX_HEDGES_PER_DAY: int = 20
+    GOLDM_HEDGE_COOLDOWN_MIN: int = 2  # min minutes between fires; 0 disables
     GOLDM_HEDGE_STATE_PATH: str = "data/goldm_hedge_state.json"
     # Option-sell filters: ATM tried first, then walk outward up to N strikes
     # OTM (each step = 1 strike-interval, typically ₹1000 for GOLDM).
