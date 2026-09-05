@@ -688,6 +688,60 @@ def make_scheduler(
             misfire_grace_time=3600,
             max_instances=1,
         )
+
+        # F&O IV screener — read-only, no order path. Every 5 min during NSE
+        # hours only (the universe is NFO). One tick = 3 batched Kite calls
+        # (1 ltp for ~216 futures + 2 quote chunks for the ATM legs), so it is
+        # cheap, but second=57 still keeps it clear of every 1-min cron slot,
+        # all of which sit on multiples of 5. Always registered; the job checks
+        # state.is_iv_scanner_enabled() each tick for live control at /control.
+        from app.iv_scanner import iv_hv_baseline_job, iv_prune_job, iv_scan_job
+        scheduler.add_job(
+            iv_scan_job,
+            trigger="cron",
+            day_of_week="mon-fri",
+            hour="9-15",
+            minute="*/5",
+            second=57,
+            kwargs={"settings": settings, "session_factory": session_factory},
+            id="iv_scan",
+            misfire_grace_time=60,
+            max_instances=1,
+        )
+        # Pre-open: ~216 historical_data calls at Kite's 3 req/sec takes ~75s.
+        # 08:45 is before the 09:15 open, so nothing competes for the bucket and
+        # the HV20 denominator is in place before the first scan tick.
+        scheduler.add_job(
+            iv_hv_baseline_job,
+            trigger="cron",
+            day_of_week="mon-fri",
+            hour=8,
+            minute=45,
+            kwargs={"settings": settings, "session_factory": session_factory},
+            id="iv_hv_baseline",
+            misfire_grace_time=1800,
+            max_instances=1,
+        )
+        scheduler.add_job(
+            iv_prune_job,
+            trigger="cron",
+            hour=2,
+            minute=25,
+            kwargs={"settings": settings, "session_factory": session_factory},
+            id="iv_prune",
+            misfire_grace_time=3600,
+            max_instances=1,
+        )
+        log.info(
+            "[scheduler] IV screener: scan every 5 min Mon-Fri 09-15 IST, HV baseline "
+            "08:45 (min DTE=%dd, max spread=%.1f%%, alert at IV>=%.0f%% and >=%.2fx HV20, "
+            "enabled=%s via .env default, live-controllable at /control)",
+            settings.IV_SCANNER_MIN_DTE_DAYS,
+            settings.IV_SCANNER_MAX_SPREAD_PCT,
+            settings.IV_SCANNER_ALERT_MIN_IV_PCT,
+            settings.IV_SCANNER_ALERT_IV_HV,
+            settings.IV_SCANNER_ENABLED,
+        )
         log.info(
             "[scheduler] order-flow recorder: flush every 1 min Mon-Fri 09-23 IST "
             "(bar=%ds, row=%d ticks, scrips=%s, retention=%dd, enabled=%s via .env "
@@ -757,6 +811,97 @@ def make_scheduler(
             settings.GOLDM_HEDGE_FREEZE_BEFORE_MIN,
             settings.GOLDM_HEDGE_MAX_HEDGES_PER_DAY,
             settings.GOLDM_HEDGE_ENABLED,
+        )
+
+        # SILVERM fast-move guard — 10-sec 3-rule ladder; on breach in AUTO
+        # mode, computes book δ and BUYs an OTM wing to bring |δ| ≤ residual.
+        # Unlike GOLDM fastmove (closes shorts on breach), this one just
+        # δ-neutralizes — same action as the main silverm hedge, just faster.
+        from app.silverm_fastmove_guard import run_silverm_fastmove_guard_job
+        _sfm_seconds = int(getattr(settings, "SILVERM_FASTMOVE_POLL_SECONDS", 10))
+        scheduler.add_job(
+            run_silverm_fastmove_guard_job,
+            trigger="interval",
+            seconds=_sfm_seconds,
+            kwargs={"settings": settings, "session_factory": session_factory},
+            id="silverm_fastmove_guard",
+            misfire_grace_time=5,
+            max_instances=1,
+        )
+        log.info(
+            "[scheduler] SILVERM fast-move guard: every %d sec (mode=%s, "
+            "5m=±₹%.0f, 10m=±₹%.0f, 15m=±₹%.0f, residual=%.1fkg, max_lots=%d, "
+            "cooldown=%dm, max_fires/day=%d, enabled=%s)",
+            _sfm_seconds,
+            settings.SILVERM_FASTMOVE_MODE,
+            settings.SILVERM_FASTMOVE_5MIN_INR,
+            settings.SILVERM_FASTMOVE_10MIN_INR,
+            settings.SILVERM_FASTMOVE_15MIN_INR,
+            settings.SILVERM_FASTMOVE_RESIDUAL_KG,
+            settings.SILVERM_FASTMOVE_MAX_LOTS,
+            settings.SILVERM_FASTMOVE_COOLDOWN_MIN,
+            settings.SILVERM_FASTMOVE_MAX_FIRES_PER_DAY,
+            settings.SILVERM_FASTMOVE_ENABLED,
+        )
+
+        # SILVERM profit-hedge — M2M-triggered iron-condor conversion. Polls
+        # every N seconds (default 15); when today's M2M sum across SILVERM
+        # legs crosses ≥ TRIGGER_INR, BUYs LOTS each of the configured CE + PE
+        # protective wings, disarms until M2M drops back below REARM_INR.
+        from app.silverm_profit_hedge import run_silverm_profit_hedge_job
+        _spf_seconds = int(getattr(settings, "SILVERM_PROFIT_HEDGE_POLL_SECONDS", 15))
+        scheduler.add_job(
+            run_silverm_profit_hedge_job,
+            trigger="interval",
+            seconds=_spf_seconds,
+            kwargs={"settings": settings, "session_factory": session_factory},
+            id="silverm_profit_hedge",
+            misfire_grace_time=5,
+            max_instances=1,
+        )
+        log.info(
+            "[scheduler] SILVERM profit-hedge cron: every %d sec (trigger=₹%+.0f "
+            "M2M, rearm=₹%+.0f, lots=%d, CE=%d, PE=%d, max_fires/day=%d, "
+            "cooldown=%dm, enabled=%s — .env defaults)",
+            _spf_seconds,
+            settings.SILVERM_PROFIT_HEDGE_TRIGGER_INR,
+            settings.SILVERM_PROFIT_HEDGE_REARM_INR,
+            settings.SILVERM_PROFIT_HEDGE_LOTS,
+            settings.SILVERM_PROFIT_HEDGE_CE_STRIKE,
+            settings.SILVERM_PROFIT_HEDGE_PE_STRIKE,
+            settings.SILVERM_PROFIT_HEDGE_MAX_FIRES_PER_DAY,
+            settings.SILVERM_PROFIT_HEDGE_COOLDOWN_MIN,
+            settings.SILVERM_PROFIT_HEDGE_ENABLED,
+        )
+
+        # GOLDM fast-move guard — 10-sec catastrophic-move circuit-breaker.
+        # Independent of the 1-min goldm hedge. Uses IntervalTrigger (not cron)
+        # since sub-minute cadence is awkward with cron. Poll seconds are
+        # env-configurable but not live-tunable (would require re-registering
+        # the job; not worth the plumbing for a rarely-changed knob).
+        from app.goldm_fastmove_guard import run_goldm_fastmove_guard_job
+        _fastmove_seconds = int(getattr(settings, "GOLDM_FASTMOVE_POLL_SECONDS", 10))
+        scheduler.add_job(
+            run_goldm_fastmove_guard_job,
+            trigger="interval",
+            seconds=_fastmove_seconds,
+            kwargs={"settings": settings, "session_factory": session_factory},
+            id="goldm_fastmove_guard",
+            misfire_grace_time=5,
+            max_instances=1,
+        )
+        log.info(
+            "[scheduler] GOLDM fast-move guard: every %d sec (mode=%s, "
+            "5m=±₹%.0f, 10m=±₹%.0f, 15m=±₹%.0f, hard=₹%.0f/%dmin, enabled=%s "
+            "— retunable at /control)",
+            _fastmove_seconds,
+            settings.GOLDM_FASTMOVE_MODE,
+            settings.GOLDM_FASTMOVE_5MIN_INR,
+            settings.GOLDM_FASTMOVE_10MIN_INR,
+            settings.GOLDM_FASTMOVE_15MIN_INR,
+            settings.GOLDM_FASTMOVE_HARD_INR,
+            settings.GOLDM_FASTMOVE_HARD_LOOKBACK_MIN,
+            settings.GOLDM_FASTMOVE_ENABLED,
         )
 
         # CRUDEOILM F-move-triggered SELL-options delta hedge. Separate from

@@ -4534,6 +4534,143 @@ async def orderflow_page(
     )
 
 
+def _iv_rank_key(row: dict, sort: str) -> float:
+    """Sort key. Rows without the sorted metric fall to the bottom, never the top —
+    a null must not read as 'most extreme'."""
+    if sort == "iv":
+        v = row.get("atm_iv_pct")
+    elif sort == "percentile":
+        v = row.get("iv_percentile")
+    else:
+        v = row.get("iv_hv_ratio")
+    return v if v is not None else float("-inf")
+
+
+@app.get("/iv")
+async def iv_screen_page(
+    session: Session = Depends(get_db_session),
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+    sort: str = Query(default="ratio"),
+    show_skipped: int = Query(default=0, ge=0, le=1),
+    limit: int = Query(default=60, ge=10, le=250),
+) -> Response:
+    """F&O ATM implied vol ranked against realised vol (app/iv_scanner.py)."""
+    from app.iv_scanner import latest_scan
+
+    enabled = state.is_iv_scanner_enabled(settings.IV_SCANNER_ENABLED)
+    at, rows = latest_scan(session)
+
+    usable = [r for r in rows if not r["skipped_reason"]]
+    skipped = [r for r in rows if r["skipped_reason"]]
+    shown = sorted(usable, key=lambda r: _iv_rank_key(r, sort), reverse=True)[:limit]
+
+    if not enabled:
+        banner = ("<div class='card' style='padding:11px 18px;margin-bottom:12px;"
+                  "font-size:12px;color:var(--ink3)'>Screener is <b>OFF</b> — no new scans "
+                  "are being written. Turn it on under Settings &rarr; Background Jobs.</div>")
+    elif not rows:
+        banner = ("<div class='card' style='padding:11px 18px;margin-bottom:12px;"
+                  "font-size:12px;color:var(--ink3)'>No scan recorded yet — the first one "
+                  "lands within 5 minutes of market open.</div>")
+    else:
+        banner = ""
+
+    have_pct = sum(1 for r in usable if r["iv_percentile"] is not None)
+    if not have_pct and usable:
+        banner += (
+            "<div class='card' style='padding:11px 18px;margin-bottom:12px;font-size:12px;"
+            "color:var(--ink3)'>IV percentile needs "
+            f"{settings.IV_SCANNER_PERCENTILE_MIN_SESSIONS} sessions of history and is still "
+            "filling in — rank by <b>IV/HV</b> until then. A high ratio means options are "
+            "pricing more movement than the stock has actually delivered.</div>"
+        )
+
+    picker = "<div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px'>" + "".join(
+        f"<a href='/iv?sort={key}&amp;show_skipped={show_skipped}&amp;limit={limit}' "
+        f"class='btn {'bp' if sort == key else 'bm'}' style='text-decoration:none'>{label}</a>"
+        for key, label in (("ratio", "IV / HV"), ("iv", "Raw IV"), ("percentile", "IV %ile"))
+    ) + (
+        f"<a href='/iv?sort={sort}&amp;show_skipped={0 if show_skipped else 1}&amp;limit={limit}' "
+        f"class='btn {'bp' if show_skipped else 'bm'}' style='text-decoration:none'>"
+        f"Illiquid ({len(skipped)})</a>"
+    ) + "</div>"
+
+    summary = (
+        "<div class='ofsum'>"
+        f"<span>scanned <b>{len(rows)}</b></span>"
+        f"<span>usable <b>{len(usable)}</b></span>"
+        f"<span>illiquid <b>{len(skipped)}</b></span>"
+        + (f"<span>updated <b>{at.astimezone(IST).strftime('%H:%M')}</b></span>" if at else "")
+        + "</div>"
+    )
+
+    def _f(v: float | None, suffix: str = "", dp: int = 1) -> str:
+        return "—" if v is None else f"{v:.{dp}f}{suffix}"
+
+    body_rows = "".join(
+        "<tr>"
+        f"<td><b>{r['underlying']}</b></td>"
+        f"<td class='tr'>{_f(r['atm_iv_pct'], '%')}</td>"
+        f"<td class='tr'>{_f(r['hv20_pct'], '%')}</td>"
+        f"<td class='tr'><b class=\"{'ok' if (r['iv_hv_ratio'] or 0) >= settings.IV_SCANNER_ALERT_IV_HV else ''}\">"
+        f"{_f(r['iv_hv_ratio'], 'x', 2)}</b></td>"
+        f"<td class='tr'>{_f(r['iv_percentile'], '', 0)}</td>"
+        f"<td class='tr'>{_f(r['spread_pct'], '%')}</td>"
+        f"<td class='tr'>{('%g' % r['atm_strike']) if r['atm_strike'] else '—'}</td>"
+        f"<td class='tr'>{r['expiry'].strftime('%d %b') if r['expiry'] else '—'}</td>"
+        "</tr>"
+        for r in shown
+    )
+
+    table = (
+        "<div class='card'><div class='ct'>Ranked by "
+        + {"ratio": "IV / HV20", "iv": "raw IV", "percentile": "IV percentile"}.get(sort, "IV / HV20")
+        + "</div>" + summary
+        + "<table><thead><tr><th>Symbol</th><th class='tr'>ATM IV</th>"
+        "<th class='tr'>HV20</th><th class='tr'>IV/HV</th><th class='tr'>%ile</th>"
+        "<th class='tr'>Spread</th><th class='tr'>Strike</th><th class='tr'>Expiry</th>"
+        "</tr></thead><tbody>" + (body_rows or "<tr><td colspan='8'>No usable rows.</td></tr>")
+        + "</tbody></table>"
+        "<div style='padding:0 18px 14px;font-size:11px;color:var(--ink3);line-height:1.6'>"
+        "IV is solved from the ATM call and put <b>mid</b> price against the front-month "
+        "<b>future</b> (Black-76). HV20 is 20-day close-to-close realised vol, annualised. "
+        "<b>IV/HV above 1 means options are pricing more movement than the stock has "
+        "delivered</b> — the usual short-premium screen. Raw IV alone is not comparable "
+        "across names."
+        "</div></div>"
+    )
+
+    skipped_html = ""
+    if show_skipped and skipped:
+        skipped_html = (
+            "<div class='card'><div class='ct'>Excluded &mdash; not tradeable</div>"
+            "<table><thead><tr><th>Symbol</th><th class='tr'>ATM IV</th>"
+            "<th class='tr'>Spread</th><th class='tr'>Min OI</th><th>Reason</th>"
+            "</tr></thead><tbody>"
+            + "".join(
+                f"<tr><td>{r['underlying']}</td>"
+                f"<td class='tr'>{_f(r['atm_iv_pct'], '%')}</td>"
+                f"<td class='tr'>{_f(r['spread_pct'], '%')}</td>"
+                f"<td class='tr'>{r['min_oi'] if r['min_oi'] is not None else '—'}</td>"
+                f"<td class='bd'>{r['skipped_reason']}</td></tr>"
+                for r in sorted(skipped, key=lambda x: x["underlying"])
+            )
+            + "</tbody></table>"
+            "<div style='padding:0 18px 14px;font-size:11px;color:var(--ink3);line-height:1.6'>"
+            "These are held back on purpose. A wide or one-sided book still produces an IV "
+            "number, but it is an artifact of illiquidity rather than a real vol signal — and "
+            "it would otherwise sort straight to the top of a high-IV screen."
+            "</div></div>"
+        )
+
+    content = "<style>" + _ORDERFLOW_CSS + "</style>" + picker + banner + table + skipped_html
+    return Response(
+        content=_shell("more", content, settings, wide=True, refresh=True),
+        media_type="text/html",
+    )
+
+
 @app.get("/api/orderflow/{underlying}")
 async def orderflow_api(
     underlying: str,
@@ -4958,6 +5095,81 @@ async def control_page(
     goldm_label  = "RUNNING" if goldm_enabled else "STOPPED"
     goldm_lbl    = "Stop" if goldm_enabled else "Start"
     goldm_cls    = "br2" if goldm_enabled else "bg2"
+    goldm_t2_armed = state.is_goldm_hedge_fallback_fut_enabled(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
+    goldm_t3_armed = state.is_goldm_hedge_fallback_buyopt_enabled(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
+    goldm_t2_pill = "pg" if goldm_t2_armed else "pm"
+    goldm_t3_pill = "pg" if goldm_t3_armed else "pm"
+    goldm_t2_lbl  = "T2 off" if goldm_t2_armed else "T2 on"
+    goldm_t3_lbl  = "T3 off" if goldm_t3_armed else "T3 on"
+    # SILVERM fast-move guard: rolling-window ladder + δ-neutralize on breach.
+    from app.silverm_fastmove_guard import snapshot as _sfm_snap
+    sfm_enabled = state.is_silverm_fastmove_enabled(settings.SILVERM_FASTMOVE_ENABLED)
+    sfm_mode = state.get_silverm_fastmove_mode(settings.SILVERM_FASTMOVE_MODE)
+    sfm = _sfm_snap(settings)
+    def _sfm_gauge(val, thresh):
+        if val is None: return "<span style='color:var(--ink3)'>—</span>"
+        pct = abs(val)/thresh if thresh else 0
+        color = "#e05252" if pct >= 0.9 else ("#d99a2b" if pct >= 0.5 else "#5cb85c")
+        return f"<span style='color:{color}'>{val:+.0f}</span>"
+    sfm_mode_pill = "pr" if sfm_mode == "DISABLED" else ("pg" if sfm_mode == "AUTO" else "pa")
+    sfm_F = sfm.get("F_now")
+    sfm_F_lbl = f"F=₹{sfm_F:,.0f}/kg" if sfm_F is not None else "F=—"
+    sfm_gauges = (
+        f"5m: {_sfm_gauge(sfm.get('d5'), sfm['t5'])} / {sfm['t5']:.0f} &middot; "
+        f"10m: {_sfm_gauge(sfm.get('d10'), sfm['t10'])} / {sfm['t10']:.0f} &middot; "
+        f"15m: {_sfm_gauge(sfm.get('d15'), sfm['t15'])} / {sfm['t15']:.0f}"
+    )
+
+    # SILVERM profit-hedge: M2M-triggered iron-condor conversion. Shows armed
+    # state, today's M2M vs trigger, fire count, and manual reset.
+    from app.silverm_profit_hedge import snapshot as _spf_snap
+    spf_enabled = state.is_silverm_profit_hedge_enabled(settings.SILVERM_PROFIT_HEDGE_ENABLED)
+    spf = _spf_snap(settings)
+    spf_pill = "pg" if spf_enabled else "pr"
+    spf_label = "RUNNING" if spf_enabled else "STOPPED"
+    spf_lbl = "Stop" if spf_enabled else "Start"
+    spf_cls = "br2" if spf_enabled else "bg2"
+    spf_arm_pill = "pg" if spf.get("armed") else "pa"
+    spf_arm_label = "ARMED" if spf.get("armed") else f"FIRED @{(spf.get('last_fire_at') or '')[11:19]}"
+    spf_m2m = spf.get("last_m2m", 0)
+    spf_trig = spf.get("trigger_inr", 10000)
+    spf_pct = (spf_m2m / spf_trig * 100) if spf_trig else 0
+    spf_m2m_color = "#5cb85c" if spf_m2m >= spf_trig else ("#d99a2b" if spf_pct >= 50 else "var(--ink2)")
+
+    # Fast-move guard: mode chooser + live 4-gauge snapshot from the state file.
+    from app.goldm_fastmove_guard import snapshot as _gfm_snap
+    gfm_enabled = state.is_goldm_fastmove_enabled(settings.GOLDM_FASTMOVE_ENABLED)
+    gfm_mode = state.get_goldm_fastmove_mode(settings.GOLDM_FASTMOVE_MODE)
+    gfm = _gfm_snap(settings)
+    def _gauge(val, thresh):
+        if val is None:
+            return "<span style='color:var(--ink3)'>—</span>"
+        # Show signed ₹; color by % of threshold (bidirectional).
+        pct = abs(val) / thresh if thresh else 0
+        if pct >= 0.9: color = "#e05252"
+        elif pct >= 0.5: color = "#d99a2b"
+        else: color = "#5cb85c"
+        return f"<span style='color:{color}'>{val:+.0f}</span>"
+    def _range_gauge(val, thresh):
+        pct = val / thresh if thresh else 0
+        if pct >= 0.9: color = "#e05252"
+        elif pct >= 0.5: color = "#d99a2b"
+        else: color = "#5cb85c"
+        return f"<span style='color:{color}'>{val:.0f}</span>"
+    gfm_pill = ("pr" if gfm_mode == "DISABLED" else
+                ("pg" if gfm_mode == "AUTO" else "pa"))
+    gfm_trig_pill = ("pr" if gfm.get("triggered") else "pg")
+    gfm_trig_label = (f"TRIGGERED {gfm['triggered_at'][11:19] if gfm.get('triggered_at') else ''}"
+                      if gfm.get("triggered") else "armed")
+    gfm_F = gfm.get("F_now")
+    gfm_F_lbl = f"F={gfm_F:,.0f}" if gfm_F is not None else "F=—"
+    gfm_gauges = (
+        f"5m: {_gauge(gfm.get('d5'), gfm['t5'])} / {gfm['t5']:.0f} &middot; "
+        f"10m: {_gauge(gfm.get('d10'), gfm['t10'])} / {gfm['t10']:.0f} &middot; "
+        f"15m: {_gauge(gfm.get('d15'), gfm['t15'])} / {gfm['t15']:.0f} &middot; "
+        f"range: {_range_gauge(gfm.get('range_hard', 0), gfm['t_hard'])} / {gfm['t_hard']:.0f} "
+        f"({gfm['hard_lookback_min']}m)"
+    )
     # Job subtitles quote live trigger values, not .env — otherwise a retuned
     # engine would keep advertising the default it no longer uses.
     from app import hedge_tunables as _ht
@@ -4990,6 +5202,12 @@ async def control_page(
         f"{'✓ ' if _sym in ema_active else ''}{_sym}</button></form>"
         for _sym in settings.EMA_ANALYZER_ALLOWED_UNDERLYINGS
     )
+
+    ivs_enabled   = state.is_iv_scanner_enabled(settings.IV_SCANNER_ENABLED)
+    ivs_pill      = "pg" if ivs_enabled else "pm"
+    ivs_label     = "SCANNING" if ivs_enabled else "STOPPED"
+    ivs_lbl       = "Stop" if ivs_enabled else "Start"
+    ivs_cls       = "br2" if ivs_enabled else "bg2"
 
     of_enabled    = state.is_orderflow_enabled(settings.ORDERFLOW_ENABLED)
     of_pill       = "pg" if of_enabled else "pm"
@@ -5357,10 +5575,54 @@ async def control_page(
         + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:03) &middot; SELL 1 lot new-ATM PE(up)/CE(down) on ±₹{settings.SILVERM_LADDER_TRIGGER_INR:.0f}/kg &middot; skew skip {settings.SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG:g}kg &middot; active: {settings.SILVERM_LADDER_ACTIVE_DATE or 'unset (never fires)'}</span></div>"
         + "<form method='post' action='/control/silverm-ladder/toggle' style='margin:0'>"
         + f"<button class='btn {slad_cls}' type='submit'>{slad_lbl}</button></form></div>"
+        + f"<div class='mdr'><div class='mdl'>SILVERM Fast-Move Guard&ensp;"
+        + f"<span class='pill {sfm_mode_pill}'>{sfm_mode}</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;10s poll &middot; {sfm_F_lbl} &middot; {sfm_gauges} &middot; "
+        + f"fires {sfm.get('fires_today',0)}/{int(settings.SILVERM_FASTMOVE_MAX_FIRES_PER_DAY)} &middot; "
+        + f"AUTO=&delta;-neutralize (max {int(settings.SILVERM_FASTMOVE_MAX_LOTS)} lots, ≤{settings.SILVERM_FASTMOVE_RESIDUAL_KG:g}kg residual)</span></div>"
+        + "<div style='display:flex;gap:6px;flex-wrap:wrap'>"
+        + "<form method='post' action='/control/silverm-fastmove/mode' style='margin:0'>"
+        + "<button class='btn bn' type='submit'>Mode</button></form>"
+        + "<form method='post' action='/control/silverm-fastmove/reset' style='margin:0'>"
+        + f"<button class='btn {'ba' if sfm.get('fires_today',0)>0 else 'bg2'}' type='submit'>Reset</button></form>"
+        + "</div></div>"
+
+        + f"<div class='mdr'><div class='mdl'>SILVERM Profit-Hedge&ensp;<span class='pill {spf_pill}'>{spf_label}</span>"
+        + f"<span class='pill {spf_arm_pill}'>{spf_arm_label}</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;15s poll &middot; today's M2M "
+        + f"<span style='color:{spf_m2m_color}'>&#8377;{spf_m2m:+,.0f}</span> / &#8377;{spf_trig:,.0f} trigger &middot; "
+        + f"fires {spf.get('fires_today',0)}/{int(settings.SILVERM_PROFIT_HEDGE_MAX_FIRES_PER_DAY)} &middot; "
+        + f"BUY {spf.get('lots',3)} lot SEP{spf.get('ce_strike',250000)}CE + SEP{spf.get('pe_strike',240000)}PE on breach</span></div>"
+        + "<div style='display:flex;gap:6px;flex-wrap:wrap'>"
+        + "<form method='post' action='/control/silverm-profit-hedge/reset' style='margin:0'>"
+        + f"<button class='btn {'ba' if not spf.get('armed') else 'bg2'}' type='submit'>Reset</button></form>"
+        + "<form method='post' action='/control/silverm-profit-hedge/toggle' style='margin:0'>"
+        + f"<button class='btn {spf_cls}' type='submit'>{spf_lbl}</button></form>"
+        + "</div></div>"
+
         + f"<div class='mdr'><div class='mdl'>GOLDM Delta Hedge&ensp;<span class='pill {goldm_pill}'>{goldm_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:45) &middot; SELL ATM opt on ±₹{settings.GOLDM_HEDGE_TRIGGER_INR:.0f}/10g F move &middot; min |δ| {settings.GOLDM_HEDGE_MIN_DELTA_UNITS:g}</span></div>"
+        + f"&ensp;<span class='pill {goldm_t2_pill}'>T2 FUT</span>"
+        + f"<span class='pill {goldm_t3_pill}'>T3 BUY opt</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:45) &middot; T1 SELL ATM opt on ±₹{settings.GOLDM_HEDGE_TRIGGER_INR:.0f}/10g F move &middot; min |δ| {settings.GOLDM_HEDGE_MIN_DELTA_UNITS:g} &middot; T2 SEP FUT, T3 BUY opt (ITM on expiry)</span></div>"
+        + "<div style='display:flex;gap:6px;flex-wrap:wrap'>"
+        + "<form method='post' action='/control/goldm-hedge/fallback-fut/toggle' style='margin:0'>"
+        + f"<button class='btn {'bg2' if goldm_t2_armed else 'ba'}' type='submit'>{goldm_t2_lbl}</button></form>"
+        + "<form method='post' action='/control/goldm-hedge/fallback-buyopt/toggle' style='margin:0'>"
+        + f"<button class='btn {'bg2' if goldm_t3_armed else 'ba'}' type='submit'>{goldm_t3_lbl}</button></form>"
         + "<form method='post' action='/control/goldm-hedge/toggle' style='margin:0'>"
-        + f"<button class='btn {goldm_cls}' type='submit'>{goldm_lbl}</button></form></div>"
+        + f"<button class='btn {goldm_cls}' type='submit'>{goldm_lbl}</button></form>"
+        + "</div></div>"
+
+        + f"<div class='mdr'><div class='mdl'>GOLDM Fast-Move Guard&ensp;"
+        + f"<span class='pill {gfm_pill}'>{gfm_mode}</span>"
+        + f"<span class='pill {gfm_trig_pill}'>{gfm_trig_label}</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;10s poll &middot; {gfm_F_lbl} &middot; {gfm_gauges} &middot; SHORTs-only squareoff on breach (AUTO)</span></div>"
+        + "<div style='display:flex;gap:6px;flex-wrap:wrap'>"
+        + "<form method='post' action='/control/goldm-fastmove/mode' style='margin:0'>"
+        + "<button class='btn bn' type='submit'>Mode</button></form>"
+        + "<form method='post' action='/control/goldm-fastmove/reset' style='margin:0'>"
+        + f"<button class='btn {'ba' if gfm.get('triggered') else 'bg2'}' type='submit'>Reset</button></form>"
+        + "</div></div>"
         + f"<div class='mdr'><div class='mdl'>Straddle Defense&ensp;<span class='pill {'pg' if sd_enabled else 'pr'}'>{'RUNNING' if sd_enabled else 'STOPPED'}</span>"
         + f"<span class='pill {'pa' if sd_mode != 'ALERT' else 'pm'}'>{sd_mode}</span>"
         + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;1-min monitor &middot; drawdown+IV trigger &middot; wing hedging</span></div>"
@@ -5374,6 +5636,12 @@ async def control_page(
         + f"{settings.ORDERFLOW_BAR_SECONDS}s footprint bars &middot; <a href='/orderflow' style='color:inherit'>view</a></span></div>"
         + "<form method='post' action='/control/orderflow/toggle' style='margin:0'>"
         + f"<button class='btn {of_cls}' type='submit'>{of_lbl}</button></form></div>"
+        + f"<div class='mdr'><div class='mdl'>F&amp;O IV Screener&ensp;<span class='pill {ivs_pill}'>{ivs_label}</span>"
+        + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;read-only &middot; every 5 min &middot; "
+        + f"ranks {settings.IV_SCANNER_ALERT_MIN_IV_PCT:.0f}%+ IV by IV/HV20 &middot; "
+        + "<a href='/iv' style='color:inherit'>view</a></span></div>"
+        + "<form method='post' action='/control/iv-scanner/toggle' style='margin:0'>"
+        + f"<button class='btn {ivs_cls}' type='submit'>{ivs_lbl}</button></form></div>"
         + "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 6px'>"
         + f"<span style='font-size:.70em;color:var(--ink3);width:100%'>Recording (tap to toggle) — {', '.join(of_active) if of_active else 'none selected'}</span>"
         + of_chips
@@ -5456,6 +5724,7 @@ async def control_page(
         ("/gtts", "GTTs", "Live stop-loss / target OCO orders"),
         ("/history", "History", "Closed trades, performance, scorecard"),
         ("/orderflow", "Order Flow", "Live bid&times;ask footprint from the tick stream"),
+        ("/iv", "IV Screen", "F&amp;O implied vol ranked against realised"),
         ("/dashboard", "Alerts", "Raw TradingView webhook log"),
         ("/commodity-agents/dashboard", "Agents", "Commodity AI recommendations"),
         ("/commodity-agents/desk", "Desk", "Commodity agents trading desk"),
@@ -5631,6 +5900,21 @@ async def toggle_orderflow(
                     _watcher.subscribe_full(tokens)
         except Exception as exc:
             log.warning("Order-flow: immediate subscribe failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control#settings"})
+
+
+@app.post("/control/iv-scanner/toggle")
+async def toggle_iv_scanner(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Start/stop the F&O IV screener.
+
+    Read-only feature — it scans and ranks, never places an order, so like the
+    order-flow toggle it does not push a Telegram alert.
+    """
+    new_val = state.toggle_iv_scanner_enabled(settings.IV_SCANNER_ENABLED)
+    log.info("IV screener toggled to %s via /control", new_val)
     return Response(status_code=302, headers={"Location": "/control#settings"})
 
 
@@ -5822,6 +6106,180 @@ async def toggle_goldm_hedge(
         )
     except Exception as exc:
         log.warning("GOLDM hedge toggle: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/goldm-hedge/fallback-fut/toggle")
+async def toggle_goldm_hedge_fallback_fut(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Arm/disarm the Tier 2 (SEP FUT) fallback for the GOLDM hedge engine.
+
+    Tier 2 fires when SELL-option (Tier 1) can't — no options in book, expiry
+    dust, no strike passes filters, or Kite rejects. Disabling this skips
+    straight to Tier 3 (BUY option).
+    """
+    from app.commodity_agents.notify import send_telegram
+
+    new_val = state.toggle_goldm_hedge_fallback_fut(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
+    log.warning("GOLDM hedge Tier 2 (FUT fallback) toggled to %s via /control", new_val)
+    try:
+        send_telegram(
+            settings,
+            f"⚡ GOLDM Hedge · Tier 2 (FUT) {'ARMED' if new_val else 'DISARMED'} via /control",
+        )
+    except Exception as exc:
+        log.warning("GOLDM T2 toggle: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/silverm-fastmove/mode")
+async def cycle_silverm_fastmove_mode(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Cycle the SILVERM fast-move guard mode DISABLED → ALERT → AUTO."""
+    from app.commodity_agents.notify import send_telegram
+
+    new_mode = state.cycle_silverm_fastmove_mode(settings.SILVERM_FASTMOVE_MODE)
+    log.warning("SILVERM fast-move guard mode cycled to %s via /control", new_mode)
+    try:
+        send_telegram(
+            settings,
+            f"⚡ SILVERM Fast-Move Guard mode → {new_mode} via /control",
+        )
+    except Exception as exc:
+        log.warning("SILVERM fastmove mode: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/silverm-fastmove/reset")
+async def reset_silverm_fastmove(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Manual reset — zeros fires_today."""
+    from app.commodity_agents.notify import send_telegram
+    from app.silverm_fastmove_guard import reset_state
+
+    was_changed = reset_state(settings)
+    log.warning("SILVERM fast-move guard reset via /control (was_changed=%s)", was_changed)
+    if was_changed:
+        try:
+            send_telegram(settings, "\U0001f6e1 SILVERM Fast-Move RESET via /control")
+        except Exception as exc:
+            log.warning("SILVERM fastmove reset: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/silverm-profit-hedge/toggle")
+async def toggle_silverm_profit_hedge(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Enable/disable the SILVERM M2M-triggered profit hedge (iron-condor conversion)."""
+    from app.commodity_agents.notify import send_telegram
+
+    new_val = state.toggle_silverm_profit_hedge_enabled(settings.SILVERM_PROFIT_HEDGE_ENABLED)
+    log.warning("SILVERM profit-hedge toggled to %s via /control", new_val)
+    try:
+        send_telegram(
+            settings,
+            f"⚡ SILVERM Profit-Hedge {'ENABLED' if new_val else 'DISABLED'} via /control",
+        )
+    except Exception as exc:
+        log.warning("SILVERM profit-hedge toggle: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/silverm-profit-hedge/reset")
+async def reset_silverm_profit_hedge(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Manual re-arm — clears fires_today and re-arms for same-day re-fire."""
+    from app.commodity_agents.notify import send_telegram
+    from app.silverm_profit_hedge import reset_state
+
+    was_changed = reset_state(settings)
+    log.warning("SILVERM profit-hedge reset via /control (was_changed=%s)", was_changed)
+    if was_changed:
+        try:
+            send_telegram(
+                settings,
+                "\U0001f6e1 SILVERM Profit-Hedge RESET via /control — armed for the day",
+            )
+        except Exception as exc:
+            log.warning("SILVERM profit-hedge reset: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/goldm-fastmove/mode")
+async def cycle_goldm_fastmove_mode(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Cycle the GOLDM fast-move guard mode DISABLED → ALERT → AUTO → DISABLED."""
+    from app.commodity_agents.notify import send_telegram
+
+    new_mode = state.cycle_goldm_fastmove_mode(settings.GOLDM_FASTMOVE_MODE)
+    log.warning("GOLDM fast-move guard mode cycled to %s via /control", new_mode)
+    try:
+        send_telegram(
+            settings,
+            f"⚡ GOLDM Fast-Move Guard mode → {new_mode} via /control",
+        )
+    except Exception as exc:
+        log.warning("GOLDM fastmove mode: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/goldm-fastmove/reset")
+async def reset_goldm_fastmove_trigger(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Clear a same-day trigger so the guard can fire again. Also re-enables
+    the goldm hedge engine (which AUTO turned off on trigger)."""
+    from app.commodity_agents.notify import send_telegram
+    from app.goldm_fastmove_guard import reset_trigger
+
+    was_triggered = reset_trigger(settings)
+    log.warning("GOLDM fast-move guard reset via /control (was_triggered=%s)",
+                was_triggered)
+    if was_triggered:
+        try:
+            send_telegram(
+                settings,
+                "\U0001f6e1 GOLDM Fast-Move Guard RESET via /control — trigger cleared, hedge engine re-armed",
+            )
+        except Exception as exc:
+            log.warning("GOLDM fastmove reset: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+@app.post("/control/goldm-hedge/fallback-buyopt/toggle")
+async def toggle_goldm_hedge_fallback_buyopt(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Arm/disarm the Tier 3 (BUY option) fallback for the GOLDM hedge engine.
+
+    Tier 3 walks ITM strikes on option-expiry day (deep ITM ≈ synthetic FUT),
+    ATM+3 OTM otherwise. Fires after Tier 2 (or after Tier 1 if T2 disarmed).
+    """
+    from app.commodity_agents.notify import send_telegram
+
+    new_val = state.toggle_goldm_hedge_fallback_buyopt(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
+    log.warning("GOLDM hedge Tier 3 (BUY-opt fallback) toggled to %s via /control", new_val)
+    try:
+        send_telegram(
+            settings,
+            f"⚡ GOLDM Hedge · Tier 3 (BUY-opt) {'ARMED' if new_val else 'DISARMED'} via /control",
+        )
+    except Exception as exc:
+        log.warning("GOLDM T3 toggle: telegram notify failed: %s", exc)
     return Response(status_code=302, headers={"Location": "/control"})
 
 

@@ -36,7 +36,14 @@ _CRUDEOILM_FMOVE_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .en
 _NG_FMOVE_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env NG_FMOVE_HEDGE_ENABLED
 _SILVERM_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SILVERM_HEDGE_ENABLED
 _SILVERM_LADDER_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SILVERM_LADDER_ENABLED
+_SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SILVERM_PROFIT_HEDGE_ENABLED
+_SILVERM_FASTMOVE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SILVERM_FASTMOVE_ENABLED
+_SILVERM_FASTMOVE_MODE_OVERRIDE: Optional[str] = None  # DISABLED/ALERT/AUTO; None = use .env
 _GOLDM_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env GOLDM_HEDGE_ENABLED
+_GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE: Optional[bool] = None  # None = use .env GOLDM_HEDGE_FALLBACK_FUT_ENABLED
+_GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE: Optional[bool] = None  # None = use .env GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED
+_GOLDM_FASTMOVE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env GOLDM_FASTMOVE_ENABLED
+_GOLDM_FASTMOVE_MODE_OVERRIDE: Optional[str] = None  # DISABLED/ALERT/AUTO; None = use .env
 _STRADDLE_DEFENSE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env STRADDLE_DEFENSE_ENABLED
 _STRADDLE_DEFENSE_MODE_OVERRIDE: Optional[str] = None  # ALERT/SEMI_AUTO/AUTO; None = use .env
 _PARTIAL_BOOKING_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env PARTIAL_BOOKING_ENABLED
@@ -50,6 +57,7 @@ _CONSECUTIVE_LOSSES_LIMIT_OVERRIDE: Optional[int] = None
 _ADX_THRESHOLD_OVERRIDE: Optional[float] = None
 _ORDERFLOW_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env ORDERFLOW_ENABLED
 _ORDERFLOW_SYMBOLS_OVERRIDE: Optional[list] = None  # None = use .env ORDERFLOW_SYMBOLS
+_IV_SCANNER_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env IV_SCANNER_ENABLED
 
 # Per-engine rebalance thresholds, keyed "<engine_slug>.<tunable_key>" — e.g.
 # "goldm.trigger_inr". A flat dict rather than a global per knob: six engines x
@@ -84,6 +92,10 @@ def _save_overrides() -> None:
         "silverm_hedge_enabled": _SILVERM_HEDGE_ENABLED_OVERRIDE,
         "silverm_ladder_enabled": _SILVERM_LADDER_ENABLED_OVERRIDE,
         "goldm_hedge_enabled": _GOLDM_HEDGE_ENABLED_OVERRIDE,
+        "goldm_hedge_fallback_fut": _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE,
+        "goldm_hedge_fallback_buyopt": _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE,
+        "goldm_fastmove_enabled": _GOLDM_FASTMOVE_ENABLED_OVERRIDE,
+        "goldm_fastmove_mode": _GOLDM_FASTMOVE_MODE_OVERRIDE,
         "straddle_defense_enabled": _STRADDLE_DEFENSE_ENABLED_OVERRIDE,
         "straddle_defense_mode": _STRADDLE_DEFENSE_MODE_OVERRIDE,
         "partial_booking_enabled": _PARTIAL_BOOKING_ENABLED_OVERRIDE,
@@ -97,6 +109,7 @@ def _save_overrides() -> None:
         "adx_threshold": _ADX_THRESHOLD_OVERRIDE,
         "orderflow_enabled": _ORDERFLOW_ENABLED_OVERRIDE,
         "orderflow_symbols": _ORDERFLOW_SYMBOLS_OVERRIDE,
+        "iv_scanner_enabled": _IV_SCANNER_ENABLED_OVERRIDE,
         "hedge_tunables": dict(_HEDGE_TUNABLE_OVERRIDES),
         # SESSION_INVALID and _EMERGENCY_STOP intentionally omitted — always reset on restart
     }
@@ -122,10 +135,13 @@ def load_overrides_from_disk() -> None:
     global _SILVERM_HEDGE_ENABLED_OVERRIDE
     global _SILVERM_LADDER_ENABLED_OVERRIDE
     global _GOLDM_HEDGE_ENABLED_OVERRIDE
+    global _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE, _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE
+    global _GOLDM_FASTMOVE_ENABLED_OVERRIDE, _GOLDM_FASTMOVE_MODE_OVERRIDE
     global _STRADDLE_DEFENSE_MODE_OVERRIDE
     global _PARTIAL_BOOKING_ENABLED_OVERRIDE, _ENTRY_WINGS_ENABLED_OVERRIDE
     global _EMA_ANALYZER_ENABLED_OVERRIDE, _EMA_ANALYZER_UNDERLYINGS_OVERRIDE
     global _ORDERFLOW_ENABLED_OVERRIDE, _ORDERFLOW_SYMBOLS_OVERRIDE
+    global _IV_SCANNER_ENABLED_OVERRIDE
     global _HEDGE_TUNABLE_OVERRIDES
 
     if not os.path.exists(_OVERRIDES_PATH):
@@ -178,8 +194,22 @@ def load_overrides_from_disk() -> None:
             _SILVERM_HEDGE_ENABLED_OVERRIDE = data["silverm_hedge_enabled"]
         if "silverm_ladder_enabled" in data:
             _SILVERM_LADDER_ENABLED_OVERRIDE = data["silverm_ladder_enabled"]
+        if "silverm_profit_hedge_enabled" in data:
+            _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE = data["silverm_profit_hedge_enabled"]
+        if "silverm_fastmove_enabled" in data:
+            _SILVERM_FASTMOVE_ENABLED_OVERRIDE = data["silverm_fastmove_enabled"]
+        if "silverm_fastmove_mode" in data:
+            _SILVERM_FASTMOVE_MODE_OVERRIDE = data["silverm_fastmove_mode"]
         if "goldm_hedge_enabled" in data:
             _GOLDM_HEDGE_ENABLED_OVERRIDE = data["goldm_hedge_enabled"]
+        if "goldm_hedge_fallback_fut" in data:
+            _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE = data["goldm_hedge_fallback_fut"]
+        if "goldm_hedge_fallback_buyopt" in data:
+            _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE = data["goldm_hedge_fallback_buyopt"]
+        if "goldm_fastmove_enabled" in data:
+            _GOLDM_FASTMOVE_ENABLED_OVERRIDE = data["goldm_fastmove_enabled"]
+        if "goldm_fastmove_mode" in data:
+            _GOLDM_FASTMOVE_MODE_OVERRIDE = data["goldm_fastmove_mode"]
         if "straddle_defense_enabled" in data:
             _STRADDLE_DEFENSE_ENABLED_OVERRIDE = data["straddle_defense_enabled"]
         if "partial_booking_enabled" in data:
@@ -206,6 +236,8 @@ def load_overrides_from_disk() -> None:
             _ORDERFLOW_ENABLED_OVERRIDE = data["orderflow_enabled"]
         if isinstance(data.get("orderflow_symbols"), list):
             _ORDERFLOW_SYMBOLS_OVERRIDE = [str(x) for x in data["orderflow_symbols"]]
+        if "iv_scanner_enabled" in data:
+            _IV_SCANNER_ENABLED_OVERRIDE = data["iv_scanner_enabled"]
         # Older overrides files predate this key — absent simply means "no
         # hedge threshold has been retuned yet", which is the correct default.
         if isinstance(data.get("hedge_tunables"), dict):
@@ -613,6 +645,71 @@ def toggle_silverm_ladder_enabled(env_default: bool) -> bool:
         return _SILVERM_LADDER_ENABLED_OVERRIDE
 
 
+def is_silverm_profit_hedge_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE
+                if _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE is not None else env_default)
+
+
+def toggle_silverm_profit_hedge_enabled(env_default: bool) -> bool:
+    global _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE
+    global _SILVERM_FASTMOVE_ENABLED_OVERRIDE, _SILVERM_FASTMOVE_MODE_OVERRIDE
+    with _lock:
+        current = (_SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE
+                   if _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE is not None else env_default)
+        _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE = not current
+        _save_overrides()
+        return _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE
+
+
+# ── SILVERM fast-move guard (rolling window δ-neutralize) ────────────────────
+
+_SILVERM_FASTMOVE_MODES = ("DISABLED", "ALERT", "AUTO")
+
+
+def is_silverm_fastmove_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_SILVERM_FASTMOVE_ENABLED_OVERRIDE
+                if _SILVERM_FASTMOVE_ENABLED_OVERRIDE is not None else env_default)
+
+
+def toggle_silverm_fastmove_enabled(env_default: bool) -> bool:
+    global _SILVERM_FASTMOVE_ENABLED_OVERRIDE
+    with _lock:
+        current = (_SILVERM_FASTMOVE_ENABLED_OVERRIDE
+                   if _SILVERM_FASTMOVE_ENABLED_OVERRIDE is not None else env_default)
+        _SILVERM_FASTMOVE_ENABLED_OVERRIDE = not current
+        _save_overrides()
+        return _SILVERM_FASTMOVE_ENABLED_OVERRIDE
+
+
+def get_silverm_fastmove_mode(env_default: str) -> str:
+    with _lock:
+        mode = (_SILVERM_FASTMOVE_MODE_OVERRIDE
+                if _SILVERM_FASTMOVE_MODE_OVERRIDE is not None else env_default)
+    return mode if mode in _SILVERM_FASTMOVE_MODES else "AUTO"
+
+
+def set_silverm_fastmove_mode(value: Optional[str]) -> None:
+    global _SILVERM_FASTMOVE_MODE_OVERRIDE
+    with _lock:
+        _SILVERM_FASTMOVE_MODE_OVERRIDE = value if value in _SILVERM_FASTMOVE_MODES else None
+        _save_overrides()
+
+
+def cycle_silverm_fastmove_mode(env_default: str) -> str:
+    global _SILVERM_FASTMOVE_MODE_OVERRIDE
+    with _lock:
+        current = (_SILVERM_FASTMOVE_MODE_OVERRIDE
+                   if _SILVERM_FASTMOVE_MODE_OVERRIDE is not None else env_default)
+        if current not in _SILVERM_FASTMOVE_MODES:
+            current = "AUTO"
+        idx = (_SILVERM_FASTMOVE_MODES.index(current) + 1) % len(_SILVERM_FASTMOVE_MODES)
+        _SILVERM_FASTMOVE_MODE_OVERRIDE = _SILVERM_FASTMOVE_MODES[idx]
+        _save_overrides()
+        return _SILVERM_FASTMOVE_MODE_OVERRIDE
+
+
 # ── GOLDM F-move delta hedge (BUY/SELL FUT rebalance, price-triggered) ────────
 
 def is_goldm_hedge_enabled(env_default: bool) -> bool:
@@ -636,6 +733,95 @@ def toggle_goldm_hedge_enabled(env_default: bool) -> bool:
         _GOLDM_HEDGE_ENABLED_OVERRIDE = not current
         _save_overrides()
         return _GOLDM_HEDGE_ENABLED_OVERRIDE
+
+
+# ── GOLDM fallback tiers (FUT and BUY-option) ────────────────────────────────
+# Live toggles for the two fallback tiers used when SELL-option can't fire.
+# Kept as separate booleans (not a single tri-state) so either can be disabled
+# independently without touching the other or the parent engine.
+
+def is_goldm_hedge_fallback_fut_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE
+                if _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE is not None else env_default)
+
+
+def toggle_goldm_hedge_fallback_fut(env_default: bool) -> bool:
+    global _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE
+    with _lock:
+        current = (_GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE
+                   if _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE is not None else env_default)
+        _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE = not current
+        _save_overrides()
+        return _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE
+
+
+def is_goldm_hedge_fallback_buyopt_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE
+                if _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE is not None else env_default)
+
+
+def toggle_goldm_hedge_fallback_buyopt(env_default: bool) -> bool:
+    global _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE
+    with _lock:
+        current = (_GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE
+                   if _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE is not None else env_default)
+        _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE = not current
+        _save_overrides()
+        return _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE
+
+
+# ── GOLDM fast-move guard (10-sec circuit breaker) ───────────────────────────
+# Independent from the goldm delta-hedge engine — separate on/off switch, and
+# a three-way mode (DISABLED · ALERT · AUTO). AUTO's one live effect on other
+# engines is that on trigger it flips is_goldm_hedge_enabled off for the day
+# (setter below).
+
+_GOLDM_FASTMOVE_MODES = ("DISABLED", "ALERT", "AUTO")
+
+
+def is_goldm_fastmove_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_GOLDM_FASTMOVE_ENABLED_OVERRIDE
+                if _GOLDM_FASTMOVE_ENABLED_OVERRIDE is not None else env_default)
+
+
+def toggle_goldm_fastmove_enabled(env_default: bool) -> bool:
+    global _GOLDM_FASTMOVE_ENABLED_OVERRIDE
+    with _lock:
+        current = (_GOLDM_FASTMOVE_ENABLED_OVERRIDE
+                   if _GOLDM_FASTMOVE_ENABLED_OVERRIDE is not None else env_default)
+        _GOLDM_FASTMOVE_ENABLED_OVERRIDE = not current
+        _save_overrides()
+        return _GOLDM_FASTMOVE_ENABLED_OVERRIDE
+
+
+def get_goldm_fastmove_mode(env_default: str) -> str:
+    with _lock:
+        mode = (_GOLDM_FASTMOVE_MODE_OVERRIDE
+                if _GOLDM_FASTMOVE_MODE_OVERRIDE is not None else env_default)
+    return mode if mode in _GOLDM_FASTMOVE_MODES else "ALERT"
+
+
+def set_goldm_fastmove_mode(value: Optional[str]) -> None:
+    global _GOLDM_FASTMOVE_MODE_OVERRIDE
+    with _lock:
+        _GOLDM_FASTMOVE_MODE_OVERRIDE = value if value in _GOLDM_FASTMOVE_MODES else None
+        _save_overrides()
+
+
+def cycle_goldm_fastmove_mode(env_default: str) -> str:
+    global _GOLDM_FASTMOVE_MODE_OVERRIDE
+    with _lock:
+        current = (_GOLDM_FASTMOVE_MODE_OVERRIDE
+                   if _GOLDM_FASTMOVE_MODE_OVERRIDE is not None else env_default)
+        if current not in _GOLDM_FASTMOVE_MODES:
+            current = "ALERT"
+        idx = (_GOLDM_FASTMOVE_MODES.index(current) + 1) % len(_GOLDM_FASTMOVE_MODES)
+        _GOLDM_FASTMOVE_MODE_OVERRIDE = _GOLDM_FASTMOVE_MODES[idx]
+        _save_overrides()
+        return _GOLDM_FASTMOVE_MODE_OVERRIDE
 
 
 # ── Partial profit booking (1-min cron) ───────────────────────────────────────
@@ -775,6 +961,29 @@ def toggle_orderflow_enabled(env_default: bool) -> bool:
         _ORDERFLOW_ENABLED_OVERRIDE = not current
         _save_overrides()
         return _ORDERFLOW_ENABLED_OVERRIDE
+
+
+def is_iv_scanner_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_IV_SCANNER_ENABLED_OVERRIDE
+                if _IV_SCANNER_ENABLED_OVERRIDE is not None else env_default)
+
+
+def set_iv_scanner_enabled(value: Optional[bool]) -> None:
+    global _IV_SCANNER_ENABLED_OVERRIDE
+    with _lock:
+        _IV_SCANNER_ENABLED_OVERRIDE = value
+        _save_overrides()
+
+
+def toggle_iv_scanner_enabled(env_default: bool) -> bool:
+    global _IV_SCANNER_ENABLED_OVERRIDE
+    with _lock:
+        current = (_IV_SCANNER_ENABLED_OVERRIDE
+                   if _IV_SCANNER_ENABLED_OVERRIDE is not None else env_default)
+        _IV_SCANNER_ENABLED_OVERRIDE = not current
+        _save_overrides()
+        return _IV_SCANNER_ENABLED_OVERRIDE
 
 
 def get_orderflow_symbols(env_default: list) -> list:
@@ -988,6 +1197,11 @@ def get_all_overrides() -> dict:
             "ng_fmove_hedge_enabled": _NG_FMOVE_HEDGE_ENABLED_OVERRIDE,
             "silverm_hedge_enabled": _SILVERM_HEDGE_ENABLED_OVERRIDE,
             "silverm_ladder_enabled": _SILVERM_LADDER_ENABLED_OVERRIDE,
+            "silverm_profit_hedge_enabled": _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE,
+            "silverm_fastmove_enabled": _SILVERM_FASTMOVE_ENABLED_OVERRIDE,
+            "silverm_fastmove_mode": _SILVERM_FASTMOVE_MODE_OVERRIDE,
+        "silverm_fastmove_enabled": _SILVERM_FASTMOVE_ENABLED_OVERRIDE,
+        "silverm_fastmove_mode": _SILVERM_FASTMOVE_MODE_OVERRIDE,
             "goldm_hedge_enabled": _GOLDM_HEDGE_ENABLED_OVERRIDE,
             "straddle_defense_enabled": _STRADDLE_DEFENSE_ENABLED_OVERRIDE,
             "straddle_defense_mode": _STRADDLE_DEFENSE_MODE_OVERRIDE,

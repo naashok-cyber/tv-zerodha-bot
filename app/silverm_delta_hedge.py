@@ -216,8 +216,12 @@ def _pick_wing(
                 break  # for this strike, don't add more lots than needed
 
     if not scored:
-        # Nothing hit target — pick the (strike, lots) that minimizes |residual|
-        # anyway, still capped at max_lots.
+        # Nothing hit the residual target with 1..max_lots. Scan 0..max_lots
+        # per strike and pick the (strike, lots) that minimizes |residual|.
+        # Including lots=0 catches the "any BUY overshoots" case — the book
+        # was already closer to neutral than any single-lot correction would
+        # leave it. In that case we advance the anchor without placing an
+        # order (caller sees lots=0 and takes the skip-and-advance branch).
         fallback: list[tuple[float, int, int, Any, float, float, float]] = []
         for r in cands:
             sym = r.tradingsymbol
@@ -239,19 +243,40 @@ def _pick_wing(
             d_per_lot = d_unit * lot_units
             if d_per_lot * need_sign <= 0:
                 continue
-            wing_kg = d_per_lot * max_lots
-            residual = book_delta_kg + wing_kg
             cost = ltp * lot_units
             oi_bucket = -min(oi // 500, 20)
-            fallback.append((abs(residual), max_lots, oi_bucket, r, d_per_lot, residual, cost))
+            # Scan 0..max_lots for this strike. lots=0 = "don't hedge, book is
+            # already closer to zero than any BUY would leave it".
+            best_for_strike: tuple[float, int, float] | None = None
+            for lots in range(0, max_lots + 1):
+                wing_kg = d_per_lot * lots
+                residual = book_delta_kg + wing_kg
+                if best_for_strike is None or abs(residual) < best_for_strike[0]:
+                    best_for_strike = (abs(residual), lots, residual)
+            if best_for_strike is None:
+                continue
+            _abs_r, best_lots, best_residual = best_for_strike
+            fallback.append((_abs_r, best_lots, oi_bucket, r, d_per_lot, best_residual, cost))
         if not fallback:
             log.warning("%s no usable %s wing found (min_oi=%d, δ∈[%.2f,%.2f])",
                         _LOG_PREFIX, opt_type, min_oi, min_d, max_d)
             return None
         fallback.sort()
         _abs, lots, _oi, inst, d_per_lot, residual, _cost = fallback[0]
-        log.info("%s wing FALLBACK (max_lots didn't zero): %s x%d Δ/lot=%+.3fkg residual=%+.3fkg",
-                 _LOG_PREFIX, inst.tradingsymbol, lots, d_per_lot, residual)
+        if lots == 0:
+            # Even 1 lot of the closest-fit wing overshoots more than doing
+            # nothing. Return so caller advances anchor without placing an
+            # order — otherwise we'd re-log "BREACHED" every tick.
+            log.info(
+                "%s wing FALLBACK: 0 lots optimal (any BUY overshoots book δ=%+.3fkg "
+                "vs closest wing Δ/lot=%+.3fkg) — skip + advance anchor",
+                _LOG_PREFIX, book_delta_kg, d_per_lot,
+            )
+        else:
+            log.info(
+                "%s wing FALLBACK (max_lots didn't zero): %s x%d Δ/lot=%+.3fkg residual=%+.3fkg",
+                _LOG_PREFIX, inst.tradingsymbol, lots, d_per_lot, residual,
+            )
         return inst, lots, d_per_lot, residual
 
     scored.sort()
@@ -497,6 +522,25 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             )
             return
         wing_inst, lots, d_per_lot_kg, residual_kg = picked
+
+        # Fix-1: fallback path may return lots=0 when every 1..max_lots overshoots
+        # more than doing nothing. Treat as skip: advance anchor, no order.
+        if lots == 0:
+            log.info(
+                "%s [SKIP-OVERSHOOT] |δ|=%.3fkg but any 1-lot BUY overshoots "
+                "(min wing Δ/lot=%+.3fkg) — advancing anchor to F=%.0f without ordering",
+                _LOG_PREFIX, abs(total_delta_kg), d_per_lot_kg, F_now,
+            )
+            hedge_state["F_anchor"] = F_now
+            _save_state(settings, hedge_state)
+            _telegram(
+                settings,
+                f"<b>[SILVERM hedge · SKIPPED]</b> hedge would overshoot\n"
+                f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f})\n"
+                f"δ: {total_delta_kg:+.2f} kg | min wing Δ/lot: {d_per_lot_kg:+.2f} kg\n"
+                f"Anchor advanced; no order placed.",
+            )
+            return
 
         log.info(
             "%s HEDGE PLAN: BUY %d lot %s (Δ/lot=%+.3fkg) → residual δ=%+.3fkg",

@@ -422,7 +422,7 @@ class Settings(BaseSettings):
     # an iron condor/butterfly over time. Live-toggleable at /control.
     SILVERM_HEDGE_ENABLED: bool = False
     SILVERM_HEDGE_TRIGGER_INR: float = 1500.0    # ₹/kg move from anchor (~0.6%)
-    SILVERM_HEDGE_MAX_RESIDUAL_KG: float = 0.5   # accept hedge if book |δ| ≤ this after
+    SILVERM_HEDGE_MAX_RESIDUAL_KG: float = 1.0   # accept hedge if book |δ| ≤ this after; 1.0 closes the "any 1-lot overshoots" dead zone (min wing Δ/lot ≈ 1.0-1.4kg)
     SILVERM_HEDGE_MAX_LOTS_PER_STEP: int = 3     # cap lots per hedge fire
     SILVERM_HEDGE_WING_MIN_OI: int = 200         # skip wing strikes thinner than this
     SILVERM_HEDGE_WING_MIN_DELTA: float = 0.10   # skip wings with |δ| < this (too far OTM)
@@ -447,6 +447,55 @@ class Settings(BaseSettings):
     SILVERM_LADDER_MAX_HEDGES_PER_DAY: int = 3
     SILVERM_LADDER_FREEZE_BEFORE_MIN: int = 30   # no fires in last N min before squareoff
     SILVERM_LADDER_STATE_PATH: str = "data/silverm_ladder_state.json"
+
+    # ── SILVERM profit-hedge (M2M-triggered iron-condor conversion) ──────────
+    # Polls Kite's `m2m` field (today's intraday P&L change) summed across all
+    # SILVERM legs. When it crosses ≥ TRIGGER_INR (default ₹10,000), BUYs
+    # protective long wings — LOTS each of CE_STRIKE and PE_STRIKE — to convert
+    # the short strangle into an iron condor and cap tail risk on the winnings
+    # already booked. Re-arms after M2M drops back below REARM_INR (default 0)
+    # so it can fire again if the book oscillates around the trigger.
+    #
+    # One-shot per arm cycle (won't repeat until re-arm). MAX_FIRES_PER_DAY
+    # bounds total fires. COOLDOWN_MIN prevents rapid re-fire.
+    SILVERM_PROFIT_HEDGE_ENABLED: bool = True
+    SILVERM_PROFIT_HEDGE_TRIGGER_INR: float = 10_000.0
+    SILVERM_PROFIT_HEDGE_REARM_INR: float = 0.0
+    SILVERM_PROFIT_HEDGE_LOTS: int = 3
+    SILVERM_PROFIT_HEDGE_CE_STRIKE: int = 250_000
+    SILVERM_PROFIT_HEDGE_PE_STRIKE: int = 240_000
+    SILVERM_PROFIT_HEDGE_MAX_FIRES_PER_DAY: int = 3
+    SILVERM_PROFIT_HEDGE_COOLDOWN_MIN: int = 10
+    SILVERM_PROFIT_HEDGE_POLL_SECONDS: int = 15
+    SILVERM_PROFIT_HEDGE_STATE_PATH: str = "data/silverm_profit_hedge_state.json"
+
+    # ── SILVERM fast-move guard (rolling-window δ-neutralize) ────────────────
+    # Independent of the 1-min silverm delta hedge. Polls SILVERM front FUT
+    # every POLL_SECONDS, keeps a rolling ~20-min price history, checks 3 rules
+    # (5/10/15-min windows) each tick. On any breach, computes current book δ
+    # and — if |δ| > RESIDUAL_KG — BUYs the OTM wing that lands residual ≤
+    # RESIDUAL_KG. Higher lot cap than the main hedge (MAX_LOTS) so a fast move
+    # gets fully neutralized in one shot. Bidirectional.
+    #
+    # Rules — each is |ΔF|/kg over the named window, symmetric:
+    #   R1  5-min   ≥ ₹1,000
+    #   R2 10-min   ≥ ₹1,500
+    #   R3 15-min   ≥ ₹2,000
+    #
+    # Modes: DISABLED · ALERT (poll + Telegram, no orders) · AUTO (act).
+    # Default AUTO — action is delta-neutralize (mild, same as main hedge).
+    # AUTO fire also advances the main hedge's anchor so it doesn't re-fire.
+    SILVERM_FASTMOVE_ENABLED: bool = True
+    SILVERM_FASTMOVE_MODE: str = "AUTO"  # DISABLED | ALERT | AUTO
+    SILVERM_FASTMOVE_POLL_SECONDS: int = 10
+    SILVERM_FASTMOVE_5MIN_INR: float = 1_000.0
+    SILVERM_FASTMOVE_10MIN_INR: float = 1_500.0
+    SILVERM_FASTMOVE_15MIN_INR: float = 2_000.0
+    SILVERM_FASTMOVE_RESIDUAL_KG: float = 1.0    # target |book δ| after fire
+    SILVERM_FASTMOVE_MAX_LOTS: int = 6           # lot cap per fire (2× main hedge)
+    SILVERM_FASTMOVE_COOLDOWN_MIN: int = 5
+    SILVERM_FASTMOVE_MAX_FIRES_PER_DAY: int = 5
+    SILVERM_FASTMOVE_STATE_PATH: str = "data/silverm_fastmove_state.json"
 
     # ── NATURALGAS half-exit (profit-lock; piggybacks on delta-hedge cron) ────
     # Default True here (instead of in .env) so the running container picks it
@@ -585,6 +634,37 @@ class Settings(BaseSettings):
     GOLDM_HEDGE_OPT_MIN_OI: int = 200
     # If option-expiry T falls below this, skip (premium too dust). In years.
     GOLDM_HEDGE_OPT_MIN_T_YEARS: float = 4.0 / (365.25 * 24)  # 4 hours
+    # Fallback ladder: when Tier 1 (SELL option) can't fire — no options in book,
+    # expiry too close, no strike passes filters, or Kite rejects — the engine
+    # tries Tier 2 (SEP FUT hedge) and then Tier 3 (BUY option, ITM-only on
+    # expiry day). Both default on; each is live-toggleable on /control.
+    GOLDM_HEDGE_FALLBACK_FUT_ENABLED: bool = True
+    GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED: bool = True
+
+    # ── GOLDM fast-move guard (10-sec ladder, catastrophic-move circuit-break) ──
+    # Independent engine from the F-move hedge above. Polls GOLDM SEP FUT every
+    # POLL_SECONDS, maintains a rolling 35-min price history, checks four rules
+    # each tick and (in AUTO mode) closes all SHORT GOLDM legs on the first
+    # breach. Bidirectional (up or down); one-shot per day (manual reset only).
+    #
+    # Rules — each threshold is the |ΔF| that trips it, symmetric:
+    #   R1 5-min   ≥ ₹600
+    #   R2 10-min  ≥ ₹850
+    #   R3 15-min  ≥ ₹1000
+    #   R4 max-min in last HARD_LOOKBACK_MIN minutes ≥ ₹1500 (unsigned range)
+    #
+    # Modes: DISABLED · ALERT (poll + Telegram, no orders) · AUTO (poll +
+    # Telegram + SHORT-only squareoff + freeze hedge engine for the day).
+    # Default ALERT — flip to AUTO from /control after observing for a day.
+    GOLDM_FASTMOVE_ENABLED: bool = True
+    GOLDM_FASTMOVE_MODE: str = "ALERT"  # DISABLED | ALERT | AUTO
+    GOLDM_FASTMOVE_POLL_SECONDS: int = 10
+    GOLDM_FASTMOVE_5MIN_INR: float = 600.0
+    GOLDM_FASTMOVE_10MIN_INR: float = 850.0
+    GOLDM_FASTMOVE_15MIN_INR: float = 1000.0
+    GOLDM_FASTMOVE_HARD_INR: float = 1500.0
+    GOLDM_FASTMOVE_HARD_LOOKBACK_MIN: int = 30
+    GOLDM_FASTMOVE_STATE_PATH: str = "data/goldm_fastmove_state.json"
 
     # ── Order-flow recorder (footprint from the live tick stream) ────────────
     # Rides the OrderWatcher WebSocket — no REST quota, no second connection.
@@ -602,6 +682,20 @@ class Settings(BaseSettings):
     ORDERFLOW_IMBALANCE_RATIO: float = 3.0    # diagonal ask/bid ratio
     ORDERFLOW_IMBALANCE_MIN_PCT: float = 1.0  # min cell size as % of bar volume
     ORDERFLOW_STACK_LEN: int = 3              # consecutive rows = a stacked level
+
+    # ── F&O IV screener (app/iv_scanner.py) ──────────────────────────────────
+    # Read-only ATM-IV scan across every NFO underlying, ranked by IV/HV20.
+    # Read at /iv. Default OFF; live-toggleable at /control.
+    IV_SCANNER_ENABLED: bool = False
+    IV_SCANNER_MIN_DTE_DAYS: int = 2          # skip expiry-week noise; roll to next
+    IV_SCANNER_MAX_SPREAD_PCT: float = 8.0    # wider top-of-book = IV not tradeable
+    IV_SCANNER_MIN_OI: int = 100              # 0 disables the OI filter
+    IV_SCANNER_HV_LOOKBACK_DAYS: int = 120    # daily candles pulled for HV20/HV60
+    IV_SCANNER_RETENTION_DAYS: int = 5        # intraday rows; daily closes live in stock_hv
+    IV_SCANNER_PERCENTILE_LOOKBACK_DAYS: int = 365
+    IV_SCANNER_PERCENTILE_MIN_SESSIONS: int = 60   # below this, percentile stays null
+    IV_SCANNER_ALERT_IV_HV: float = 1.5       # alert when IV >= this x HV20 …
+    IV_SCANNER_ALERT_MIN_IV_PCT: float = 40.0  # … and IV is at least this rich
 
 
 @lru_cache(maxsize=1)

@@ -396,6 +396,58 @@ class OrderFlowCell(Base):
     bar: Mapped[OrderFlowBar] = relationship("OrderFlowBar", back_populates="cells")
 
 
+class StockIvSnapshot(Base):
+    """One ATM IV reading per NFO underlying per scan — written by iv_scanner.
+
+    Distinct from IvSnapshot, which is straddle-position-scoped. This table is
+    universe-scoped (every F&O name, held or not) and is what accumulates the
+    history that IV percentile needs; until it has ~60 sessions the scanner
+    ranks on iv_hv_ratio instead."""
+
+    __tablename__ = "stock_iv_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    underlying: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    expiry: Mapped[date | None] = mapped_column(Date, nullable=True)
+    fut_price: Mapped[float | None] = mapped_column(Float)
+    atm_strike: Mapped[float | None] = mapped_column(Float)
+    ce_iv_pct: Mapped[float | None] = mapped_column(Float)
+    pe_iv_pct: Mapped[float | None] = mapped_column(Float)
+    atm_iv_pct: Mapped[float | None] = mapped_column(Float)   # mean of the two legs
+    hv20_pct: Mapped[float | None] = mapped_column(Float)     # copied from StockHv at scan time
+    iv_hv_ratio: Mapped[float | None] = mapped_column(Float)
+    iv_percentile: Mapped[float | None] = mapped_column(Float)  # null until history is deep enough
+    # Liquidity context — the reason a row is or isn't trustworthy.
+    ce_spread_pct: Mapped[float | None] = mapped_column(Float)
+    pe_spread_pct: Mapped[float | None] = mapped_column(Float)
+    min_oi: Mapped[int | None] = mapped_column(Integer)
+    skipped_reason: Mapped[str | None] = mapped_column(String(32))
+
+
+class StockHv(Base):
+    """One row per underlying per day: realised-vol baseline + that day's IV close.
+
+    Two jobs write here — the pre-open HV job fills hv20/hv60, and the same job
+    rolls the previous session's last StockIvSnapshot into atm_iv_close_pct.
+    Keeping the daily IV close here (rather than reading it back out of the
+    intraday table) is what lets StockIvSnapshot stay on a 5-day retention while
+    the percentile distribution keeps a full year: 216 rows/day, not 16k."""
+
+    __tablename__ = "stock_hv"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    underlying: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    as_of: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    hv20_pct: Mapped[float | None] = mapped_column(Float)
+    hv60_pct: Mapped[float | None] = mapped_column(Float)
+    atm_iv_close_pct: Mapped[float | None] = mapped_column(Float)
+
+    __table_args__ = (
+        UniqueConstraint("underlying", "as_of", name="uq_stock_hv_underlying_day"),
+    )
+
+
 # ── Shared session factory (set by main.py lifespan; used by webauthn_routes) ─
 
 _factory: Any = None

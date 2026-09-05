@@ -49,6 +49,7 @@ app/
   ng_fmove_hedge.py  — NG 2nd trigger: F-move → SELL ATM (own cron :55)
   hedge_tunables.py  — Registry of live-editable rebalance thresholds (drives /control)
   orderflow.py       — Tick-stream bid×ask footprint recorder (read-only; /orderflow)
+  iv_scanner.py      — F&O ATM-IV screener ranked by IV/HV20 (read-only; /iv)
   scheduled_straddle.py — Automated short straddles (CRUDEOILM + NATURALGAS)
   straddle_defense.py — 1-min short-straddle monitor: IV alerts + wing hedging
   webauthn_routes.py — Dashboard login (password → session cookie)
@@ -83,7 +84,7 @@ POST /webhook → AlertPayload validation → IP + HMAC check → idempotency de
 2. **MCX contract size**: Kite's instruments.csv says `lot_size=1` for MCX options — real multipliers come from `MCX_LOT_UNITS` in symbol_mapper (CRUDEOILM 10, NATURALGAS 1250, GOLDM 10, SILVERM 5, …).
 3. **Routing**: NATURALGAS/NATGASMINI → MCX **futures**, not options — unless the payload carries an explicit `option_type` (EMA analyzer does), which routes to options.
 4. **Paper/live isolation**: real squareoff/hedge jobs must filter `Order.dry_run == False`; guards and analytics are mode-scoped on `ClosedTrade.dry_run`. Never let one mode touch the other's rows.
-5. **Kite rate limits**: 1 req/sec quotes — the five 1-min crons are offset by `second=` (hedge `:05`, ema `:15`, paper `:20`, partial `:35`, defense `:50`); route new quote/ltp calls through `app.orders.throttled_quote_call`.
+5. **Kite rate limits**: 1 req/sec quotes — the five 1-min crons are offset by `second=` (hedge `:05`, ema `:15`, paper `:20`, partial `:35`, defense `:50`); the 5-min IV screener sits at `:57` to stay clear of them all. Route new quote/ltp calls through `app.orders.throttled_quote_call`.
 6. **The *band* delta hedge is ONE dispatcher job** — the *code* is split per scrip (`ng_delta_hedge.py` / `crudeoilm_delta_hedge.py` over `hedge_core.py`), the *tick* is not; never add a second band cron (jobs would race the quote bucket + margin). F-move engines (`ng_fmove` :55, `crudeoilm_fmove` :25, `goldm` :45, `silverm` :30) *are* separate crons — that's fine only because each is offset by `second=` and no-ops instantly when disabled. Leg filtering must use `_matches_underlying` (substring matches the wrong book: `"CRUDEOIL"` prefixes `"CRUDEOILM…"`).
 7. **Partial booking** uses `orders.place_entry` for the reducing order, not `square_off` (its 30s per-symbol dedup would swallow a real exit right after); GTT resized **before** the reducing order goes out.
 8. **Entry wings** record `HedgeAction(trigger="entry")` — that value excludes them from straddle_defense's proposals and timed unwinds.

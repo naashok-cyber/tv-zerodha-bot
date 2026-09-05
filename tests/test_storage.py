@@ -45,6 +45,8 @@ EXPECTED_TABLES = {
     "hedge_actions",
     "orderflow_bars",
     "orderflow_cells",
+    "stock_iv_snapshots",
+    "stock_hv",
 }
 
 
