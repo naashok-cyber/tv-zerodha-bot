@@ -48,7 +48,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, time as dtime, timedelta
 from typing import Any, Optional
 
 log = logging.getLogger(__name__)
@@ -145,6 +145,19 @@ def reset_state(settings: Any) -> bool:
     return changed
 
 
+def _before_session_floor(settings: Any) -> bool:
+    """True before SILVERM_ENGINE_START_TIME IST — the opening quotes aren't
+    tradeable prices, and a baseline taken from them poisons the whole day."""
+    from app.config import IST
+    raw = str(getattr(settings, "SILVERM_ENGINE_START_TIME", "09:10"))
+    try:
+        h, m = (int(x) for x in raw.split(":"))
+    except ValueError:
+        log.warning("%s bad SILVERM_ENGINE_START_TIME=%r — ignoring gate", _LOG_PREFIX, raw)
+        return False
+    return datetime.now(IST).time() < dtime(h, m)
+
+
 def _liquidation_pnl(settings: Any, kite: Any) -> Optional[float]:
     """P&L across open SILVERM legs marked at the price that CLOSES each leg.
 
@@ -169,6 +182,7 @@ def _liquidation_pnl(settings: Any, kite: Any) -> Optional[float]:
         return 0.0
 
     units = int(settings.MCX_LOT_UNITS.get(_UNDERLYING, 1))
+    max_spread_pct = float(getattr(settings, "SILVERM_PROFIT_HEDGE_MAX_SPREAD_PCT", 5.0))
     keys = [f"{_EXCHANGE}:{p['tradingsymbol']}" for p in legs]
     try:
         quotes = throttled_quote_call(kite.quote, keys)
@@ -185,6 +199,15 @@ def _liquidation_pnl(settings: Any, kite: Any) -> Optional[float]:
         if bid <= 0 or ask <= 0:
             log.warning("%s one-sided book on %s (bid=%.2f ask=%.2f) — skipping tick",
                         _LOG_PREFIX, p["tradingsymbol"], bid, ask)
+            return None
+        # A two-sided book can still be junk: pre-open and thin-strike quotes go
+        # absurdly wide, and marking shorts against that ask fabricates a loss
+        # big enough to poison the day's baseline.
+        spread_pct = (ask - bid) / ((ask + bid) / 2) * 100
+        if spread_pct > max_spread_pct:
+            log.warning("%s book too wide on %s (bid=%.2f ask=%.2f, %.1f%% > %.1f%%) "
+                        "— skipping tick", _LOG_PREFIX, p["tradingsymbol"], bid, ask,
+                        spread_pct, max_spread_pct)
             return None
         qty = int(p["quantity"])
         mark = ask if qty < 0 else bid
@@ -254,6 +277,9 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     if state.is_emergency_stop():
         return
     if state.get_session_invalid():
+        return
+
+    if _before_session_floor(settings):
         return
 
     try:

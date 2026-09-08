@@ -41,6 +41,20 @@ _UNDERLYING = "SILVERM"
 _EXCHANGE = "MCX"
 
 
+def _before_session_floor(settings: Any) -> bool:
+    """True before SILVERM_ENGINE_START_TIME IST — MCX opens 09:00 but the first
+    minutes quote stale or one-sided, and those prints are not tradeable."""
+    from app.config import IST
+
+    raw = str(getattr(settings, "SILVERM_ENGINE_START_TIME", "09:10"))
+    try:
+        h, m = (int(x) for x in raw.split(":"))
+    except ValueError:
+        log.warning("%s bad SILVERM_ENGINE_START_TIME=%r — ignoring gate", _LOG_PREFIX, raw)
+        return False
+    return datetime.now(IST).time() < dtime(h, m)
+
+
 def _matches_silverm(tradingsymbol: str) -> bool:
     if not tradingsymbol.startswith(_UNDERLYING):
         return False
@@ -292,6 +306,20 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     if state.is_emergency_stop():
         return
     if state.get_session_invalid():
+        return
+
+    # Before the session floor the FUT LTP is just yesterday's close. Recording
+    # it fills the rolling window with a flat stale price, and the first real
+    # print then reads as a fast move — that is an overnight gap, not a 5-min
+    # move, and on 2026-09-08 it bought a wing 4 seconds after the open. Drop
+    # anything already banked so the window starts clean at the floor.
+    if _before_session_floor(settings):
+        st = _load_state(settings)
+        stale = len(st.get("prices") or [])
+        if stale:
+            st["prices"] = []
+            _save_state(settings, st)
+            log.info("%s pre-open — cleared %d stale sample(s)", _LOG_PREFIX, stale)
         return
 
     try:

@@ -468,7 +468,17 @@ class Settings(BaseSettings):
     SILVERM_PROFIT_HEDGE_MAX_FIRES_PER_DAY: int = 3
     SILVERM_PROFIT_HEDGE_COOLDOWN_MIN: int = 10
     SILVERM_PROFIT_HEDGE_POLL_SECONDS: int = 60  # each tick costs one quote() against the 1 req/s bucket
+    # Reject a leg whose book is wider than this % of mid. Real SILVERM spreads
+    # run 0.3-1.2%; the pre-open quotes that produced a -₹1.76L baseline on
+    # 2026-09-08 were orders of magnitude wider.
+    SILVERM_PROFIT_HEDGE_MAX_SPREAD_PCT: float = 5.0
     SILVERM_PROFIT_HEDGE_STATE_PATH: str = "data/silverm_profit_hedge_state.json"
+
+    # Both SILVERM depth/price engines ignore ticks before this IST time. MCX
+    # opens 09:00 but the first minutes quote wide, stale or one-sided. On
+    # 2026-09-08 a pre-open baseline and a rolling window full of the previous
+    # close each placed real orders within a minute of the open.
+    SILVERM_ENGINE_START_TIME: str = "09:10"
 
     # ── SILVERM fast-move guard (rolling-window δ-neutralize) ────────────────
     # Independent of the 1-min silverm delta hedge. Polls SILVERM front FUT
