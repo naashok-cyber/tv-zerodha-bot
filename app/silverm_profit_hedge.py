@@ -1,7 +1,8 @@
-"""SILVERM profit-hedge — M2M-triggered iron-condor conversion.
+"""SILVERM profit-hedge — gain-triggered iron-condor conversion.
 
-Watches Kite's `m2m` field (today's intraday P&L change) summed across all
-open SILVERM legs. When it crosses ≥ TRIGGER_INR, BUYs LOTS each of two
+Marks every open SILVERM leg at the price that would CLOSE it (shorts at the
+ask, longs at the bid) and tracks the gain against a baseline taken at the
+first tick of the day. When that gain crosses ≥ TRIGGER_INR, BUYs LOTS of two
 protective long wings (default: SEP250000CE + SEP240000PE) to cap tail risk
 on winnings already booked — converts a naked short strangle into an iron
 condor at the moment the trade is going your way.
@@ -12,24 +13,35 @@ Design rationale (per user's Sep 4 request):
   - Long wings sized for symmetric ±δ contribution (250K CE + 240K PE at
     current F≈243K are both ~0.28-0.32 delta) → book stays roughly delta-
     neutral after the fire.
-  - One-shot per arm cycle. After firing, engine disarms until M2M drops
+  - One-shot per arm cycle. After firing, engine disarms until gain drops
     back below REARM_INR (default ₹0). This prevents rapid re-fire when
-    M2M oscillates around the trigger.
+    gain oscillates around the trigger.
   - MAX_FIRES_PER_DAY hard cap on total fires (default 3) prevents runaway.
 
-Every POLL_SECONDS (default 15s):
-  1. Read kite.positions() → sum `m2m` field across SILVERM legs.
-  2. If armed AND m2m ≥ TRIGGER_INR AND fires_today < MAX_FIRES_PER_DAY:
+Why not Kite's `m2m`/`pnl`: both mark at `last_price`. SILVERM strikes trade
+thinly enough that the last print is often stale and outside the live book,
+which manufactures profit that nobody will pay — the trigger then fires on an
+artefact. Depth-based liquidation marks remove that. `m2m` is also measured
+from the previous close, so a carried book shows a gain that has nothing to do
+with today's session.
+
+Every POLL_SECONDS:
+  1. kite.positions() + one throttled quote() → liquidation P&L across legs.
+  2. If armed AND (P&L - baseline) ≥ TRIGGER_INR AND fires_today < MAX_FIRES_PER_DAY:
        a. Check cooldown (COOLDOWN_MIN since last fire).
        b. Resolve CE + PE Instrument rows for configured strikes.
        c. BUY LOTS each at LIMIT@ask → escalate to MARKET after 20s.
        d. Mark armed=false, fires_today+=1, log fires + Telegram.
-  3. If NOT armed AND m2m ≤ REARM_INR:
+  3. If NOT armed AND gain ≤ REARM_INR:
        a. Re-arm: armed=true.
        b. Log re-arm event.
 
+A tick where any leg has a one-sided book is skipped entirely rather than
+falling back to `last_price` — firing on a bad quote is worse than not firing.
+
 State: data/silverm_profit_hedge_state.json — {date, armed, fires_today,
-last_fire_at, last_m2m, closed_orders[]}. Resets on date rollover.
+last_fire_at, baseline_pnl, last_pnl, last_gain, closed_orders[]}. Resets on
+date rollover; baseline_pnl=None re-baselines on the next tick.
 """
 from __future__ import annotations
 
@@ -59,7 +71,8 @@ def _load_state(settings: Any) -> dict:
     path = getattr(settings, "SILVERM_PROFIT_HEDGE_STATE_PATH", "")
     blank = {
         "date": today, "armed": True, "fires_today": 0,
-        "last_fire_at": None, "last_m2m": 0.0, "closed_orders": [],
+        "last_fire_at": None, "baseline_pnl": None, "last_pnl": 0.0,
+        "last_gain": 0.0, "closed_orders": [],
     }
     if not path or not os.path.exists(path):
         return blank
@@ -103,7 +116,9 @@ def snapshot(settings: Any) -> dict:
         "armed": bool(st.get("armed", True)),
         "fires_today": int(st.get("fires_today", 0)),
         "last_fire_at": st.get("last_fire_at"),
-        "last_m2m": float(st.get("last_m2m", 0.0)),
+        "baseline_pnl": st.get("baseline_pnl"),
+        "last_pnl": float(st.get("last_pnl", 0.0)),
+        "last_gain": float(st.get("last_gain", 0.0)),
         "trigger_inr": float(getattr(settings, "SILVERM_PROFIT_HEDGE_TRIGGER_INR", 10_000)),
         "rearm_inr": float(getattr(settings, "SILVERM_PROFIT_HEDGE_REARM_INR", 0)),
         "lots": int(getattr(settings, "SILVERM_PROFIT_HEDGE_LOTS", 3)),
@@ -121,6 +136,7 @@ def reset_state(settings: Any) -> bool:
     st["armed"] = True
     st["fires_today"] = 0
     st["last_fire_at"] = None
+    st["baseline_pnl"] = None  # re-baseline to wherever the book is on next tick
     st["closed_orders"] = []
     st["date"] = datetime.now(_IST).date().isoformat()
     _save_state(settings, st)
@@ -129,8 +145,17 @@ def reset_state(settings: Any) -> bool:
     return changed
 
 
-def _sum_silverm_m2m(kite: Any) -> Optional[float]:
-    """Sum Kite's `m2m` field across all open SILVERM legs. Returns None on error."""
+def _liquidation_pnl(settings: Any, kite: Any) -> Optional[float]:
+    """P&L across open SILVERM legs marked at the price that CLOSES each leg.
+
+    Shorts mark at the ask (closing a short means buying), longs at the bid.
+    Kite's own `m2m`/`pnl` fields mark at `last_price`, which on thin SILVERM
+    strikes can be a stale print sitting outside the current book — that prints
+    profit nobody will pay. Returns None if any leg has a one-sided book, so a
+    tick with an unusable quote aborts rather than triggering on a partial sum.
+    """
+    from app.orders import throttled_quote_call
+
     try:
         positions = kite.positions().get("net", []) or []
     except Exception as exc:
@@ -140,7 +165,31 @@ def _sum_silverm_m2m(kite: Any) -> Optional[float]:
             if p.get("exchange") == _EXCHANGE
             and int(p.get("quantity", 0)) != 0
             and _matches_silverm(p.get("tradingsymbol") or "")]
-    return sum(float(p.get("m2m", 0)) for p in legs)
+    if not legs:
+        return 0.0
+
+    units = int(settings.MCX_LOT_UNITS.get(_UNDERLYING, 1))
+    keys = [f"{_EXCHANGE}:{p['tradingsymbol']}" for p in legs]
+    try:
+        quotes = throttled_quote_call(kite.quote, keys)
+    except Exception as exc:
+        log.warning("%s quote() failed: %s — skipping tick", _LOG_PREFIX, exc)
+        return None
+
+    total = 0.0
+    for p in legs:
+        depth = (quotes.get(f"{_EXCHANGE}:{p['tradingsymbol']}") or {}).get("depth") or {}
+        buy, sell = depth.get("buy") or [], depth.get("sell") or []
+        bid = float(buy[0].get("price") or 0) if buy else 0.0
+        ask = float(sell[0].get("price") or 0) if sell else 0.0
+        if bid <= 0 or ask <= 0:
+            log.warning("%s one-sided book on %s (bid=%.2f ask=%.2f) — skipping tick",
+                        _LOG_PREFIX, p["tradingsymbol"], bid, ask)
+            return None
+        qty = int(p["quantity"])
+        mark = ask if qty < 0 else bid
+        total += (mark - float(p["average_price"])) * qty * units
+    return total
 
 
 def _resolve_wing(session_factory: Any, strike: int, opt_type: str, opt_expiry_hint: Any = None):
@@ -213,13 +262,27 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         log.debug("%s kite unavailable: %s", _LOG_PREFIX, exc)
         return
 
-    m2m = _sum_silverm_m2m(kite)
-    if m2m is None:
+    pnl = _liquidation_pnl(settings, kite)
+    if pnl is None:
         return
 
     now = datetime.now(IST)
     st = _load_state(settings)
-    st["last_m2m"] = m2m
+    st["last_pnl"] = pnl
+
+    # Session baseline: the trigger measures gain *from where the book opened
+    # today*, not absolute P&L from entry. A carried short strangle sits deep
+    # negative on entry basis, so an absolute +TRIGGER would never fire.
+    if st.get("baseline_pnl") is None:
+        st["baseline_pnl"] = pnl
+        st["last_gain"] = 0.0
+        _save_state(settings, st)
+        log.info("%s baselined at liquidation P&L ₹%+.0f (first tick today)",
+                 _LOG_PREFIX, pnl)
+        return
+    baseline = float(st["baseline_pnl"])
+    gain = pnl - baseline
+    st["last_gain"] = gain
 
     trigger = float(settings.SILVERM_PROFIT_HEDGE_TRIGGER_INR)
     rearm = float(settings.SILVERM_PROFIT_HEDGE_REARM_INR)
@@ -229,26 +292,26 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     ce_strike = int(settings.SILVERM_PROFIT_HEDGE_CE_STRIKE)
     pe_strike = int(settings.SILVERM_PROFIT_HEDGE_PE_STRIKE)
 
-    log.debug("%s tick: m2m=%+.0f armed=%s fires_today=%d",
-              _LOG_PREFIX, m2m, st.get("armed"), st.get("fires_today", 0))
+    log.info("%s tick: gain=%+.0f (liq P&L %+.0f vs baseline %+.0f) armed=%s fires=%d",
+             _LOG_PREFIX, gain, pnl, baseline, st.get("armed"), st.get("fires_today", 0))
 
-    # Re-arm path: if not armed and m2m has fallen back below rearm threshold.
-    if not st.get("armed", True) and m2m <= rearm:
+    # Re-arm path: if not armed and gain has fallen back below rearm threshold.
+    if not st.get("armed", True) and gain <= rearm:
         st["armed"] = True
-        log.warning("%s RE-ARMED (m2m=%+.0f ≤ rearm=%.0f)", _LOG_PREFIX, m2m, rearm)
+        log.warning("%s RE-ARMED (gain=%+.0f ≤ rearm=%.0f)", _LOG_PREFIX, gain, rearm)
         _telegram(
             settings,
             f"<b>[SILVERM profit-hedge · RE-ARMED]</b>\n"
-            f"today's M2M dropped to ₹{m2m:+,.0f} (≤ ₹{rearm:+,.0f}) — ready to fire again on next crossing of +₹{trigger:,.0f}",
+            f"today's gain dropped to ₹{gain:+,.0f} (≤ ₹{rearm:+,.0f}) — ready to fire again on next crossing of +₹{trigger:,.0f}",
         )
         _save_state(settings, st)
         return
 
-    # Fire path: armed AND m2m breached trigger AND under daily cap.
+    # Fire path: armed AND gain breached trigger AND under daily cap.
     if not st.get("armed", True):
         _save_state(settings, st)
         return
-    if m2m < trigger:
+    if gain < trigger:
         _save_state(settings, st)
         return
     if int(st.get("fires_today", 0)) >= max_fires:
@@ -269,8 +332,8 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         except (ValueError, TypeError):
             pass
 
-    log.warning("%s TRIGGER: today's M2M=₹%+.0f ≥ ₹%.0f — placing profit hedge",
-                _LOG_PREFIX, m2m, trigger)
+    log.warning("%s TRIGGER: today's gain=₹%+.0f ≥ ₹%.0f (liq P&L ₹%+.0f vs baseline ₹%+.0f) "
+                "— placing profit hedge", _LOG_PREFIX, gain, trigger, pnl, baseline)
 
     # Resolve wings.
     opt_expiry = _sample_open_expiry(kite, session_factory)
@@ -283,7 +346,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             settings,
             f"<b>[SILVERM profit-hedge · FAILED]</b>\n"
             f"missing wing instrument: CE@{ce_strike}={bool(ce_inst)}, PE@{pe_strike}={bool(pe_inst)}\n"
-            f"M2M=₹{m2m:+,.0f} · manual attention.",
+            f"gain=₹{gain:+,.0f} · manual attention.",
         )
         _save_state(settings, st)
         return
@@ -294,7 +357,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         _telegram(
             settings,
             f"<b>[SILVERM profit-hedge · DRY]</b>\n"
-            f"M2M=₹{m2m:+,.0f} ≥ ₹{trigger:,.0f}\n"
+            f"gain=₹{gain:+,.0f} ≥ ₹{trigger:,.0f}\n"
             f"would BUY {lots} lot {ce_inst.tradingsymbol}\n"
             f"would BUY {lots} lot {pe_inst.tradingsymbol}",
         )
@@ -330,19 +393,20 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     orders_row = st.get("closed_orders") or []
     orders_row.append({
         "at": now.isoformat(),
-        "m2m_at_trigger": m2m,
+        "gain_at_trigger": gain,
+        "liq_pnl_at_trigger": pnl,
         "orders": results,
     })
     st["closed_orders"] = orders_row
     _save_state(settings, st)
 
     lines = [f"<b>[SILVERM profit-hedge · TRIGGERED]</b>"]
-    lines.append(f"today's M2M ₹{m2m:+,.0f} crossed ₹{trigger:,.0f}")
+    lines.append(f"today's gain ₹{gain:+,.0f} crossed ₹{trigger:,.0f} (liq P&L ₹{pnl:+,.0f})")
     for r in results:
         tag = f"oid={r['oid']} ({r['mode']})" if r["oid"] else f"FAILED: {r['mode']}"
         lines.append(f"• BUY {r['lots']} lot {r['symbol']}  {tag}")
     lines.append("")
-    lines.append(f"fires today: {st['fires_today']}/{max_fires} · disarmed until M2M drops ≤ ₹{rearm:+,.0f}")
+    lines.append(f"fires today: {st['fires_today']}/{max_fires} · disarmed until gain drops ≤ ₹{rearm:+,.0f}")
     if failed:
         lines.append(f"⚠️  {failed} leg(s) failed — manual attention.")
     _telegram(settings, "\n".join(lines))

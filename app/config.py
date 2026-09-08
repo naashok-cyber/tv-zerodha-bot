@@ -448,13 +448,14 @@ class Settings(BaseSettings):
     SILVERM_LADDER_FREEZE_BEFORE_MIN: int = 30   # no fires in last N min before squareoff
     SILVERM_LADDER_STATE_PATH: str = "data/silverm_ladder_state.json"
 
-    # ── SILVERM profit-hedge (M2M-triggered iron-condor conversion) ──────────
-    # Polls Kite's `m2m` field (today's intraday P&L change) summed across all
-    # SILVERM legs. When it crosses ≥ TRIGGER_INR (default ₹10,000), BUYs
-    # protective long wings — LOTS each of CE_STRIKE and PE_STRIKE — to convert
-    # the short strangle into an iron condor and cap tail risk on the winnings
-    # already booked. Re-arms after M2M drops back below REARM_INR (default 0)
-    # so it can fire again if the book oscillates around the trigger.
+    # ── SILVERM profit-hedge (gain-triggered iron-condor conversion) ─────────
+    # Marks every SILVERM leg at its closing price (shorts at ask, longs at bid)
+    # from live depth, and measures the gain against a baseline taken at the
+    # first tick of the day. When that gain crosses ≥ TRIGGER_INR (default
+    # ₹10,000), BUYs protective long wings — LOTS each of CE_STRIKE and
+    # PE_STRIKE — to convert the short strangle into an iron condor and cap tail
+    # risk on the winnings already booked. Re-arms after the gain drops back
+    # below REARM_INR (default 0) so it can fire again if the book oscillates.
     #
     # One-shot per arm cycle (won't repeat until re-arm). MAX_FIRES_PER_DAY
     # bounds total fires. COOLDOWN_MIN prevents rapid re-fire.
@@ -466,7 +467,7 @@ class Settings(BaseSettings):
     SILVERM_PROFIT_HEDGE_PE_STRIKE: int = 240_000
     SILVERM_PROFIT_HEDGE_MAX_FIRES_PER_DAY: int = 3
     SILVERM_PROFIT_HEDGE_COOLDOWN_MIN: int = 10
-    SILVERM_PROFIT_HEDGE_POLL_SECONDS: int = 15
+    SILVERM_PROFIT_HEDGE_POLL_SECONDS: int = 60  # each tick costs one quote() against the 1 req/s bucket
     SILVERM_PROFIT_HEDGE_STATE_PATH: str = "data/silverm_profit_hedge_state.json"
 
     # ── SILVERM fast-move guard (rolling-window δ-neutralize) ────────────────

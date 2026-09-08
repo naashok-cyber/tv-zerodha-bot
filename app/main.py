@@ -5131,7 +5131,7 @@ async def control_page(
     spf_cls = "br2" if spf_enabled else "bg2"
     spf_arm_pill = "pg" if spf.get("armed") else "pa"
     spf_arm_label = "ARMED" if spf.get("armed") else f"FIRED @{(spf.get('last_fire_at') or '')[11:19]}"
-    spf_m2m = spf.get("last_m2m", 0)
+    spf_m2m = spf.get("last_gain", 0)
     spf_trig = spf.get("trigger_inr", 10000)
     spf_pct = (spf_m2m / spf_trig * 100) if spf_trig else 0
     spf_m2m_color = "#5cb85c" if spf_m2m >= spf_trig else ("#d99a2b" if spf_pct >= 50 else "var(--ink2)")
