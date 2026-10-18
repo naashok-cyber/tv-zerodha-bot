@@ -147,7 +147,9 @@ def _adx_regime_mult(
 
 # ── Hedge state: cooldown, daily hedge count, δ history (resets each day) ─────
 
-_DELTA_HISTORY_MAX = 15
+_DELTA_HISTORY_MAX = 15          # scheduled samples' worth; wake runs add more…
+_DELTA_HISTORY_KEEP = timedelta(minutes=45)   # …so history is also kept by time
+_SPACING_FRACTION = 0.8          # a sample counts once it is ≥ 0.8 x the cadence after the next
 
 
 def _blank_state(today: str) -> dict:
@@ -201,7 +203,38 @@ def _save_hedge_state(settings: Any, all_state: dict) -> None:
         log.error("%s failed to save hedge state %s: %s", _LOG_PREFIX, path, exc)
 
 
-def _delta_trend(history: list, delta_now: float, samples: int) -> str:
+def _spaced(history: list, samples: int, spacing_s: float, now: datetime | None) -> list[dict]:
+    """The last `samples` history entries at least `spacing_s` apart (and from
+    `now`), oldest first.
+
+    The trend / velocity reads assume one sample per scheduled check. A
+    live-price wake (app/tick_trigger.py) adds runs seconds apart, and three
+    raw samples could then span 30 s instead of 6 min — a wobble would read as
+    EXPANDING and tighten the band. Thinning by time keeps the window the
+    cadence it was tuned for. spacing_s = 0 (or untimed entries) keeps every
+    sample, the original behaviour.
+    """
+    if spacing_s <= 0:
+        return history[-samples:]
+    out: list[dict] = []
+    edge = now
+    for h in reversed(history):
+        try:
+            at = datetime.fromisoformat(h["at"])
+            gap = (edge - at).total_seconds() if edge is not None else None
+        except (KeyError, TypeError, ValueError):   # untimed / tz-naive legacy entry
+            return history[-samples:]
+        if gap is not None and gap < spacing_s:
+            continue
+        out.append(h)
+        edge = at
+        if len(out) == samples:
+            break
+    return list(reversed(out))
+
+
+def _delta_trend(history: list, delta_now: float, samples: int,
+                 spacing_s: float = 0.0, now: datetime | None = None) -> str:
     """Classify δ drift from recent history.
 
     "EXPANDING"   — |δ| is growing: the move is going against the book, hedge sooner.
@@ -211,17 +244,19 @@ def _delta_trend(history: list, delta_now: float, samples: int) -> str:
     Also reports whether the last `samples` steps all moved the same direction,
     which is the fast trend confirmation that ADX(10-min) is too slow to give.
     """
-    deltas = [float(h.get("delta", 0.0)) for h in history[-samples:]]
+    deltas = [float(h.get("delta", 0.0)) for h in _spaced(history, samples, spacing_s, now)]
     if len(deltas) < 1:
         return "UNKNOWN"
     return "EXPANDING" if abs(delta_now) > abs(deltas[0]) else "CONTRACTING"
 
 
-def _delta_velocity_confirms(history: list, delta_now: float, samples: int) -> bool:
+def _delta_velocity_confirms(history: list, delta_now: float, samples: int,
+                             spacing_s: float = 0.0, now: datetime | None = None) -> bool:
     """True when the last `samples` δ samples all stepped the same direction and
     that direction is pushing |δ| further from zero. Faster than the 10-min ADX,
     so a trend leg gets hedged early instead of after the move is done."""
-    series = [float(h.get("delta", 0.0)) for h in history[-samples:]] + [delta_now]
+    series = [float(h.get("delta", 0.0))
+              for h in _spaced(history, samples, spacing_s, now)] + [delta_now]
     if len(series) < samples + 1:
         return False
     steps = [b - a for a, b in zip(series, series[1:])]
@@ -735,12 +770,23 @@ def process_underlying(
         history = hedge_state.get("delta_history", [])
         vel_samples = spec.velocity_samples
 
-        # Classify against history *before* appending this tick's sample.
-        trend = _delta_trend(history, total_delta, vel_samples)
-        velocity_confirms = _delta_velocity_confirms(history, total_delta, vel_samples)
+        # Classify against history *before* appending this tick's sample, read
+        # at the scheduled cadence so wake runs can't shrink the window.
+        spacing_s = _SPACING_FRACTION * spec.interval_min * 60.0
+        trend = _delta_trend(history, total_delta, vel_samples, spacing_s, now)
+        velocity_confirms = _delta_velocity_confirms(
+            history, total_delta, vel_samples, spacing_s, now)
 
         history.append({"at": now.isoformat(), "delta": round(total_delta, 1)})
-        hedge_state["delta_history"] = history[-_DELTA_HISTORY_MAX:]
+        cutoff = now - _DELTA_HISTORY_KEEP
+        kept = []
+        for h in history:
+            try:
+                if datetime.fromisoformat(h["at"]) >= cutoff:
+                    kept.append(h)
+            except (KeyError, TypeError, ValueError):
+                pass
+        hedge_state["delta_history"] = kept[-max(_DELTA_HISTORY_MAX, 120):]
 
         _raw_base, _base_src = _notional_band_base(spec, F, settings)
         _adx_mult, _adx_val, _adx_regime = _adx_regime_mult(kite, futures, spec)

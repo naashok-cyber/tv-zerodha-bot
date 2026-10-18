@@ -499,3 +499,46 @@ def test_toggled_spec_reaches_the_dispatcher(cfg):
         assert [s.name for s in _build_specs(cfg)] == ["CRUDEOILM"]
     finally:
         state.set_crude_hedge_enabled(False)
+
+
+# ── trend read at the scheduled cadence, whatever the wake rate ─────────────
+
+def _timed(*pairs):
+    """(seconds offset, delta) → history entries, tz-aware like live state."""
+    from datetime import datetime, timedelta
+    from app.config import IST
+    t0 = datetime(2026, 10, 16, 17, 40, tzinfo=IST)
+    return [{"at": (t0 + timedelta(seconds=s)).isoformat(), "delta": d} for s, d in pairs], t0
+
+
+def test_wake_samples_seconds_apart_do_not_shrink_the_trend_window():
+    """Scheduled samples every 120 s show |δ| shrinking (1200 → 900); wake runs
+    in the last 30 s wobble upward. Raw last-3 would call it EXPANDING and
+    tighten the band; at the 2-min cadence it is still CONTRACTING."""
+    from datetime import timedelta
+    hist, t0 = _timed((0, 1300), (120, 1200), (240, 1050), (360, 900),
+                      (370, 940), (380, 960), (390, 980))
+    now = t0 + timedelta(seconds=400)
+    assert _delta_trend(hist, 990, 3) == "EXPANDING"                  # raw: fooled
+    assert _delta_trend(hist, 990, 3, 96.0, now) == "CONTRACTING"     # spaced: right
+
+
+def test_velocity_needs_steps_at_cadence_not_ticks():
+    from datetime import timedelta
+    # three quick same-direction wake steps inside 30 s
+    hist, t0 = _timed((0, 500), (120, 520), (240, 500), (250, 700), (260, 900), (270, 1100))
+    now = t0 + timedelta(seconds=280)
+    assert _delta_velocity_confirms(hist, 1300, 3)                       # raw: fooled
+    assert not _delta_velocity_confirms(hist, 1300, 3, 96.0, now)        # spaced: no trend
+    # a real trend at cadence still confirms
+    hist3, t0 = _timed((0, 300), (120, 700), (240, 1100), (360, 1500))
+    assert _delta_velocity_confirms(hist3, 1900, 3, 96.0, t0 + timedelta(seconds=480))
+
+
+def test_spacing_zero_and_legacy_entries_keep_old_behaviour():
+    hist = _hist(-200.0, -520.0, -840.0)
+    assert _delta_velocity_confirms(hist, -1180.0, 3, 0.0, None)
+    # tz-naive legacy entries fall back to raw samples instead of raising
+    from datetime import datetime
+    from app.config import IST
+    assert _delta_velocity_confirms(hist, -1180.0, 3, 96.0, datetime(2026, 7, 20, 22, 10, tzinfo=IST))
