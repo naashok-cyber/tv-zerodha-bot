@@ -34,6 +34,7 @@ definitions moved, the import paths did not.
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import datetime
 from typing import Any
 
@@ -75,6 +76,24 @@ log = logging.getLogger(__name__)
 
 _LOG_PREFIX = "[hedge_dispatch]"
 
+# One-off off-cadence runs requested by app/tick_trigger.py (live-price wake).
+# In-memory on purpose: a wake is only meaningful within this process, now.
+_RUN_REQUESTS: set[str] = set()
+_RUN_LOCK = threading.Lock()
+
+
+def request_run(name: str) -> None:
+    """Make `name`'s spec due on the next dispatcher run regardless of cadence."""
+    with _RUN_LOCK:
+        _RUN_REQUESTS.add(name)
+
+
+def _take_run_requests() -> set[str]:
+    with _RUN_LOCK:
+        out = set(_RUN_REQUESTS)
+        _RUN_REQUESTS.clear()
+    return out
+
 
 def _build_specs(settings: Any) -> list[HedgeSpec]:
     """Enabled hedge specs, most-volatile-first (NG leads CRUDEOILM).
@@ -113,10 +132,14 @@ def run_delta_hedge_job(settings: Any, session_factory: Any) -> None:
 
     now = datetime.now(IST)
     all_state = _load_hedge_state(settings)
+    requested = _take_run_requests()
     due = [
         s for s in specs
-        if _is_due(s, now, carryover=bool(_spec_state(all_state, s).get("carryover")))
+        if s.name in requested
+        or _is_due(s, now, carryover=bool(_spec_state(all_state, s).get("carryover")))
     ]
+    if requested:
+        log.info("%s live-price wake for %s", _LOG_PREFIX, sorted(requested))
     if not due:
         log.debug("%s nothing due at :%02d — specs=%s", _LOG_PREFIX, now.minute,
                   [f"{s.name}/{s.interval_min}m+{s.phase_min}" for s in specs])

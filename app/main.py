@@ -1174,9 +1174,16 @@ async def lifespan(app: FastAPI):
     )
     set_recorder(_orderflow)
 
+    # Live-price wake for the NG hedges. Last in the fan-out: it only ever
+    # asks the scheduler to run a job early, never trades on this thread.
+    from app.tick_trigger import TickTrigger, set_trigger
+    _tick_trigger = TickTrigger(settings_fn=get_settings)
+    set_trigger(_tick_trigger)
+
     def _fan_out_ticks(ticks: list[dict]) -> None:
         _trailing_manager.on_ticks(ticks)
         _orderflow.on_ticks(ticks)
+        _tick_trigger.on_ticks(ticks)
 
     _watcher = OrderWatcher(
         on_entry_filled=_on_entry_filled,
@@ -1204,6 +1211,18 @@ async def lifespan(app: FastAPI):
         watcher_subscribe_full_fn=_watcher_subscribe_full,
     )
     _scheduler.start()
+
+    def _wake_job(job_id: str) -> None:
+        # Bringing next_run_time forward keeps APScheduler's max_instances=1:
+        # a wake can't overlap a scheduled run of the same job. The cron
+        # trigger recomputes the following fire time as usual afterwards.
+        job = _scheduler.get_job(job_id)
+        if job is not None:
+            job.modify(next_run_time=datetime.now(IST))
+
+    _tick_trigger.set_wake_fn(_wake_job)
+    if _watcher is not None:
+        _tick_trigger.set_subscribe_fn(_watcher.subscribe)
     daily_session_check(now=datetime.now(IST))
     # Start watcher immediately if a valid token is already stored, so fill
     # events are not missed after a container restart (the watcher is also
@@ -5307,6 +5326,18 @@ async def control_page(
     from app import hedge_tunables as _ht
     fmove_tun   = _ht.all_effective(settings, "crudeoilm_fmove")
     ngfm_tun    = _ht.all_effective(settings, "ng_fmove")
+    ng_band_tun = _ht.all_effective(settings, "ng")
+    roll_tun    = _ht.all_effective(settings, "ng_roll")
+    tick_tun    = _ht.all_effective(settings, "ng_tick")
+
+    def _onoff(on: bool) -> tuple[str, str, str, str]:
+        """(pill class, pill label, button label, button class) — same look as the other job rows."""
+        return ("pg", "RUNNING", "Stop", "br2") if on else ("pr", "STOPPED", "Start", "bg2")
+
+    roll_pill, roll_label, roll_lbl, roll_cls = _onoff(bool(int(roll_tun["enabled"])))
+    tick_pill, tick_label, tick_lbl, tick_cls = _onoff(bool(int(tick_tun["enabled"])))
+    _wc = float(ng_band_tun["widen_cap"])
+    widen_txt = f"max widening &times;{_wc:g}" if _wc > 0 else "no widening cap"
     silverm_tun = _ht.all_effective(settings, "silverm")
     pb_enabled    = state.is_partial_booking_enabled(settings.PARTIAL_BOOKING_ENABLED)
     pb_pill       = "pg" if pb_enabled else "pm"
@@ -5727,7 +5758,7 @@ async def control_page(
         # background jobs
         + "<div class='card'><div class='ct'>Background Jobs</div>"
         + f"<div class='mdr'><div class='mdl'>NG Delta Hedge&ensp;<span class='pill {hedge_pill}'>{hedge_label}</span>"
-        + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 2 min (odd) &middot; incl. half-exit, BNF SL, straddle ladder</span></div>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 2 min (odd) &middot; {widen_txt} &middot; incl. half-exit, BNF SL, straddle ladder</span></div>"
         + "<form method='post' action='/control/ng-hedge/toggle' style='margin:0'>"
         + f"<button class='btn {hedge_cls}' type='submit'>{hedge_lbl}</button></form></div>"
         + f"<div class='mdr'><div class='mdl'>NG F-move Hedge&ensp;<span class='pill {ngfm_pill}'>{ngfm_label}</span>"
@@ -5737,6 +5768,14 @@ async def control_page(
         + "</span></div>"
         + "<form method='post' action='/control/ng-fmove-hedge/toggle' style='margin:0'>"
         + f"<button class='btn {ngfm_cls}' type='submit'>{ngfm_lbl}</button></form></div>"
+        + f"<div class='mdr'><div class='mdl'>NG Deep-ITM Roll&ensp;<span class='pill {roll_pill}'>{roll_label}</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;first step of both NG hedges &middot; buys back losing shorts at |&delta;| &ge; {roll_tun['itm_delta']:g} &middot; ATM sell only to undo overshoot ({roll_tun['sell_rolls_per_day']}/day)</span></div>"
+        + "<form method='post' action='/control/hedge-engine/ng_roll/toggle' style='margin:0'>"
+        + f"<button class='btn {roll_cls}' type='submit'>{roll_lbl}</button></form></div>"
+        + f"<div class='mdr'><div class='mdl'>NG Live-Price Wake&ensp;<span class='pill {tick_pill}'>{tick_label}</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;runs both NG hedges immediately on a &#8377;{tick_tun['wake_move_inr']:g} F move or an F-move trigger cross &middot; min gap {tick_tun['min_gap_sec']}s</span></div>"
+        + "<form method='post' action='/control/hedge-engine/ng_tick/toggle' style='margin:0'>"
+        + f"<button class='btn {tick_cls}' type='submit'>{tick_lbl}</button></form></div>"
         + f"<div class='mdr'><div class='mdl'>CRUDEOILM Delta Hedge&ensp;<span class='pill {crude_pill}'>{crude_label}</span>"
         + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 5 min (:02) &middot; band in barrels</span></div>"
         + "<form method='post' action='/control/crude-hedge/toggle' style='margin:0'>"
@@ -6140,6 +6179,39 @@ async def toggle_crude_hedge(
         )
     except Exception as exc:
         log.warning("CRUDEOILM delta-hedge toggle: telegram notify failed: %s", exc)
+    return Response(status_code=302, headers={"Location": "/control"})
+
+
+_ENGINE_TOGGLES = {
+    "ng_roll": "NG Deep-ITM Roll",
+    "ng_tick": "NG Live-Price Wake",
+}
+
+
+@app.post("/control/hedge-engine/{slug}/toggle")
+async def toggle_hedge_engine(
+    slug: str,
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    """Start/stop a hedge add-on whose on/off lives in its `enabled` tunable.
+
+    Stored as a hedge-tunable override, so it survives a redeploy exactly like
+    the values in its Rebalance Triggers card (which shows the same switch).
+    """
+    from app import hedge_tunables
+    from app.commodity_agents.notify import send_telegram
+
+    name = _ENGINE_TOGGLES.get(slug)
+    if name is None:
+        return Response(status_code=404)
+    on = bool(int(hedge_tunables.effective(settings, slug, "enabled")))
+    state.set_hedge_tunable(slug, "enabled", 0 if on else 1)
+    log.warning("%s toggled to %s via /control", name, not on)
+    try:
+        send_telegram(settings, f"⚡ {name} {'STOPPED' if on else 'STARTED'} via /control")
+    except Exception as exc:
+        log.warning("%s toggle: telegram notify failed: %s", name, exc)
     return Response(status_code=302, headers={"Location": "/control"})
 
 

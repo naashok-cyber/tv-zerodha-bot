@@ -8,7 +8,7 @@ Production algo-trading bot: TradingView webhooks + voice commands → Zerodha K
 
 | Working on… | Read first |
 |---|---|
-| `delta_hedge.py` / `hedge_core.py` / `hedge_ladder.py` / `itm_roll.py` / `*_delta_hedge.py` / `*_fmove_hedge.py` / `hedge_tunables.py` / `vega_guard.py` (band formula, vega-first buy-only mode, dispatcher, order ladder, live thresholds, granularity rule, why BANKNIFTY is excluded) | `docs/claude/delta-hedge.md` |
+| `delta_hedge.py` / `hedge_core.py` / `hedge_ladder.py` / `itm_roll.py` / `tick_trigger.py` / `*_delta_hedge.py` / `*_fmove_hedge.py` / `hedge_tunables.py` / `vega_guard.py` (band formula, vega-first buy-only mode, dispatcher, order ladder, live thresholds, granularity rule, why BANKNIFTY is excluded) | `docs/claude/delta-hedge.md` |
 | `scheduled_straddle.py`, `straddle_defense.py`, `entry_wings.py`, `partial_booking.py` | `docs/claude/straddles.md` |
 | `ema_analyzer.py` | `docs/claude/ema-analyzer.md` |
 | `orderflow.py`, `/orderflow`, tick-stream footprint (quote-rule classification, diagonal imbalances, why it costs no REST quota) | `docs/claude/orderflow.md` |
@@ -51,6 +51,7 @@ app/
   hedge_tunables.py  — Registry of live-editable rebalance thresholds (drives /control)
   vega_guard.py      — NG IV-episode guard: buys back shorts as IV rises; δ rebalance BUY-only while open
   itm_roll.py        — Optional rung 0 (off by default): buy back deep-ITM losing shorts, δ-sized ATM sell only to undo overshoot
+  tick_trigger.py    — Optional live-price wake (off by default): NG fut ticks → run the NG hedge jobs now via APScheduler
   orderflow.py       — Tick-stream bid×ask footprint recorder (read-only; /orderflow)
   iv_scanner.py      — F&O ATM-IV screener ranked by IV/HV20 (read-only; /iv)
   scheduled_straddle.py — Automated short straddles (CRUDEOILM + NATURALGAS)

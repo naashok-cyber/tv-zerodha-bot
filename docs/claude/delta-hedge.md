@@ -163,6 +163,12 @@ Runs at the top of the breach path in **both** NG engines (band in `hedge_core`,
 
 **Widen cap** (`ng` → `widen_cap`, `NG_HEDGE_WIDEN_CAP`, 0 = off): caps ADX-regime × escalation in `_compute_band`. ADX lagged the 2026-10-16 crash (16.3 at 17:50, 25 only at 18:05) and 7 hedges had escalated ×2.05, so the band sat clamped at ±2000 through the move. ADX has no continuation edge on NG (event study, 384 moves) — don't add ADX gates.
 
+## Live-price wake (`app/tick_trigger.py`, /control `ng_tick`, **off by default**)
+
+Not a hedger and not a cron (rule 6 holds). It rides the OrderWatcher's WebSocket fan-out (after trailing SL and order-flow) and watches the future the NG options settle into — the band and F-move engines hand it that contract via `tick_trigger.watch()` each tick. When F has moved `wake_move_inr` (₹1) since the last wake, or crosses the F-move engine's trigger from its anchor (once per anchor), it calls `delta_hedge.request_run("NATURALGAS")` (one off-cadence band run) and brings the `ng_delta_hedge` and `ng_fmove_hedge` jobs' `next_run_time` forward to now. APScheduler's `max_instances=1` still applies, so a wake never overlaps a scheduled run, and the cron recomputes its usual next fire time afterwards. `min_gap_sec` (15) caps it at ~4 wakes/min; each wake costs a positions + one batched quote per engine through `throttled_quote_call`. Replay of 2026-10-16 17:00–20:00 at 10-s resolution: +₹8.7k vs the 1/2-min cadence (+₹10.6k with widen cap 1.5).
+
+/control: both add-ons (roll, wake) have Start/Stop rows in Background Jobs (`/control/hedge-engine/{slug}/toggle`, which flips the `enabled` tunable) as well as their Rebalance Triggers cards.
+
 ## Vega guard — the one place the ladder is BUY-only (`app/vega_guard.py`)
 
 The δ band cannot see a pure vol move: F flat + IV up keeps net δ in the band while the book loses vega × ΔIV, and when δ *does* breach, rung 1 sells an ATM option — the most vega of any strike — into the expansion. Replay of NG 2026-09-25 21:00–23:00 (F +1.1, IV +2.7pp, book −₹4,658/vol pt): do-nothing −₹11.8k, sell-first rebalancing −₹17.6k and 36% *shorter* vega, a 330CE wing bought at 21:00 −₹7.7k.

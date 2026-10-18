@@ -409,6 +409,11 @@ class Settings(BaseSettings):
     NG_ITM_ROLL_MAX_SPREAD_PCT: float = 5.0     # skip a leg whose bid-ask spread is wider than this % of mid
     NG_ITM_ROLL_STATE_PATH: str = "data/ng_itm_roll_state.json"
 
+    # ── NG live-price wake (app/tick_trigger.py) — runs the NG hedge jobs early on a fast move
+    NG_TICK_TRIGGER_ENABLED: int = 0            # 1 = watch the NG future's ticks and wake the hedges
+    NG_TICK_TRIGGER_WAKE_MOVE_INR: float = 1.0  # wake when F has moved this much (₹/mmBtu) since the last wake
+    NG_TICK_TRIGGER_MIN_GAP_SEC: int = 15       # at most one wake per this many seconds (REST budget)
+
     # ── CRUDEOILM delta hedge ─────────────────────────────────────────────────
     # Band bounds are in BARRELS, not mmBtu — CRUDEOILM lots are 10 bbl against
     # NG's 1250 mmBtu. Calibrated at F_ng=275, F_crude=7963 against NG's 350

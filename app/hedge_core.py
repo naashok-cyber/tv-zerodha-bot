@@ -650,6 +650,9 @@ def process_underlying(
             log.warning("%s no futures instrument — skipping", spec.prefix)
             return "IDLE"
         fut_full = f"{spec.exchange}:{futures.tradingsymbol}"
+        if spec.name == "NATURALGAS":
+            from app import tick_trigger
+            tick_trigger.watch(getattr(futures, "instrument_token", None), futures.tradingsymbol)
 
         # Batch-fetch LTPs (1 call: futures + all option legs)
         leg_fulls = [f"{spec.exchange}:{p['tradingsymbol']}" for p in ng_legs]

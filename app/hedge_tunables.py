@@ -139,6 +139,22 @@ ENGINES: tuple[Engine, ...] = (
         ),
     ),
     Engine(
+        slug="ng_tick",
+        title="NATURALGAS &middot; live-price wake",
+        subtitle="watches the NG future&rsquo;s live ticks (no API quota) and runs the band + F-move hedges immediately on a fast move, instead of waiting for their next 1&ndash;2 min check",
+        tunables=(
+            Tunable("enabled", "Enabled", "1/0", "NG_TICK_TRIGGER_ENABLED",
+                    "int", 0, 1, 1,
+                    note="0 = hedges run only on their schedule (band every 2 min, F-move every 1 min)"),
+            Tunable("wake_move_inr", "Wake on F move", "&#8377;/mmBtu",
+                    "NG_TICK_TRIGGER_WAKE_MOVE_INR", "float", 0.25, 10, 0.25,
+                    note="also wakes the instant F crosses the F-move trigger"),
+            Tunable("min_gap_sec", "Min gap between wakes", "sec",
+                    "NG_TICK_TRIGGER_MIN_GAP_SEC", "int", 5, 120, 1,
+                    note="each wake costs ~3 Kite calls; keeps the 1 req/s quote budget safe"),
+        ),
+    ),
+    Engine(
         slug="ng_fmove",
         title="NATURALGAS &middot; F-move",
         subtitle="1-min &middot; SELLs ATM when F moves from anchor AND |&delta;| is growing",
