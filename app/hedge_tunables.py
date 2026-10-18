@@ -141,7 +141,7 @@ ENGINES: tuple[Engine, ...] = (
     Engine(
         slug="ng_tick",
         title="NATURALGAS &middot; live-price wake",
-        subtitle="watches the NG future&rsquo;s live ticks (no API quota) and runs the band + F-move hedges immediately on a fast move, instead of waiting for their next 1&ndash;2 min check",
+        subtitle="watches the NG future&rsquo;s live ticks (no API quota) and runs the band hedge immediately on a fast move (F-move hedge 25 s later), instead of waiting for their next 1&ndash;2 min check",
         tunables=(
             Tunable("enabled", "Enabled", "1/0", "NG_TICK_TRIGGER_ENABLED",
                     "int", 0, 1, 1,
@@ -152,6 +152,45 @@ ENGINES: tuple[Engine, ...] = (
             Tunable("min_gap_sec", "Min gap between wakes", "sec",
                     "NG_TICK_TRIGGER_MIN_GAP_SEC", "int", 5, 120, 1,
                     note="each wake costs ~3 Kite calls; keeps the 1 req/s quote budget safe"),
+        ),
+    ),
+    Engine(
+        slug="crudeoilm_tick",
+        title="CRUDEOILM &middot; live-price wake",
+        subtitle="watches the CRUDEOILM future&rsquo;s live ticks (no API quota) and runs the band hedge, then the F-move hedge 25 s later immediately on a fast move",
+        tunables=(
+            Tunable("enabled", "Enabled", "1/0", "CRUDEOILM_TICK_TRIGGER_ENABLED", "int", 0, 1, 1),
+            Tunable("wake_move_inr", "Wake on F move", "&#8377;/bbl",
+                    "CRUDEOILM_TICK_TRIGGER_WAKE_MOVE_INR", "float", 5, 500, 5,
+                    note="also wakes the instant F crosses the price trigger"),
+            Tunable("min_gap_sec", "Min gap between wakes", "sec",
+                    "CRUDEOILM_TICK_TRIGGER_MIN_GAP_SEC", "int", 5, 120, 1),
+        ),
+    ),
+    Engine(
+        slug="goldm_tick",
+        title="GOLDM &middot; live-price wake",
+        subtitle="watches the GOLDM future&rsquo;s live ticks (no API quota) and runs the GOLDM hedge immediately on a fast move",
+        tunables=(
+            Tunable("enabled", "Enabled", "1/0", "GOLDM_TICK_TRIGGER_ENABLED", "int", 0, 1, 1),
+            Tunable("wake_move_inr", "Wake on F move", "&#8377;/10g",
+                    "GOLDM_TICK_TRIGGER_WAKE_MOVE_INR", "float", 25, 2000, 25,
+                    note="also wakes the instant F crosses the price trigger"),
+            Tunable("min_gap_sec", "Min gap between wakes", "sec",
+                    "GOLDM_TICK_TRIGGER_MIN_GAP_SEC", "int", 5, 120, 1),
+        ),
+    ),
+    Engine(
+        slug="silverm_tick",
+        title="SILVERM &middot; live-price wake",
+        subtitle="watches the SILVERM future&rsquo;s live ticks (no API quota) and runs the SILVERM hedge immediately on a fast move",
+        tunables=(
+            Tunable("enabled", "Enabled", "1/0", "SILVERM_TICK_TRIGGER_ENABLED", "int", 0, 1, 1),
+            Tunable("wake_move_inr", "Wake on F move", "&#8377;/kg",
+                    "SILVERM_TICK_TRIGGER_WAKE_MOVE_INR", "float", 50, 5000, 50,
+                    note="also wakes the instant F crosses the price trigger"),
+            Tunable("min_gap_sec", "Min gap between wakes", "sec",
+                    "SILVERM_TICK_TRIGGER_MIN_GAP_SEC", "int", 5, 120, 1),
         ),
     ),
     Engine(

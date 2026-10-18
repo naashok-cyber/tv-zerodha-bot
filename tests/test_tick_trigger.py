@@ -28,12 +28,23 @@ class Clock:
         return self.t
 
 
+class Woken(list):
+    """Records (job_id, delay); compares equal to the job-id list for brevity."""
+    def __call__(self, job_id, delay=0.0):
+        self.append(job_id)
+        self.delays.append(delay)
+
+    def __init__(self):
+        super().__init__()
+        self.delays = []
+
+
 def _trig(cfg, clock=None):
-    woken: list[str] = []
+    woken = Woken()
     subs: list[list[int]] = []
     t = TickTrigger(settings_fn=lambda: cfg, subscribe_fn=subs.append,
-                    wake_fn=woken.append, clock=clock or Clock())
-    t.watch(TOK, SYM)
+                    wake_fn=woken, clock=clock or Clock())
+    t.watch("NATURALGAS", TOK, SYM)
     return t, woken, subs
 
 
@@ -68,6 +79,8 @@ def test_wakes_both_jobs_on_a_one_rupee_move(cfg):
     assert woken == []
     _tick(t, 300.8, clk)                  # 1.1 from 301.9 → wake
     assert woken == ["ng_delta_hedge", "ng_fmove_hedge"]
+    # band at once, F-move staggered so it sees the band's fill
+    assert woken.delays[0] == 0 and woken.delays[1] >= 21
     # the band engine is told to run off its 2-min cadence once
     assert delta_hedge._take_run_requests() == {"NATURALGAS"}
     assert delta_hedge._take_run_requests() == set()
@@ -121,7 +134,7 @@ def test_contract_roll_resubscribes_and_resets(cfg):
     clk = Clock()
     t, woken, subs = _trig(cfg, clk)
     _tick(t, 300.0, clk)
-    t.watch(147025671, "NATURALGAS26NOVFUT")
+    t.watch("NATURALGAS", 147025671, "NATURALGAS26NOVFUT")
     assert subs[-1] == [147025671]
     # a tick on the old token is ignored; the new one starts a fresh reference
     _tick(t, 290.0, clk)
@@ -140,7 +153,78 @@ def test_other_instruments_and_bad_ticks_are_harmless(cfg):
 
 def test_module_watch_is_noop_without_trigger():
     tick_trigger.set_trigger(None)
-    tick_trigger.watch(TOK, SYM)          # must not raise
+    tick_trigger.watch("NATURALGAS", TOK, SYM)   # must not raise
+
+
+# ── other books ─────────────────────────────────────────────────────────────
+
+CRUDE_TOK, GOLD_TOK, SILV_TOK = 111, 222, 333
+
+
+def _multi(cfg, tmp_path):
+    cfg = cfg.model_copy(update={
+        "CRUDEOILM_FMOVE_HEDGE_STATE_PATH": str(tmp_path / "crude.json"),
+        "GOLDM_HEDGE_STATE_PATH": str(tmp_path / "gold.json"),
+        "SILVERM_HEDGE_STATE_PATH": str(tmp_path / "silver.json"),
+    })
+    clk = Clock()
+    woken = Woken()
+    t = TickTrigger(settings_fn=lambda: cfg, wake_fn=woken, clock=clk)
+    t.watch("CRUDEOILM", CRUDE_TOK, "CRUDEOILM26NOVFUT")
+    t.watch("GOLDM", GOLD_TOK, "GOLDM26DECFUT")
+    t.watch("SILVERM", SILV_TOK, "SILVERM26NOVFUT")
+    return cfg, t, woken, clk
+
+
+def _px(t, clk, tok, F, step=6.0):
+    clk.t += step
+    t.on_ticks([{"instrument_token": tok, "last_price": F}])
+
+
+def test_crude_wakes_band_then_fmove_staggered(cfg, tmp_path):
+    cfg, t, woken, clk = _multi(cfg, tmp_path)
+    state.set_hedge_tunable("crudeoilm_tick", "enabled", 1)
+    delta_hedge._take_run_requests()
+    _px(t, clk, CRUDE_TOK, 9000)
+    _px(t, clk, CRUDE_TOK, 8975)          # ₹25 < ₹30
+    assert woken == []
+    _px(t, clk, CRUDE_TOK, 8965)          # ₹35 → wake
+    assert woken == ["ng_delta_hedge", "crudeoilm_fmove_hedge"]
+    assert woken.delays == [0.0, pytest.approx(25.0)]
+    assert delta_hedge._take_run_requests() == {"CRUDEOILM"}
+
+
+def test_gold_crosses_its_checkpoint(cfg, tmp_path):
+    cfg, t, woken, clk = _multi(cfg, tmp_path)
+    state.set_hedge_tunable("goldm_tick", "enabled", 1)
+    state.set_hedge_tunable("goldm_tick", "wake_move_inr", 2000)   # only the cross can wake
+    with open(cfg.GOLDM_HEDGE_STATE_PATH, "w") as f:
+        json.dump({"F_checkpoint": 120000.0, "fut_symbol": "GOLDM26DECFUT"}, f)
+    _px(t, clk, GOLD_TOK, 120100)
+    _px(t, clk, GOLD_TOK, 119600)         # −400 < ₹500 trigger
+    assert woken == []
+    _px(t, clk, GOLD_TOK, 119450)         # −550 → cross
+    assert woken == ["goldm_delta_hedge"]
+    assert delta_hedge._take_run_requests() == set()   # gold has no band spec
+
+
+def test_silver_wakes_and_books_are_independent(cfg, tmp_path):
+    cfg, t, woken, clk = _multi(cfg, tmp_path)
+    state.set_hedge_tunable("silverm_tick", "enabled", 1)      # crude/gold stay off
+    _px(t, clk, SILV_TOK, 214000)
+    _px(t, clk, CRUDE_TOK, 9000)
+    _px(t, clk, GOLD_TOK, 120000)
+    _px(t, clk, CRUDE_TOK, 8800)          # big crude move, crude wake is off
+    _px(t, clk, GOLD_TOK, 118000)
+    assert woken == []
+    _px(t, clk, SILV_TOK, 213400)         # −600 ≥ ₹500
+    assert woken == ["silverm_hedge"]
+
+
+def test_unknown_underlying_is_ignored(cfg):
+    t, woken, subs = _trig(cfg)
+    t.watch("COPPER", 999, "COPPER26NOVFUT")
+    assert subs == [[TOK]]
 
 
 # ── /control buttons ────────────────────────────────────────────────────────
@@ -170,7 +254,10 @@ def _html(client):
 
 
 @pytest.mark.parametrize("slug,label", [("ng_roll", "NG Deep-ITM Roll"),
-                                        ("ng_tick", "NG Live-Price Wake")])
+                                        ("ng_tick", "NG Live-Price Wake"),
+                                        ("crudeoilm_tick", "CRUDEOILM Live-Price Wake"),
+                                        ("goldm_tick", "GOLDM Live-Price Wake"),
+                                        ("silverm_tick", "SILVERM Live-Price Wake")])
 def test_job_row_button_toggles_and_persists(client, cfg, slug, label):
     from app import hedge_tunables
 

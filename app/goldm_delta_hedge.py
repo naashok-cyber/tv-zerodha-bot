@@ -650,6 +650,9 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             log.warning("%s no futures instrument — skipping", _LOG_PREFIX)
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
+        from app import tick_trigger
+        tick_trigger.watch(_UNDERLYING, getattr(fut_inst, "instrument_token", None),
+                           fut_inst.tradingsymbol)
 
         try:
             F_now = float(throttled_quote_call(kite.ltp, [fut_full])[fut_full]["last_price"])

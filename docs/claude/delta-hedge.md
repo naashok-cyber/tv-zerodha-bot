@@ -163,11 +163,20 @@ Runs at the top of the breach path in **both** NG engines (band in `hedge_core`,
 
 **Widen cap** (`ng` → `widen_cap`, `NG_HEDGE_WIDEN_CAP`, 0 = off): caps ADX-regime × escalation in `_compute_band`. ADX lagged the 2026-10-16 crash (16.3 at 17:50, 25 only at 18:05) and 7 hedges had escalated ×2.05, so the band sat clamped at ±2000 through the move. ADX has no continuation edge on NG (event study, 384 moves) — don't add ADX gates.
 
-## Live-price wake (`app/tick_trigger.py`, /control `ng_tick`, **off by default**)
+## Live-price wake (`app/tick_trigger.py`, /control `ng_tick` · `crudeoilm_tick` · `goldm_tick` · `silverm_tick`, each **off by default**)
 
-Not a hedger and not a cron (rule 6 holds). It rides the OrderWatcher's WebSocket fan-out (after trailing SL and order-flow) and watches the future the NG options settle into — the band and F-move engines hand it that contract via `tick_trigger.watch()` each tick. When F has moved `wake_move_inr` (₹1) since the last wake, or crosses the F-move engine's trigger from its anchor (once per anchor), it calls `delta_hedge.request_run("NATURALGAS")` (one off-cadence band run) and brings the `ng_delta_hedge` and `ng_fmove_hedge` jobs' `next_run_time` forward to now. APScheduler's `max_instances=1` still applies, so a wake never overlaps a scheduled run, and the cron recomputes its usual next fire time afterwards. `min_gap_sec` (15) caps it at ~4 wakes/min; each wake costs a positions + one batched quote per engine through `throttled_quote_call`. Replay of 2026-10-16 17:00–20:00 at 10-s resolution: +₹8.7k vs the 1/2-min cadence (+₹10.6k with widen cap 1.5).
+Not a hedger and not a cron (rule 6 holds). It rides the OrderWatcher's WebSocket fan-out (after trailing SL and order-flow) and watches, per book, the future its options settle into — each engine hands it that contract via `tick_trigger.watch(name, token, symbol)` every tick. When F has moved `wake_move_inr` since the last wake, or crosses the price-trigger engine's threshold from its anchor (once per anchor), it runs that book's jobs early by bringing their `next_run_time` forward. APScheduler's `max_instances=1` still applies, and the cron recomputes its usual next fire time afterwards; a delayed wake never pushes back a run already due sooner.
 
-/control: both add-ons (roll, wake) have Start/Stop rows in Background Jobs (`/control/hedge-engine/{slug}/toggle`, which flips the `enabled` tunable) as well as their Rebalance Triggers cards.
+| Book | Woken (delay) | Anchor read for the cross | Default wake move |
+|---|---|---|---|
+| NATURALGAS | band via `request_run` + `ng_delta_hedge` (0 s) → `ng_fmove_hedge` (25 s) | ng_fmove `F_anchor` | ₹1/mmBtu |
+| CRUDEOILM | band via `request_run` + `ng_delta_hedge` (0 s) → `crudeoilm_fmove_hedge` (25 s) | crudeoilm_fmove `F_anchor` | ₹30/bbl |
+| GOLDM | `goldm_delta_hedge` (0 s) | goldm `F_checkpoint` | ₹150/10g |
+| SILVERM | `silverm_hedge` (0 s) | silverm `F_anchor` | ₹500/kg |
+
+**Why the 25 s stagger:** woken together, band and F-move both read `positions()` before either fill lands and hedge the same δ twice; 25 s > `NG_DELTA_HEDGE_LIMIT_WAIT_SEC` (20), so the first hedge has filled or gone MARKET. The GOLDM/SILVERM fast-move guards are not woken — they already poll every 10 s. `min_gap_sec` (15) caps each book at ~4 wakes/min; quotes go through `throttled_quote_call`. Replay of NG 2026-10-16 17:00–20:00 at 10-s resolution: +₹8.7k vs the 1/2-min cadence (+₹10.6k with widen cap 1.5); with the wake on, the band hedge alone matched band + F-move.
+
+/control: every add-on (roll, each wake) has a Start/Stop row in Background Jobs (`/control/hedge-engine/{slug}/toggle`, which flips the `enabled` tunable) as well as its Rebalance Triggers card.
 
 ## Vega guard — the one place the ladder is BUY-only (`app/vega_guard.py`)
 

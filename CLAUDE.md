@@ -51,7 +51,7 @@ app/
   hedge_tunables.py  — Registry of live-editable rebalance thresholds (drives /control)
   vega_guard.py      — NG IV-episode guard: buys back shorts as IV rises; δ rebalance BUY-only while open
   itm_roll.py        — Optional rung 0 (off by default): buy back deep-ITM losing shorts, δ-sized ATM sell only to undo overshoot
-  tick_trigger.py    — Optional live-price wake (off by default): NG fut ticks → run the NG hedge jobs now via APScheduler
+  tick_trigger.py    — Optional live-price wake per MCX book (off by default): fut ticks → run that book's hedge jobs now (2nd engine +25 s)
   orderflow.py       — Tick-stream bid×ask footprint recorder (read-only; /orderflow)
   iv_scanner.py      — F&O ATM-IV screener ranked by IV/HV20 (read-only; /iv)
   scheduled_straddle.py — Automated short straddles (CRUDEOILM + NATURALGAS)

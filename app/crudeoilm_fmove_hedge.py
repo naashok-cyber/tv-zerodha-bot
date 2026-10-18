@@ -173,6 +173,9 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             log.warning("%s no FUT instrument — skipping", _LOG_PREFIX)
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
+        from app import tick_trigger
+        tick_trigger.watch(_UNDERLYING, getattr(fut_inst, "instrument_token", None),
+                           fut_inst.tradingsymbol)
 
         # Batch: FUT + all option legs in one quote call
         leg_fulls = [f"{_EXCHANGE}:{p['tradingsymbol']}" for p in opts]

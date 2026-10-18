@@ -413,6 +413,16 @@ class Settings(BaseSettings):
     NG_TICK_TRIGGER_ENABLED: int = 0            # 1 = watch the NG future's ticks and wake the hedges
     NG_TICK_TRIGGER_WAKE_MOVE_INR: float = 1.0  # wake when F has moved this much (₹/mmBtu) since the last wake
     NG_TICK_TRIGGER_MIN_GAP_SEC: int = 15       # at most one wake per this many seconds (REST budget)
+    # Same wake for the other MCX books; default move ≈ 1/3 of each price trigger
+    CRUDEOILM_TICK_TRIGGER_ENABLED: int = 0
+    CRUDEOILM_TICK_TRIGGER_WAKE_MOVE_INR: float = 30.0   # ₹/bbl (F-move trigger ₹100)
+    CRUDEOILM_TICK_TRIGGER_MIN_GAP_SEC: int = 15
+    GOLDM_TICK_TRIGGER_ENABLED: int = 0
+    GOLDM_TICK_TRIGGER_WAKE_MOVE_INR: float = 150.0      # ₹/10g (checkpoint trigger ₹500)
+    GOLDM_TICK_TRIGGER_MIN_GAP_SEC: int = 15
+    SILVERM_TICK_TRIGGER_ENABLED: int = 0
+    SILVERM_TICK_TRIGGER_WAKE_MOVE_INR: float = 500.0    # ₹/kg (F-move trigger ₹1500)
+    SILVERM_TICK_TRIGGER_MIN_GAP_SEC: int = 15
 
     # ── CRUDEOILM delta hedge ─────────────────────────────────────────────────
     # Band bounds are in BARRELS, not mmBtu — CRUDEOILM lots are 10 bbl against

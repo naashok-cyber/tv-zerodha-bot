@@ -1212,13 +1212,18 @@ async def lifespan(app: FastAPI):
     )
     _scheduler.start()
 
-    def _wake_job(job_id: str) -> None:
+    def _wake_job(job_id: str, delay_s: float = 0.0) -> None:
         # Bringing next_run_time forward keeps APScheduler's max_instances=1:
         # a wake can't overlap a scheduled run of the same job. The cron
-        # trigger recomputes the following fire time as usual afterwards.
+        # trigger recomputes the following fire time as usual afterwards. A
+        # delayed wake never pushes back a run that was already due sooner.
         job = _scheduler.get_job(job_id)
-        if job is not None:
-            job.modify(next_run_time=datetime.now(IST))
+        if job is None:
+            return
+        target = datetime.now(IST) + timedelta(seconds=delay_s)
+        if delay_s > 0 and job.next_run_time is not None and job.next_run_time <= target:
+            return
+        job.modify(next_run_time=target)
 
     _tick_trigger.set_wake_fn(_wake_job)
     if _watcher is not None:
@@ -5336,6 +5341,21 @@ async def control_page(
 
     roll_pill, roll_label, roll_lbl, roll_cls = _onoff(bool(int(roll_tun["enabled"])))
     tick_pill, tick_label, tick_lbl, tick_cls = _onoff(bool(int(tick_tun["enabled"])))
+
+    def _wake_row(slug: str, label: str, unit: str) -> str:
+        t = _ht.all_effective(settings, slug)
+        pill, lab, btn, cls = _onoff(bool(int(t["enabled"])))
+        return (
+            f"<div class='mdr'><div class='mdl'>{label} Live-Price Wake&ensp;<span class='pill {pill}'>{lab}</span>"
+            f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;runs the {label} hedge immediately on a "
+            f"&#8377;{t['wake_move_inr']:g}{unit} F move or a price-trigger cross &middot; min gap {t['min_gap_sec']}s</span></div>"
+            f"<form method='post' action='/control/hedge-engine/{slug}/toggle' style='margin:0'>"
+            f"<button class='btn {cls}' type='submit'>{btn}</button></form></div>"
+        )
+
+    other_wake_rows = (_wake_row("crudeoilm_tick", "CRUDEOILM", "/bbl")
+                       + _wake_row("goldm_tick", "GOLDM", "/10g")
+                       + _wake_row("silverm_tick", "SILVERM", "/kg"))
     _wc = float(ng_band_tun["widen_cap"])
     widen_txt = f"max widening &times;{_wc:g}" if _wc > 0 else "no widening cap"
     silverm_tun = _ht.all_effective(settings, "silverm")
@@ -5773,9 +5793,10 @@ async def control_page(
         + "<form method='post' action='/control/hedge-engine/ng_roll/toggle' style='margin:0'>"
         + f"<button class='btn {roll_cls}' type='submit'>{roll_lbl}</button></form></div>"
         + f"<div class='mdr'><div class='mdl'>NG Live-Price Wake&ensp;<span class='pill {tick_pill}'>{tick_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;runs both NG hedges immediately on a &#8377;{tick_tun['wake_move_inr']:g} F move or an F-move trigger cross &middot; min gap {tick_tun['min_gap_sec']}s</span></div>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;runs the NG band hedge immediately on a &#8377;{tick_tun['wake_move_inr']:g} F move or an F-move trigger cross (F-move hedge 25 s later) &middot; min gap {tick_tun['min_gap_sec']}s</span></div>"
         + "<form method='post' action='/control/hedge-engine/ng_tick/toggle' style='margin:0'>"
         + f"<button class='btn {tick_cls}' type='submit'>{tick_lbl}</button></form></div>"
+        + other_wake_rows
         + f"<div class='mdr'><div class='mdl'>CRUDEOILM Delta Hedge&ensp;<span class='pill {crude_pill}'>{crude_label}</span>"
         + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 5 min (:02) &middot; band in barrels</span></div>"
         + "<form method='post' action='/control/crude-hedge/toggle' style='margin:0'>"
@@ -6185,6 +6206,9 @@ async def toggle_crude_hedge(
 _ENGINE_TOGGLES = {
     "ng_roll": "NG Deep-ITM Roll",
     "ng_tick": "NG Live-Price Wake",
+    "crudeoilm_tick": "CRUDEOILM Live-Price Wake",
+    "goldm_tick": "GOLDM Live-Price Wake",
+    "silverm_tick": "SILVERM Live-Price Wake",
 }
 
 
