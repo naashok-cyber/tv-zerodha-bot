@@ -21,7 +21,7 @@ from typing import Any
 from cachetools import TTLCache
 from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -2667,6 +2667,29 @@ _CSS = (
     ".vm-legend i{display:inline-block;width:14px;height:3px;border-radius:2px;"
     "margin-right:5px;vertical-align:middle}"
 
+    # ── Ad-hoc IV probe (Markets tab card) ────────────────────────────────────
+    ".ah-form{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;"
+    "padding:0 18px 6px}"
+    ".ah-l{display:flex;flex-direction:column;gap:3px;font-size:.72em;"
+    "color:var(--ink3);letter-spacing:.02em;text-transform:uppercase;font-weight:600}"
+    ".ah-l input,.ah-l select{font:inherit;font-size:16px;padding:8px 10px;"
+    "background:var(--surface);color:var(--ink);border:1px solid var(--line);"
+    "border-radius:8px;min-width:0}"
+    ".ah-l input{min-width:180px}"
+    ".ah-hint{padding:6px 18px 12px;font-size:.68em;color:var(--ink3)}"
+    ".ah-err{margin:8px 18px 14px;padding:10px 12px;border-radius:8px;"
+    "background:rgba(220,68,68,.10);color:var(--loss-b);font-size:.78em}"
+    ".ah-prog{padding:12px 18px 16px;font-size:.82em;color:var(--ink2)}"
+    ".ah-prog .ah-el{color:var(--ink3);font-size:.85em;margin-left:6px}"
+    ".ah-stat{padding:6px 18px 8px;font-size:.78em;color:var(--ink2);line-height:1.5;"
+    "font-variant-numeric:tabular-nums}"
+    ".ah-stat b{color:var(--ink);font-weight:600}"
+    ".ah-img{display:block;width:100%;max-width:1100px;margin:6px auto 4px;"
+    "border-radius:10px;border:1px solid var(--line);background:#fff}"
+    ".ah-links{padding:6px 18px 14px;font-size:.75em}"
+    ".ah-links a{color:var(--accent);text-decoration:none;margin-right:14px}"
+    "@media (max-width:640px){.ah-l input{min-width:120px}}"
+
     # ── Bottom tab bar — primary nav (Home/Markets/Settings/More) ─────────────
     # Fixed on every screen size: the page lives mostly on an iPhone, so this
     # is the main way to move around; on desktop it just reads as a slim
@@ -3384,6 +3407,66 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',redr
 var wasOpen='';try{wasOpen=localStorage.getItem('vg-open')||''}catch(e){}
 if(wasOpen)setOpen(wasOpen);
 load();setInterval(load,300000);
+})();
+</script>
+"""
+
+# ── Ad-hoc IV probe — poll status.json then swap in the plot ─────────────────
+# The card server-renders a placeholder div (`#adhoc-result[data-key=…]`) when
+# /control was hit with ?adhoc=<job-key>. This script polls status.json every
+# 2s and swaps in the PNG + stats when the job flips to ok. Everything is
+# scoped to that one element — no-op if the placeholder isn't present.
+_IV_ADHOC_JS = r"""
+<script>
+(function(){
+var box=document.getElementById('adhoc-result');
+if(!box)return;
+var key=box.getAttribute('data-key');
+if(!key)return;
+var t0=Date.now();
+function esc(s){var d=document.createElement('div');d.textContent=s==null?'':String(s);return d.innerHTML}
+function elap(){return Math.round((Date.now()-t0)/1000)+'s'}
+function render(j){
+  var s=j.stats||{};
+  var line='';
+  if(s.iv_median_pct!=null){
+    line='Expiry <b>'+esc(s.expiry)+'</b> &middot; Spot <b>&#8377;'+esc(s.spot_now)+'</b> &middot; '+
+         'ATM strike <b>'+esc(s.atm_strike)+'</b> &middot; '+
+         'IV median <b>'+esc(s.iv_median_pct)+'%</b> '+
+         '(min '+esc(s.iv_min_pct)+'% / max '+esc(s.iv_max_pct)+'%) &middot; '+
+         esc(s.n_iv)+' candles';
+  } else {
+    line='Expiry <b>'+esc(s.expiry||'?')+'</b> &middot; Spot <b>&#8377;'+esc(s.spot_now||'?')+'</b> &middot; '+
+         esc(s.n_candles||0)+' candles &middot; (no valid IVs — chain may be too thin)';
+  }
+  var png='/control/iv-adhoc/plot.png?key='+encodeURIComponent(key)+'&t='+Date.now();
+  var csv='/control/iv-adhoc/data.csv?key='+encodeURIComponent(key);
+  box.innerHTML=
+    '<div class="ah-stat">'+line+'</div>'+
+    (j.has_plot?'<img class="ah-img" src="'+png+'" alt="'+esc(j.symbol)+' IV plot">':'')+
+    '<div class="ah-links"><a href="'+csv+'" download>Download CSV</a>'+
+    '<a href="'+png+'" target="_blank" rel="noopener">Open plot</a></div>';
+}
+function tick(){
+  fetch('/control/iv-adhoc/status.json?key='+encodeURIComponent(key),{credentials:'same-origin'})
+    .then(function(r){return r.ok?r.json():{error:'HTTP '+r.status}})
+    .then(function(j){
+      if(j.error && !j.status){
+        box.innerHTML='<div class="ah-err">'+esc(j.error)+'</div>';return;
+      }
+      if(j.status==='ok'){render(j);return}
+      if(j.status==='error'){
+        box.innerHTML='<div class="ah-err">Fetch failed: '+esc(j.error||'unknown')+'</div>';
+        return;
+      }
+      box.innerHTML='<div class="ah-prog">Fetching <b>'+esc(j.symbol)+
+        '</b> &mdash; '+esc(j.progress||j.status)+
+        '<span class="ah-el">'+elap()+'</span></div>';
+      setTimeout(tick,2000);
+    })
+    .catch(function(){setTimeout(tick,3000)});
+}
+tick();
 })();
 </script>
 """
@@ -4705,6 +4788,69 @@ async def orderflow_api(
     }
 
 
+# ── /control ad-hoc IV probe — any F&O symbol on demand ──────────────────────
+# See app/iv_adhoc.py for the fetch/solve/plot pipeline and cache/concurrency
+# model. Rendered on the /control Markets tab.
+
+@app.post("/control/iv-adhoc/fetch")
+async def iv_adhoc_fetch(
+    _: None = Depends(_auth_guard),
+    symbol: str = Form(...),
+    days: int = Form(default=30),
+    strikes: int = Form(default=5),
+) -> Response:
+    from app.iv_adhoc import start_job
+    try:
+        job = start_job(symbol, days=days, strikes_half=strikes)
+    except ValueError as exc:
+        return Response(
+            status_code=302,
+            headers={"Location": f"/control?adhoc_err={str(exc)[:80]}#markets"},
+        )
+    return Response(
+        status_code=302,
+        headers={"Location": f"/control?adhoc={job.key}#markets"},
+    )
+
+
+@app.get("/control/iv-adhoc/status.json")
+async def iv_adhoc_status(
+    key: str = Query(...),
+    _: None = Depends(_auth_guard),
+) -> JSONResponse:
+    from app.iv_adhoc import get_job
+    job = get_job(key)
+    if not job:
+        return JSONResponse({"error": "job not found"}, status_code=404)
+    return JSONResponse(job.public())
+
+
+@app.get("/control/iv-adhoc/plot.png")
+async def iv_adhoc_plot(
+    key: str = Query(...),
+    _: None = Depends(_auth_guard),
+) -> Response:
+    from app.iv_adhoc import get_job
+    job = get_job(key)
+    if not job or not job.png_path or not job.png_path.exists():
+        raise HTTPException(status_code=404, detail="plot not ready")
+    return FileResponse(job.png_path, media_type="image/png",
+                        headers={"Cache-Control": "private, max-age=1800"})
+
+
+@app.get("/control/iv-adhoc/data.csv")
+async def iv_adhoc_csv(
+    key: str = Query(...),
+    _: None = Depends(_auth_guard),
+) -> Response:
+    from app.iv_adhoc import get_job
+    job = get_job(key)
+    if not job or not job.csv_path or not job.csv_path.exists():
+        raise HTTPException(status_code=404, detail="csv not ready")
+    return FileResponse(job.csv_path, media_type="text/csv",
+                        filename=job.csv_path.name)
+
+
 @app.get("/gtts")
 async def gtts_page(
     session: Session = Depends(get_db_session),
@@ -4977,6 +5123,8 @@ async def control_page(
     session: Session = Depends(get_db_session),
     _: None = Depends(_auth_guard),
     settings: Settings = Depends(get_current_settings),
+    adhoc: str | None = Query(default=None),
+    adhoc_err: str | None = Query(default=None),
 ) -> Response:
     # ── live state ────────────────────────────────────────────────────────────
     trade_mode = state.get_trade_mode()
@@ -5119,22 +5267,6 @@ async def control_page(
         f"10m: {_sfm_gauge(sfm.get('d10'), sfm['t10'])} / {sfm['t10']:.0f} &middot; "
         f"15m: {_sfm_gauge(sfm.get('d15'), sfm['t15'])} / {sfm['t15']:.0f}"
     )
-
-    # SILVERM profit-hedge: M2M-triggered iron-condor conversion. Shows armed
-    # state, today's M2M vs trigger, fire count, and manual reset.
-    from app.silverm_profit_hedge import snapshot as _spf_snap
-    spf_enabled = state.is_silverm_profit_hedge_enabled(settings.SILVERM_PROFIT_HEDGE_ENABLED)
-    spf = _spf_snap(settings)
-    spf_pill = "pg" if spf_enabled else "pr"
-    spf_label = "RUNNING" if spf_enabled else "STOPPED"
-    spf_lbl = "Stop" if spf_enabled else "Start"
-    spf_cls = "br2" if spf_enabled else "bg2"
-    spf_arm_pill = "pg" if spf.get("armed") else "pa"
-    spf_arm_label = "ARMED" if spf.get("armed") else f"FIRED @{(spf.get('last_fire_at') or '')[11:19]}"
-    spf_m2m = spf.get("last_gain", 0)
-    spf_trig = spf.get("trigger_inr", 10000)
-    spf_pct = (spf_m2m / spf_trig * 100) if spf_trig else 0
-    spf_m2m_color = "#5cb85c" if spf_m2m >= spf_trig else ("#d99a2b" if spf_pct >= 50 else "var(--ink2)")
 
     # Fast-move guard: mode chooser + live 4-gauge snapshot from the state file.
     from app.goldm_fastmove_guard import snapshot as _gfm_snap
@@ -5478,8 +5610,54 @@ async def control_page(
     # it). It's folded into the tiles instead of moved to More: same rows, same
     # numbers, one fetch. Full agent detail still lives at
     # /commodity-agents/dashboard, which More links to.
+    # Ad-hoc IV probe: user-driven fetch/plot for any F&O underlying. The result
+    # tile is either a bootstrap slot (if ?adhoc=<key> is in the URL — set by
+    # /control/iv-adhoc/fetch's redirect) or an inline error banner.
+    from html import escape as _h
+    adhoc_result = ""
+    if adhoc_err:
+        adhoc_result = (
+            f"<div class='ah-err'>{_h(adhoc_err)}</div>"
+        )
+    elif adhoc:
+        adhoc_result = (
+            f"<div id='adhoc-result' data-key='{_h(adhoc)}'>"
+            f"<div class='ah-prog'>Queued&hellip;</div></div>"
+        )
+    adhoc_card = (
+        "<div class='card'><div class='ct'>Ad-hoc IV Probe"
+        "<span style='margin-left:auto;text-transform:none;letter-spacing:0;"
+        "color:var(--ink3);font-size:.75em'>"
+        "any F&amp;O underlying &middot; 5-min BSM IV, dynamic ATM"
+        "</span></div>"
+        "<form method='post' action='/control/iv-adhoc/fetch' class='ah-form'>"
+        "<label class='ah-l'>Symbol"
+        "<input name='symbol' required autocomplete='off' spellcheck='false' "
+        "placeholder='e.g. RELIANCE, SWIGGY, TCS' pattern='[A-Za-z0-9]+' "
+        "style='text-transform:uppercase'></label>"
+        "<label class='ah-l'>Lookback"
+        "<select name='days'>"
+        "<option value='7'>7 days</option>"
+        "<option value='14'>14 days</option>"
+        "<option value='30' selected>30 days</option>"
+        "<option value='45'>45 days</option>"
+        "</select></label>"
+        "<label class='ah-l'>Strikes"
+        "<select name='strikes'>"
+        "<option value='3'>ATM &plusmn;3</option>"
+        "<option value='5' selected>ATM &plusmn;5</option>"
+        "<option value='8'>ATM &plusmn;8</option>"
+        "</select></label>"
+        "<button type='submit' class='btn ba'>Fetch IV</button>"
+        "</form>"
+        "<div class='ah-hint'>First run for a symbol takes ~30&ndash;60s "
+        "(pulls chain + spot + option OHLC). Results cache 30 min.</div>"
+        + adhoc_result +
+        "</div>"
+    )
+
     markets_panel = (
-        "<section class='panel' id='markets'>" + vol_card + "</section>"
+        "<section class='panel' id='markets'>" + adhoc_card + vol_card + "</section>"
     )
 
     # ── Settings panel — configuration, checked occasionally ─────────────────
@@ -5585,19 +5763,6 @@ async def control_page(
         + "<button class='btn bn' type='submit'>Mode</button></form>"
         + "<form method='post' action='/control/silverm-fastmove/reset' style='margin:0'>"
         + f"<button class='btn {'ba' if sfm.get('fires_today',0)>0 else 'bg2'}' type='submit'>Reset</button></form>"
-        + "</div></div>"
-
-        + f"<div class='mdr'><div class='mdl'>SILVERM Profit-Hedge&ensp;<span class='pill {spf_pill}'>{spf_label}</span>"
-        + f"<span class='pill {spf_arm_pill}'>{spf_arm_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;15s poll &middot; today's M2M "
-        + f"<span style='color:{spf_m2m_color}'>&#8377;{spf_m2m:+,.0f}</span> / &#8377;{spf_trig:,.0f} trigger &middot; "
-        + f"fires {spf.get('fires_today',0)}/{int(settings.SILVERM_PROFIT_HEDGE_MAX_FIRES_PER_DAY)} &middot; "
-        + f"BUY {spf.get('lots',3)} lot SEP{spf.get('ce_strike',250000)}CE + SEP{spf.get('pe_strike',240000)}PE on breach</span></div>"
-        + "<div style='display:flex;gap:6px;flex-wrap:wrap'>"
-        + "<form method='post' action='/control/silverm-profit-hedge/reset' style='margin:0'>"
-        + f"<button class='btn {'ba' if not spf.get('armed') else 'bg2'}' type='submit'>Reset</button></form>"
-        + "<form method='post' action='/control/silverm-profit-hedge/toggle' style='margin:0'>"
-        + f"<button class='btn {spf_cls}' type='submit'>{spf_lbl}</button></form>"
         + "</div></div>"
 
         + f"<div class='mdr'><div class='mdl'>GOLDM Delta Hedge&ensp;<span class='pill {goldm_pill}'>{goldm_label}</span>"
@@ -5756,6 +5921,7 @@ async def control_page(
         + "</script>"
         + _CONTROL_LIVE_JS
         + _VOL_GRID_JS
+        + _IV_ADHOC_JS
         + _SWIPE_JS
     )
     return Response(content=_shell("home", body, settings, live=True), media_type="text/html")
@@ -6170,48 +6336,6 @@ async def reset_silverm_fastmove(
             send_telegram(settings, "\U0001f6e1 SILVERM Fast-Move RESET via /control")
         except Exception as exc:
             log.warning("SILVERM fastmove reset: telegram notify failed: %s", exc)
-    return Response(status_code=302, headers={"Location": "/control"})
-
-
-@app.post("/control/silverm-profit-hedge/toggle")
-async def toggle_silverm_profit_hedge(
-    _: None = Depends(_auth_guard),
-    settings: Settings = Depends(get_current_settings),
-) -> Response:
-    """Enable/disable the SILVERM M2M-triggered profit hedge (iron-condor conversion)."""
-    from app.commodity_agents.notify import send_telegram
-
-    new_val = state.toggle_silverm_profit_hedge_enabled(settings.SILVERM_PROFIT_HEDGE_ENABLED)
-    log.warning("SILVERM profit-hedge toggled to %s via /control", new_val)
-    try:
-        send_telegram(
-            settings,
-            f"⚡ SILVERM Profit-Hedge {'ENABLED' if new_val else 'DISABLED'} via /control",
-        )
-    except Exception as exc:
-        log.warning("SILVERM profit-hedge toggle: telegram notify failed: %s", exc)
-    return Response(status_code=302, headers={"Location": "/control"})
-
-
-@app.post("/control/silverm-profit-hedge/reset")
-async def reset_silverm_profit_hedge(
-    _: None = Depends(_auth_guard),
-    settings: Settings = Depends(get_current_settings),
-) -> Response:
-    """Manual re-arm — clears fires_today and re-arms for same-day re-fire."""
-    from app.commodity_agents.notify import send_telegram
-    from app.silverm_profit_hedge import reset_state
-
-    was_changed = reset_state(settings)
-    log.warning("SILVERM profit-hedge reset via /control (was_changed=%s)", was_changed)
-    if was_changed:
-        try:
-            send_telegram(
-                settings,
-                "\U0001f6e1 SILVERM Profit-Hedge RESET via /control — armed for the day",
-            )
-        except Exception as exc:
-            log.warning("SILVERM profit-hedge reset: telegram notify failed: %s", exc)
     return Response(status_code=302, headers={"Location": "/control"})
 
 

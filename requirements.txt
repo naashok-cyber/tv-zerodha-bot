@@ -76,6 +76,10 @@ py_lets_be_rational==1.0.1
 numpy==2.4.4
 pandas==3.0.2
 simplejson==4.1.1
+# On-demand IV probe PNG rendering (/control Markets tab ad-hoc card).
+# Only imported by app/iv_adhoc.py; app boots normally if unavailable at runtime
+# (the ad-hoc endpoint will 500, other paths untouched).
+matplotlib==3.9.2
 
 # ── Test ──────────────────────────────────────────────────────────────────────
 # httpx needed for FastAPI TestClient

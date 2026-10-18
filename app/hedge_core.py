@@ -233,7 +233,7 @@ def _delta_velocity_confirms(history: list, delta_now: float, samples: int) -> b
 
 def _compute_band(
     base_band: float, n_lots: int, trend: str, hedges_today: int,
-    settings: Any, spec: HedgeSpec | None = None,
+    settings: Any, spec: HedgeSpec | None = None, adx_mult: float = 1.0,
 ) -> tuple[float, dict]:
     """Full no-trade band, plus a breakdown for logging.
 
@@ -256,12 +256,19 @@ def _compute_band(
     esc_mult = 1.0 + float(settings.NG_HEDGE_ESCALATION_PCT) * max(0, hedges_today)
 
     raw = base_band * size_mult * dir_mult * esc_mult
+    # `base_band` already carries the ADX multiplier; scale the pair down to the cap.
+    cap = float(getattr(spec, "widen_cap", 0) or 0)
+    widen = adx_mult * esc_mult
+    widen_capped = cap > 0 and widen > cap
+    if widen_capped:
+        raw *= cap / widen
     lo = float(spec.band_min) if spec else float(settings.NG_HEDGE_BAND_MIN)
     hi = float(spec.band_max) if spec else float(settings.NG_HEDGE_BAND_MAX)
     band = max(lo, min(hi, raw))
     return band, {
         "base": base_band, "size_mult": size_mult, "dir_mult": dir_mult,
         "esc_mult": esc_mult, "raw": raw, "clamped": band != raw,
+        "widen_capped": widen_capped,
     }
 
 
@@ -313,6 +320,17 @@ class HedgeSpec:
     phase_min: int          # ...offset by this many
     velocity_samples: int   # δ samples for the trend confirm
     adx_fallback: float     # band base when the ADX call fails
+    # Mini futures on the same underlying (NG → NATGASMINI). Counted in the
+    # book's δ so a mini hedge is visible to the band; `_matches_underlying`
+    # alone would miss them ("NATGASMINI" does not start with "NATURALGAS").
+    mini_name: str | None = None
+    mini_units: int = 0
+    vega_guard: bool = False  # run app/vega_guard.py on this spec's tick
+    # Cap on ADX-regime x escalation (0 = no cap). Both widen the band: ADX lags
+    # a trend leg by ~30 min and escalation grows with every hedge, so in a
+    # trend they stacked to x4 exactly when the band should be tightest.
+    widen_cap: float = 0.0
+    roll: Any = None          # app.itm_roll.RollConfig while the ITM-roll rung is on
 
     @property
     def prefix(self) -> str:
@@ -579,7 +597,9 @@ def process_underlying(
     Returns "HEDGED", "DEFERRED" (wanted to hedge but another underlying had
     the slot) or "IDLE".
     """
+    from app import feed_health
     from app.config import IST
+    from app.expiry_resolver import resolve_underlying_future
     from app.greeks import compute_delta
     from app.orders import throttled_quote_call
     from app.storage import ClosedTrade, Instrument, Order, Position
@@ -621,17 +641,10 @@ def process_underlying(
             return "IDLE"
         opt_expiry = sample.expiry
 
-        # Front-month futures for F
-        futures = (
-            session.query(Instrument)
-            .filter(
-                Instrument.name == spec.name,
-                Instrument.instrument_type == "FUT",
-                Instrument.exchange == spec.exchange,
-                Instrument.expiry != None,  # noqa: E711
-            )
-            .order_by(Instrument.expiry.asc())
-            .first()
+        # F must come from the future these options settle into, not the
+        # nearest one — see resolve_underlying_future.
+        futures = resolve_underlying_future(
+            session, spec.name, spec.exchange, opt_expiry
         )
         if futures is None:
             log.warning("%s no futures instrument — skipping", spec.prefix)
@@ -641,16 +654,19 @@ def process_underlying(
         # Batch-fetch LTPs (1 call: futures + all option legs)
         leg_fulls = [f"{spec.exchange}:{p['tradingsymbol']}" for p in ng_legs]
         try:
-            ltp_resp = throttled_quote_call(kite.ltp, [fut_full] + leg_fulls)
+            ltp_resp = throttled_quote_call(kite.quote, [fut_full] + leg_fulls)
         except Exception as exc:
-            log.warning("%s kite.ltp() failed: %s", spec.prefix, exc)
+            log.warning("%s kite.quote() failed: %s", spec.prefix, exc)
             return "IDLE"
 
-        fut_ltp = ltp_resp.get(fut_full, {}).get("last_price")
-        if not fut_ltp or fut_ltp <= 0:
-            log.warning("%s futures LTP missing — skipping", spec.prefix)
+        # δ computed off a stale F is δ at a price that no longer exists, and
+        # the ladder would trade against it.
+        feed = feed_health.assess(
+            settings, ltp_resp.get(fut_full) or {}, hedge_state, now, spec.prefix
+        )
+        if not feed.live:
             return "IDLE"
-        F = float(fut_ltp)
+        F = feed.F
 
         # Time to expiry: MCX session closes at SESSION_CLOSE_MCX IST
         exp_h, exp_m = (int(x) for x in settings.SESSION_CLOSE_MCX.split(":"))
@@ -678,6 +694,16 @@ def process_underlying(
                 spec.prefix, fp["tradingsymbol"], fp["quantity"], f_delta,
             )
         total_delta += futures_delta
+
+        if spec.mini_name and spec.mini_units:
+            for fp in positions:
+                sym_ = fp.get("tradingsymbol") or ""
+                if (fp.get("exchange") == spec.exchange and fp.get("quantity", 0) != 0
+                        and _matches_underlying(sym_, spec.mini_name) and sym_.endswith("FUT")):
+                    m_delta = fp["quantity"] * 1.0 * spec.mini_units
+                    total_delta += m_delta
+                    log.info("%s mini futures leg: %s qty=%+d → δ=%+.1f",
+                             spec.prefix, sym_, fp["quantity"], m_delta)
 
         for p in ng_legs:
             sym = p["tradingsymbol"]
@@ -717,7 +743,8 @@ def process_underlying(
         _adx_mult, _adx_val, _adx_regime = _adx_regime_mult(kite, futures, spec)
         base_band = _raw_base * _adx_mult
         threshold, _band_parts = _compute_band(
-            base_band, n_lots, trend, int(hedge_state.get("hedges_today", 0)), settings, spec
+            base_band, n_lots, trend, int(hedge_state.get("hedges_today", 0)), settings, spec,
+            adx_mult=_adx_mult,
         )
         log.info(
             "%s F=%.2f T=%.4fy net δ=%+.1f | band=±%.1f "
@@ -728,7 +755,8 @@ def process_underlying(
             spec.vol_factor, _adx_mult, _band_parts["size_mult"], n_lots,
             _band_parts["dir_mult"], trend, _band_parts["esc_mult"],
             int(hedge_state.get("hedges_today", 0)),
-            " CLAMPED" if _band_parts["clamped"] else "",
+            (f" WIDEN-CAP x{spec.widen_cap:g}" if _band_parts["widen_capped"] else "")
+            + (" CLAMPED" if _band_parts["clamped"] else ""),
             f"{_adx_val:.1f}" if _adx_val is not None else "n/a", _adx_regime,
             "trending" if velocity_confirms else "no",
         )
@@ -756,6 +784,25 @@ def process_underlying(
             except ValueError:
                 log.warning("%s [FREEZE] bad STRADDLE_SQUAREOFF_TIME=%r — skipping freeze check",
                             spec.prefix, settings.STRADDLE_SQUAREOFF_TIME)
+
+        # Vega first: an IV episode buys back shorts before δ is looked at, and
+        # while one is open the band below must not SELL options.
+        episode_live = False
+        if spec.vega_guard:
+            from app import vega_guard
+            vg_result, episode_live = vega_guard.on_tick(
+                spec=spec, settings=settings, session=session, kite=kite,
+                quotes=ltp_resp, per_leg=per_leg, F=F, T=T, opt_expiry=opt_expiry,
+                total_delta=total_delta, band=threshold, now=now,
+                allow_orders=allow_orders,
+            )
+            if vg_result == "HEDGED":
+                hedge_state["last_hedge_at"] = now.isoformat()
+                _save_hedge_state(settings, all_state)
+                return "HEDGED"
+            if vg_result == "DEFERRED":
+                hedge_state["carryover"] = True
+                return "DEFERRED"
 
         # Cooldown: one rebalance, then let the move develop before reassessing.
         cooldown_min = int(spec.cooldown_min)
@@ -847,6 +894,39 @@ def process_underlying(
                 spec.prefix, total_delta, threshold,
             )
             return "DEFERRED"
+
+        if episode_live:
+            from app import vega_guard
+            res = vega_guard.long_only_rebalance(
+                spec=spec, settings=settings, session=session, kite=kite,
+                quotes=ltp_resp, per_leg=per_leg, F=F, T=T, opt_expiry=opt_expiry,
+                total_delta=total_delta, band=threshold, now=now,
+            )
+            if res == "HEDGED":
+                hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
+                hedge_state["last_hedge_at"] = now.isoformat()
+                _save_hedge_state(settings, all_state)
+            return res
+
+        # First rung: roll deep-ITM losing shorts instead of adding new ones.
+        if spec.roll is not None:
+            from app import itm_roll
+            rr = itm_roll.try_roll(
+                kite=kite, session=session, settings=settings, cfg=spec.roll,
+                underlying=spec.name, exchange=spec.exchange, opt_expiry=opt_expiry,
+                F=F, T=T, lot_units=lot_mult, total_delta=total_delta,
+                tol=float(settings.NG_HEDGE_RESIDUAL_RATIO) * threshold,
+                legs=itm_roll.legs_from(per_leg, ltp_resp, spec.exchange),
+                prefix=spec.prefix, now=now,
+            )
+            if rr is not None and rr.dry_run:
+                return "IDLE"
+            if rr is not None and rr.ok:
+                hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
+                hedge_state["last_hedge_at"] = now.isoformat()
+                _save_hedge_state(settings, all_state)
+                return "HEDGED"
+            # None (nothing deep ITM) or every buy-back failed → normal ladder.
 
         # Pick deficit side: positive δ → sell CE; negative δ → sell PE
         side = "CE" if total_delta > 0 else "PE"
@@ -1184,20 +1264,13 @@ def process_underlying(
                         final_added = opp_added
                         projected_delta = opp_projected
 
-        # Fallback 2: hedge with front-month NG futures (still needs margin but a
-        # single lot may fit if the SELL-option call was blocked due to the
-        # 2-lot size, or you've just freed margin elsewhere).
+        # Fallback 2: hedge with the futures contract the options settle into
+        # (still needs margin but a single lot may fit if the SELL-option call
+        # was blocked due to the 2-lot size, or you've just freed margin
+        # elsewhere). Using a different month would leave the basis unhedged.
         if oid is None and mode == "INSUFFICIENT_FUNDS":
-            fut_inst = (
-                session.query(Instrument)
-                .filter(
-                    Instrument.name == spec.name,
-                    Instrument.instrument_type == "FUT",
-                    Instrument.exchange == spec.exchange,
-                    Instrument.expiry != None,  # noqa: E711
-                )
-                .order_by(Instrument.expiry.asc())
-                .first()
+            fut_inst = resolve_underlying_future(
+                session, spec.name, spec.exchange, opt_expiry
             )
             if fut_inst is not None:
                 # δ > 0 → SELL FUT (adds -lot_mult per lot); δ < 0 → BUY FUT

@@ -13,6 +13,7 @@ from py_vollib.black_scholes_merton.greeks.analytical import delta as _bsm_delta
 from py_vollib.black_scholes_merton import black_scholes_merton as _bsm_price_fn
 from py_vollib.black.implied_volatility import implied_volatility as _b76_iv_fn
 from py_vollib.black.greeks.analytical import delta as _b76_delta_fn
+from py_vollib.black.greeks.analytical import vega as _b76_vega_fn
 from py_vollib.black import black as _b76_price_fn
 
 # py_vollib confirmed signatures (from inspect):
@@ -135,6 +136,16 @@ def delta_b76(
     try:
         d = _b76_delta_fn(flag, F, K, t, r, sigma)
         return None if math.isnan(d) else d
+    except Exception:
+        return None
+
+
+def vega_b76(F: float, K: float, t: float, r: float, sigma: float) -> float | None:
+    """Black-76 vega per 1 vol point (py_vollib already divides by 100), per unit
+    of underlying. Same for CE and PE. None on failure."""
+    try:
+        v = _b76_vega_fn('c', F, K, t, r, sigma)
+        return None if math.isnan(v) else float(v)
     except Exception:
         return None
 

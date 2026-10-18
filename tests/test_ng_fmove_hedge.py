@@ -162,6 +162,65 @@ def test_unreadable_state_starts_fresh_rather_than_raising(cfg, tmp_path):
     assert ng_fmove_hedge._load_state(cfg2)["F_anchor"] is None
 
 
+def test_quiet_ticks_keep_the_anchor(cfg, tmp_path, monkeypatch):
+    """A sub-trigger tick returns without hedging. It used to return without
+    saving too, so `feed_last_live_at` aged into a phantom 15-min feed gap and
+    the anchor reset four times an hour (2026-10-16: 54 false FEED RESUMED in
+    a day) — a slow ₹3 grind could never trigger."""
+    from contextlib import contextmanager
+    from datetime import datetime as real_dt, timedelta
+    from types import SimpleNamespace
+
+    from app import expiry_resolver, kite_session, orders
+    from app.config import IST
+
+    clock = {"now": real_dt(2026, 10, 16, 18, 0, tzinfo=IST)}
+
+    class FakeDT(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["now"]
+
+    leg = "NATURALGAS26OCT300CE"
+    fut = "NATURALGAS26OCTFUT"
+    F = {"v": 300.0}
+    kite = SimpleNamespace(quote=None, positions=lambda: {"net": [
+        {"exchange": "MCX", "tradingsymbol": leg, "quantity": -1},
+    ]})
+
+    def fake_quote(_fn, syms):
+        ltt = clock["now"].replace(tzinfo=None) - timedelta(seconds=2)
+        return {s: {"last_price": F["v"] if s.endswith("FUT") else 10.0,
+                    "last_trade_time": ltt} for s in syms}
+
+    @contextmanager
+    def session_factory():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(ng_fmove_hedge, "datetime", FakeDT)
+    monkeypatch.setattr(ng_fmove_hedge, "_telegram", lambda *a, **k: None)
+    monkeypatch.setattr(state, "is_ng_fmove_hedge_enabled", lambda _d: True)
+    monkeypatch.setattr(kite_session, "get_session_manager",
+                        lambda: SimpleNamespace(get_kite=lambda: kite))
+    monkeypatch.setattr(expiry_resolver, "resolve_future_for_legs",
+                        lambda *a, **k: SimpleNamespace(tradingsymbol=fut))
+    monkeypatch.setattr(orders, "throttled_quote_call", fake_quote)
+
+    path = tmp_path / "ng_fmove_hedge_state.json"
+    cfg2 = cfg.model_copy(update={"NG_FMOVE_HEDGE_STATE_PATH": str(path)})
+
+    ng_fmove_hedge._run_impl(cfg2, session_factory)
+    assert ng_fmove_hedge._load_state(cfg2)["F_anchor"] == pytest.approx(300.0)
+
+    # 20 one-minute ticks drifting down ₹0.10 each: never a breach, never a gap.
+    for _ in range(20):
+        clock["now"] += timedelta(minutes=1)
+        F["v"] = round(F["v"] - 0.10, 2)
+        ng_fmove_hedge._run_impl(cfg2, session_factory)
+
+    assert ng_fmove_hedge._load_state(cfg2)["F_anchor"] == pytest.approx(300.0)
+
+
 # ── /control ────────────────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -233,3 +292,17 @@ def test_post_retunes_the_trigger(client, cfg):
                     follow_redirects=False)
     assert r.status_code == 302
     assert hedge_tunables.effective(cfg, "ng_fmove", "trigger_inr") == pytest.approx(5.5)
+
+
+def test_toggle_survives_a_restart(tmp_path, monkeypatch):
+    """The loader read `ng_fmove_hedge_enabled` but _save_overrides never wrote
+    it, so a /control toggle lived only in memory and a redeploy silently
+    reverted F-move to the .env default (off)."""
+    import json
+
+    monkeypatch.setattr(state, "_OVERRIDES_PATH", str(tmp_path / "ov.json"))
+    state.set_ng_fmove_hedge_enabled(True)
+    assert json.loads((tmp_path / "ov.json").read_text())["ng_fmove_hedge_enabled"] is True
+    state._NG_FMOVE_HEDGE_ENABLED_OVERRIDE = None          # simulate a fresh process
+    state.load_overrides_from_disk()
+    assert state.is_ng_fmove_hedge_enabled(False) is True

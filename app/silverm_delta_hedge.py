@@ -1,29 +1,34 @@
-"""SILVERM F-move-triggered delta hedge — BUYS OTM option wings.
-
-Different from CRUDEOILM/NG which SELL more options when book δ drifts. Silver's
-₹/kg is 20-100× crude/gas, so notional-parity bands collapse below one ATM
-lot's granularity (CLAUDE.md granularity rule) — a FUT hedge would ping-pong.
-This hedger BUYS OTM wings sized to bring the book to |δ| ≤ MAX_RESIDUAL_KG.
-
-Why BUY (not SELL) options here:
-  1. Book is already short-vol / short-γ (short straddle + strangle). Selling
-     more just deepens the same exposure.
-  2. Long OTM options give ~1-1.5 kg δ/lot vs 5 kg/lot for FUT — 3× finer
-     granularity, so one wing can zero the book on a ±₹1500 move.
-  3. Adds long γ at the tail — protects against a runaway silver move.
-  4. Bounded loss (premium only), no margin drain.
+"""SILVERM F-move-triggered delta hedge — SELL-first order ladder.
 
 Every 1 min (Mon–Fri 09–23 IST):
   1. Read SILVERM front-month FUT LTP as F_now.
   2. Compare to F_anchor (persisted per day; set on first tick with open book).
   3. If |F_now - F_anchor| >= SILVERM_HEDGE_TRIGGER_INR (default ₹1500):
-       a. Compute current book δ across all open SILVERM option legs.
+       a. Compute current book δ across all open SILVERM legs — options and
+          futures both (FUT is δ=+1/unit).
        b. If |δ_kg| ≤ MAX_RESIDUAL_KG → advance anchor, no order.
-       c. Solve wing (strike, lots) that brings |δ_kg| ≤ MAX_RESIDUAL_KG,
-          capped at MAX_LOTS_PER_STEP. Prefer round-thousand strikes.
-          BUY CE if book δ<0, BUY PE if book δ>0.
-       d. LIMIT@ask → MARKET after 20s (`_limit_then_market`).
-       e. On fill: anchor ← F_now, hedges_today += 1.
+       c. Run the shared ladder (`app.hedge_ladder`): SELL the deficit-side
+          option, then BUY the opposite type if margin blocks the short, then
+          futures. Each rung LIMIT → MARKET after 20s.
+       d. On fill: anchor ← F_now, hedges_today += 1.
+
+Ladder order, and the granularity trade-off it accepts:
+  Selling is the priority rung everywhere in this codebase because it earns
+  premium rather than spending it, and because a margin-blocked SELL is the
+  one failure the fallback rungs exist to catch.
+
+  The cost on silver specifically: an ATM short is ~2.5 kg of δ per lot and a
+  FUT lot is a full 5 kg, against a residual tolerance historically set at
+  1.0 kg. One SELL therefore overshoots and can flip δ's sign. An earlier
+  design BUILT long OTM wings first for exactly this reason — 1–1.5 kg/lot,
+  finer than anything else available, plus long γ at the tail on a book that
+  is already short-vol. That granularity argument is still true; it was
+  deliberately traded away for ladder uniformity across tickers.
+
+  Two mitigations keep the overshoot bounded: MAX_RESIDUAL_KG is widened to
+  ~2.6 kg so a single ATM short lands inside the band rather than outside it,
+  and SILVERM_HEDGE_ALLOW_FUTURES can disable the futures rung entirely — at
+  5 kg/lot it is the rung most likely to leave the book worse than unhedged.
 
 Guards: emergency stop, session invalid, freeze in the last
 `SILVERM_HEDGE_FREEZE_BEFORE_MIN` before STRADDLE_SQUAREOFF_TIME (falls back
@@ -102,190 +107,6 @@ def _telegram(settings: Any, text: str) -> None:
         log.warning("%s telegram failed: %s", _LOG_PREFIX, exc)
 
 
-def _pick_wing(
-    session: Any,
-    kite: Any,
-    opt_expiry: Any,
-    opt_type: str,          # "CE" or "PE"
-    F: float,
-    book_delta_kg: float,
-    lot_units: int,
-    T: float,
-    settings: Any,
-    tun: dict,
-) -> tuple[Any, int, float, float] | None:
-    """Greedy wing selection: enumerate OTM candidates, pick lowest-lot combo
-    that brings residual |δ| ≤ MAX_RESIDUAL_KG. Prefer round-thousand strikes
-    (higher OI = tighter spreads on MCX).
-
-    Returns (instrument, lots, wing_delta_per_lot_kg, residual_kg) or None.
-    """
-    from app.greeks import compute_delta
-    from app.orders import throttled_quote_call
-    from app.storage import Instrument
-
-    # Sizing knobs come from the caller's already-resolved `tun` — resolving them
-    # again here could pick up an edit landing mid-tick and size the wing against
-    # a residual target the trigger check never saw.
-    max_residual = float(tun["max_residual_kg"])
-    max_lots = int(tun["max_lots_per_step"])
-    min_oi = int(settings.SILVERM_HEDGE_WING_MIN_OI)
-    min_d = float(settings.SILVERM_HEDGE_WING_MIN_DELTA)
-    max_d = float(settings.SILVERM_HEDGE_WING_MAX_DELTA)
-
-    # Fetch every OTM strike of the right type at this expiry from the DB.
-    rows = (
-        session.query(Instrument)
-        .filter(
-            Instrument.name == _UNDERLYING,
-            Instrument.instrument_type == opt_type,
-            Instrument.exchange == _EXCHANGE,
-            Instrument.expiry == opt_expiry,
-        )
-        .all()
-    )
-    if not rows:
-        log.warning("%s no %s instruments in DB for expiry %s", _LOG_PREFIX, opt_type, opt_expiry)
-        return None
-
-    # OTM filter: CE strike > F, PE strike < F.
-    if opt_type == "CE":
-        cands = [r for r in rows if float(r.strike or 0) > F]
-    else:
-        cands = [r for r in rows if float(r.strike or 0) < F]
-    # Order by distance to F (closest OTM first) — cheaper wings, tighter spreads.
-    cands.sort(key=lambda r: abs(float(r.strike or 0) - F))
-    # Cap to a reasonable radius so one bad LTP call doesn't sprint through the chain.
-    cands = cands[:15]
-    if not cands:
-        log.warning("%s no OTM %s strikes past F=%.0f", _LOG_PREFIX, opt_type, F)
-        return None
-
-    # Batch-quote all candidates (LTP + OI). throttled_quote_call keeps us
-    # inside the 1 req/sec Kite quote bucket even across hedge/paper/defense.
-    full_syms = [f"{_EXCHANGE}:{r.tradingsymbol}" for r in cands]
-    try:
-        qresp = throttled_quote_call(kite.quote, full_syms)
-    except Exception as exc:
-        log.warning("%s wing chain quote failed: %s", _LOG_PREFIX, exc)
-        return None
-
-    scored: list[tuple[float, int, int, Any, float, float, float]] = []
-    # score tuple: (|residual|, lots, -oi_bucket, inst, d_per_lot_kg, residual, cost_per_lot)
-    # -oi_bucket lets us prefer higher OI on ties. round-thousand strikes hit
-    # the top OI bucket organically.
-
-    need_sign = -1.0 if book_delta_kg > 0 else +1.0  # wing must push toward zero
-
-    for r in cands:
-        sym = r.tradingsymbol
-        q = qresp.get(f"{_EXCHANGE}:{sym}") or {}
-        ltp = float(q.get("last_price") or 0)
-        oi = int(q.get("oi") or 0)
-        if ltp <= 0:
-            continue
-        if oi < min_oi:
-            log.debug("%s skip %s: OI %d < %d", _LOG_PREFIX, sym, oi, min_oi)
-            continue
-
-        res = compute_delta(r, ltp, F, T)
-        if res.delta is None:
-            continue
-        d_unit = res.delta
-        # Wing must have delta of the correct sign and within [min_d, max_d].
-        if opt_type == "CE" and d_unit <= 0:
-            continue
-        if opt_type == "PE" and d_unit >= 0:
-            continue
-        if not (min_d <= abs(d_unit) <= max_d):
-            continue
-
-        d_per_lot = d_unit * lot_units  # signed kg per BUY lot
-        # BUY sign preserved (long option = its natural δ). Sanity-check direction.
-        if d_per_lot * need_sign <= 0:
-            continue
-
-        # Enumerate 1..max_lots for this strike; pick the one that best zeroes.
-        for lots in range(1, max_lots + 1):
-            wing_kg = d_per_lot * lots
-            residual = book_delta_kg + wing_kg
-            if abs(residual) <= max_residual:
-                cost = ltp * lot_units  # per lot
-                oi_bucket = -min(oi // 500, 20)  # coarse — 500-OI grid
-                scored.append((abs(residual), lots, oi_bucket, r, d_per_lot, residual, cost))
-                break  # for this strike, don't add more lots than needed
-
-    if not scored:
-        # Nothing hit the residual target with 1..max_lots. Scan 0..max_lots
-        # per strike and pick the (strike, lots) that minimizes |residual|.
-        # Including lots=0 catches the "any BUY overshoots" case — the book
-        # was already closer to neutral than any single-lot correction would
-        # leave it. In that case we advance the anchor without placing an
-        # order (caller sees lots=0 and takes the skip-and-advance branch).
-        fallback: list[tuple[float, int, int, Any, float, float, float]] = []
-        for r in cands:
-            sym = r.tradingsymbol
-            q = qresp.get(f"{_EXCHANGE}:{sym}") or {}
-            ltp = float(q.get("last_price") or 0)
-            oi = int(q.get("oi") or 0)
-            if ltp <= 0 or oi < min_oi:
-                continue
-            res = compute_delta(r, ltp, F, T)
-            if res.delta is None:
-                continue
-            d_unit = res.delta
-            if opt_type == "CE" and d_unit <= 0:
-                continue
-            if opt_type == "PE" and d_unit >= 0:
-                continue
-            if not (min_d <= abs(d_unit) <= max_d):
-                continue
-            d_per_lot = d_unit * lot_units
-            if d_per_lot * need_sign <= 0:
-                continue
-            cost = ltp * lot_units
-            oi_bucket = -min(oi // 500, 20)
-            # Scan 0..max_lots for this strike. lots=0 = "don't hedge, book is
-            # already closer to zero than any BUY would leave it".
-            best_for_strike: tuple[float, int, float] | None = None
-            for lots in range(0, max_lots + 1):
-                wing_kg = d_per_lot * lots
-                residual = book_delta_kg + wing_kg
-                if best_for_strike is None or abs(residual) < best_for_strike[0]:
-                    best_for_strike = (abs(residual), lots, residual)
-            if best_for_strike is None:
-                continue
-            _abs_r, best_lots, best_residual = best_for_strike
-            fallback.append((_abs_r, best_lots, oi_bucket, r, d_per_lot, best_residual, cost))
-        if not fallback:
-            log.warning("%s no usable %s wing found (min_oi=%d, δ∈[%.2f,%.2f])",
-                        _LOG_PREFIX, opt_type, min_oi, min_d, max_d)
-            return None
-        fallback.sort()
-        _abs, lots, _oi, inst, d_per_lot, residual, _cost = fallback[0]
-        if lots == 0:
-            # Even 1 lot of the closest-fit wing overshoots more than doing
-            # nothing. Return so caller advances anchor without placing an
-            # order — otherwise we'd re-log "BREACHED" every tick.
-            log.info(
-                "%s wing FALLBACK: 0 lots optimal (any BUY overshoots book δ=%+.3fkg "
-                "vs closest wing Δ/lot=%+.3fkg) — skip + advance anchor",
-                _LOG_PREFIX, book_delta_kg, d_per_lot,
-            )
-        else:
-            log.info(
-                "%s wing FALLBACK (max_lots didn't zero): %s x%d Δ/lot=%+.3fkg residual=%+.3fkg",
-                _LOG_PREFIX, inst.tradingsymbol, lots, d_per_lot, residual,
-            )
-        return inst, lots, d_per_lot, residual
-
-    scored.sort()
-    _abs, lots, _oi, inst, d_per_lot, residual, cost = scored[0]
-    log.info("%s wing PICKED: %s x%d Δ/lot=%+.3fkg residual=%+.3fkg cost/lot=₹%.0f",
-             _LOG_PREFIX, inst.tradingsymbol, lots, d_per_lot, residual, cost)
-    return inst, lots, d_per_lot, residual
-
-
 def run_silverm_hedge_job(settings: Any, session_factory: Any) -> None:
     """One 1-min wake-up. All exceptions swallowed so the scheduler survives."""
     try:
@@ -295,9 +116,9 @@ def run_silverm_hedge_job(settings: Any, session_factory: Any) -> None:
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
-    from app import hedge_tunables, state
+    from app import hedge_ladder, hedge_tunables, state
     from app.config import IST
-    from app.delta_hedge import _limit_then_market
+    from app.expiry_resolver import resolve_future_for_legs
     from app.kite_session import get_session_manager
     from app.orders import throttled_quote_call
     from app.storage import ClosedTrade, Instrument, Order, Position
@@ -327,8 +148,8 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
     now = datetime.now(IST)
     # Live thresholds: /control override first, .env default behind it. One pass
-    # per tick, then threaded through (including into _pick_wing) so a mid-tick
-    # edit cannot split one hedge decision across two config generations.
+    # per tick, then threaded through so a mid-tick edit cannot split one
+    # hedge decision across two config generations.
     tun = hedge_tunables.all_effective(settings, "silverm")
 
     opts = [
@@ -338,24 +159,32 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         and _matches(p.get("tradingsymbol") or "")
         and (p["tradingsymbol"].endswith("CE") or p["tradingsymbol"].endswith("PE"))
     ]
+    # Futures carry δ=+1 per unit. They count toward the book's delta but are
+    # never a hedge target here: one lot is 5 kg against a ~1 kg tolerance, so
+    # hedging *with* silver futures overshoots and ping-pongs. Leaving them out
+    # of the sum entirely is worse — the book reads flat while 5 kg/lot is live.
+    futs = [
+        p for p in positions
+        if p.get("exchange") == _EXCHANGE
+        and p.get("quantity", 0) != 0
+        and _matches(p.get("tradingsymbol") or "")
+        and p["tradingsymbol"].endswith("FUT")
+    ]
+    if not opts and not futs:
+        log.debug("%s no SILVERM legs open — nothing to hedge", _LOG_PREFIX)
+        return
     if not opts:
-        log.debug("%s no SILVERM options open — nothing to hedge", _LOG_PREFIX)
+        log.warning("%s only FUT legs open (no options) — nothing to hedge into",
+                    _LOG_PREFIX)
         return
 
     with session_factory() as session:
-        fut_inst = (
-            session.query(Instrument)
-            .filter(
-                Instrument.name == _UNDERLYING,
-                Instrument.instrument_type == "FUT",
-                Instrument.exchange == _EXCHANGE,
-                Instrument.expiry != None,  # noqa: E711
-            )
-            .order_by(Instrument.expiry.asc())
-            .first()
+        fut_inst = resolve_future_for_legs(
+            session, _UNDERLYING, _EXCHANGE,
+            [p["tradingsymbol"] for p in opts],
         )
         if fut_inst is None:
-            log.warning("%s no front-month FUT instrument — skipping", _LOG_PREFIX)
+            log.warning("%s no FUT instrument — skipping", _LOG_PREFIX)
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
 
@@ -373,6 +202,16 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         hedge_state = _load_state(settings)
         F_anchor = hedge_state.get("F_anchor")
+        # The anchor is a price on one contract. When the book rolls to a new
+        # option month the resolved future rolls with it, and the basis between
+        # the two months would read as a move that never happened.
+        if hedge_state.get("fut_symbol") != fut_inst.tradingsymbol:
+            if F_anchor is not None:
+                log.info("%s futures contract rolled %s → %s — re-anchoring",
+                         _LOG_PREFIX, hedge_state.get("fut_symbol"),
+                         fut_inst.tradingsymbol)
+            F_anchor = None
+            hedge_state["fut_symbol"] = fut_inst.tradingsymbol
 
         # First-tick anchor: no baseline yet, so we can't judge a move.
         if F_anchor is None:
@@ -489,6 +328,13 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                      _LOG_PREFIX, inst.instrument_type, sym, p["quantity"],
                      ltp, d_unit, leg_kg)
 
+        for p in futs:
+            leg_kg = int(p["quantity"]) * 1.0 * lot_units
+            total_delta_kg += leg_kg
+            per_leg_ok = True
+            log.info("%s FUT %s qty=%+d δ_unit=+1.0000 → contrib=%+.3f kg",
+                     _LOG_PREFIX, p["tradingsymbol"], p["quantity"], leg_kg)
+
         if not per_leg_ok:
             log.warning("%s no leg deltas computed — skipping", _LOG_PREFIX)
             return
@@ -506,80 +352,69 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             _save_state(settings, hedge_state)
             return
 
-        # ── Pick wing ───────────────────────────────────────────────────────
-        # δ > 0 (book long) → BUY PE (negative δ hedge)
-        # δ < 0 (book short) → BUY CE (positive δ hedge)
-        opt_type = "PE" if total_delta_kg > 0 else "CE"
-        picked = _pick_wing(session, kite, opt_expiry, opt_type, F_now,
-                            total_delta_kg, lot_units, T, settings, tun)
-        if picked is None:
-            log.warning("%s no wing available — holding (no anchor advance)", _LOG_PREFIX)
-            _telegram(
-                settings,
-                f"<b>[SILVERM hedge · SKIPPED]</b> no {opt_type} wing available\n"
-                f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f})\n"
-                f"δ: {total_delta_kg:+.2f} kg | need {opt_type} lot",
-            )
-            return
-        wing_inst, lots, d_per_lot_kg, residual_kg = picked
-
-        # Fix-1: fallback path may return lots=0 when every 1..max_lots overshoots
-        # more than doing nothing. Treat as skip: advance anchor, no order.
-        if lots == 0:
-            log.info(
-                "%s [SKIP-OVERSHOOT] |δ|=%.3fkg but any 1-lot BUY overshoots "
-                "(min wing Δ/lot=%+.3fkg) — advancing anchor to F=%.0f without ordering",
-                _LOG_PREFIX, abs(total_delta_kg), d_per_lot_kg, F_now,
-            )
-            hedge_state["F_anchor"] = F_now
-            _save_state(settings, hedge_state)
-            _telegram(
-                settings,
-                f"<b>[SILVERM hedge · SKIPPED]</b> hedge would overshoot\n"
-                f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f})\n"
-                f"δ: {total_delta_kg:+.2f} kg | min wing Δ/lot: {d_per_lot_kg:+.2f} kg\n"
-                f"Anchor advanced; no order placed.",
-            )
-            return
-
-        log.info(
-            "%s HEDGE PLAN: BUY %d lot %s (Δ/lot=%+.3fkg) → residual δ=%+.3fkg",
-            _LOG_PREFIX, lots, wing_inst.tradingsymbol, d_per_lot_kg, residual_kg,
-        )
+        # ── Order ladder ────────────────────────────────────────────────────
+        # SELL the deficit-side option first (earns premium), then BUY the
+        # opposite type if margin blocks it, then futures. δ>0 means the book is
+        # long, so the deficit side is CE.
+        residual_target = max_residual
+        excess = abs(total_delta_kg) - residual_target
+        if excess <= 0:
+            excess = abs(total_delta_kg)
 
         if settings.DRY_RUN:
-            log.info("%s DRY_RUN — order not placed", _LOG_PREFIX)
+            side_hint = "CE" if total_delta_kg > 0 else "PE"
+            log.info("%s DRY_RUN — order not placed (would SELL %s)",
+                     _LOG_PREFIX, side_hint)
             _telegram(
                 settings,
-                f"<b>[SILVERM hedge · DRY]</b> would BUY {lots} lot {wing_inst.tradingsymbol}\n"
+                f"<b>[SILVERM hedge · DRY]</b> would SELL {side_hint}\n"
                 f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f})\n"
-                f"δ before: {total_delta_kg:+.2f} kg → est after: {residual_kg:+.2f} kg",
+                f"δ: {total_delta_kg:+.2f} kg",
             )
             return
 
-        qty = lots * wing_inst.lot_size  # MCX option lot_size=1
-        oid, mode = _limit_then_market(kite, wing_inst, "BUY", qty, settings)
-        if oid is None:
-            log.error("%s hedge failed (mode=%s) — anchor NOT advanced",
-                      _LOG_PREFIX, mode)
+        result = hedge_ladder.execute(
+            kite=kite,
+            session=session,
+            settings=settings,
+            name=_UNDERLYING,
+            exchange=_EXCHANGE,
+            opt_expiry=opt_expiry,
+            F=F_now,
+            T=T,
+            lot_units=lot_units,
+            total_delta=total_delta_kg,
+            excess=excess,
+            max_lots=int(tun["max_lots_per_step"]),
+            prefix=_LOG_PREFIX,
+            allow_futures=bool(
+                getattr(settings, "SILVERM_HEDGE_ALLOW_FUTURES", True)
+            ),
+        )
+        if not result.ok:
+            log.error("%s hedge failed on all rungs (mode=%s) — anchor NOT advanced",
+                      _LOG_PREFIX, result.mode)
             _telegram(
                 settings,
                 f"<b>[SILVERM hedge · FAILED]</b>\n"
                 f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f})\n"
-                f"δ: {total_delta_kg:+.2f} kg | mode: {mode}\n"
-                f"Wanted: BUY {lots} lot {wing_inst.tradingsymbol}. Manual attention.",
+                f"δ: {total_delta_kg:+.2f} kg | mode: {result.mode}\n"
+                f"Tried: SELL → BUY opposite → futures. Manual attention.",
             )
             return
 
-        # Mirror to Position table so EOD squareoff sees the new long. If no
+        projected_kg = total_delta_kg + result.added_delta
+
+        # Mirror to Position table so EOD squareoff sees the change. If no
         # Position row exists (fresh strike), squareoff still closes via
         # kite.positions().
+        signed_qty = result.qty if result.side == "BUY" else -result.qty
         pos = (
             session.query(Position)
             .join(Order, Position.order_id == Order.id)
             .outerjoin(ClosedTrade, Position.id == ClosedTrade.position_id)
             .filter(
-                Position.tradingsymbol == wing_inst.tradingsymbol,
+                Position.tradingsymbol == result.instrument.tradingsymbol,
                 Position.exchange == _EXCHANGE,
                 ClosedTrade.id == None,  # noqa: E711
                 Order.dry_run == False,  # noqa: E712
@@ -588,16 +423,17 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         )
         if pos is not None:
             old_qty = pos.quantity
-            pos.quantity = old_qty + qty  # BUY adds (more positive)
+            pos.quantity = old_qty + signed_qty
             pos.last_updated_at = now
             session.commit()
-            log.info("%s Position.id=%d qty %d→%d (BUY %d)",
-                     _LOG_PREFIX, pos.id, old_qty, pos.quantity, qty)
+            log.info("%s Position.id=%d qty %d→%d (%s %d)",
+                     _LOG_PREFIX, pos.id, old_qty, pos.quantity,
+                     result.side, result.qty)
         else:
             log.warning(
                 "%s no open Position row for %s — squareoff will still close it "
                 "via kite.positions",
-                _LOG_PREFIX, wing_inst.tradingsymbol,
+                _LOG_PREFIX, result.instrument.tradingsymbol,
             )
 
         # Advance state on successful fill.
@@ -608,10 +444,11 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         _telegram(
             settings,
-            f"<b>[SILVERM hedge]</b> BUY {lots} lot "
-            f"{wing_inst.tradingsymbol} ({mode})\n"
+            f"<b>[SILVERM hedge]</b> {result.action_desc} ({result.mode})\n"
+            f"rung: {result.rung}\n"
             f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f})\n"
-            f"δ before: {total_delta_kg:+.2f} kg → est after: {residual_kg:+.2f} kg\n"
-            f"hedge #{hedge_state['hedges_today']} today | oid: {oid}\n"
+            f"δ before: {total_delta_kg:+.2f} kg → est after: {projected_kg:+.2f} kg\n"
+            f"hedge #{hedge_state['hedges_today']} today | oid: {result.order_id}\n"
             f"new anchor: {F_now:.0f}",
         )
+

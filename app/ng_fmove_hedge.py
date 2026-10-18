@@ -13,11 +13,14 @@ hedge fill**, regardless of where δ happens to sit. Mirrors
        c. If |δ| shrunk vs last-hedge δ → advance anchor, no order (favourable).
        d. Else pick ATM option of the correct type (SELL CE if δ>0, SELL PE if
           δ<0), size lots to zero δ, clamped to MAX_LOTS_PER_TICK.
-       e. LIMIT@bid → MARKET after 20s (`_limit_then_market`).
+       e. Run the shared ladder (`app.hedge_ladder`): SELL that option, and on
+          a margin rejection fall back to BUY-opposite, then futures.
        f. On fill: anchor ← F_now, δ_anchor ← δ_now, hedges_today += 1.
 
-Why SELL options and not FUT: same reasoning as CRUDEOILM — collects premium,
-uses margin only, no cash out. Trade-off is more short γ on every hedge.
+Why SELL options first and not FUT: same reasoning as CRUDEOILM — collects
+premium, uses margin only, no cash out. Trade-off is more short γ on every
+hedge. Futures are the last rung precisely because they are the one instrument
+that still clears when margin is exhausted.
 
 **NG granularity caveat.** One NG lot is 1250 mmBtu, so one ATM lot carries
 ~625 mmBtu of δ — against a band engine whose whole band is 300–2000 mmBtu.
@@ -116,24 +119,6 @@ def _telegram(settings: Any, text: str) -> None:
         log.warning("%s telegram failed: %s", _LOG_PREFIX, exc)
 
 
-def _pick_atm(session: Any, expiry: Any, opt_type: str, F: float) -> Any:
-    """Nearest-strike CE or PE for the given expiry. None if not in DB."""
-    from app.storage import Instrument
-    rows = (
-        session.query(Instrument)
-        .filter(
-            Instrument.name == _UNDERLYING,
-            Instrument.instrument_type == opt_type,
-            Instrument.exchange == _EXCHANGE,
-            Instrument.expiry == expiry,
-        )
-        .all()
-    )
-    if not rows:
-        return None
-    return min(rows, key=lambda inst: abs(float(inst.strike or 0) - F))
-
-
 def run_ng_fmove_hedge_job(settings: Any, session_factory: Any) -> None:
     """One 1-min wake-up. All exceptions swallowed so the scheduler survives."""
     try:
@@ -143,9 +128,9 @@ def run_ng_fmove_hedge_job(settings: Any, session_factory: Any) -> None:
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
-    from app import hedge_tunables, state
+    from app import feed_health, hedge_ladder, hedge_tunables, itm_roll, state
     from app.config import IST
-    from app.delta_hedge import _limit_then_market
+    from app.expiry_resolver import resolve_future_for_legs
     from app.greeks import compute_delta
     from app.kite_session import get_session_manager
     from app.orders import throttled_quote_call
@@ -199,36 +184,52 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         return
 
     with session_factory() as session:
-        fut_inst = (
-            session.query(Instrument)
-            .filter(
-                Instrument.name == _UNDERLYING,
-                Instrument.instrument_type == "FUT",
-                Instrument.exchange == _EXCHANGE,
-                Instrument.expiry != None,  # noqa: E711
-            )
-            .order_by(Instrument.expiry.asc())
-            .first()
+        fut_inst = resolve_future_for_legs(
+            session, _UNDERLYING, _EXCHANGE,
+            [p["tradingsymbol"] for p in opts],
         )
         if fut_inst is None:
-            log.warning("%s no front-month FUT instrument — skipping", _LOG_PREFIX)
+            log.warning("%s no FUT instrument — skipping", _LOG_PREFIX)
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
 
         # Batch: FUT + all option legs in one quote call
         leg_fulls = [f"{_EXCHANGE}:{p['tradingsymbol']}" for p in opts]
         try:
-            ltp_resp = throttled_quote_call(kite.ltp, [fut_full] + leg_fulls)
+            ltp_resp = throttled_quote_call(kite.quote, [fut_full] + leg_fulls)
         except Exception as exc:
-            log.warning("%s ltp batch failed: %s", _LOG_PREFIX, exc)
-            return
-        F_now = float(ltp_resp.get(fut_full, {}).get("last_price") or 0)
-        if F_now <= 0:
-            log.warning("%s F invalid (%s) — skipping", _LOG_PREFIX, F_now)
+            log.warning("%s quote batch failed: %s", _LOG_PREFIX, exc)
             return
 
         hedge_state = _load_state(settings)
+
+        # On an Indian-market holiday MCX runs the evening session only, but
+        # Kite keeps answering through the dead morning with the previous
+        # close. Anchoring on that turns the session gap into a phantom move.
+        feed = feed_health.assess(
+            settings, ltp_resp.get(fut_full) or {}, hedge_state, now, _LOG_PREFIX
+        )
+        # Persist the liveness stamp on every tick: the quiet-tape paths below
+        # return without saving, so an unsaved `feed_last_live_at` aged into a
+        # phantom 15-min "gap" and re-anchored F four times an hour.
+        _save_state(settings, hedge_state)
+        if not feed.live:
+            return
+        F_now = feed.F
+
         F_anchor = hedge_state.get("F_anchor")
+        if feed.should_reanchor:
+            F_anchor = None
+        # The anchor is a price on one contract. When the book rolls to a new
+        # option month the resolved future rolls with it, and the basis between
+        # the two months would read as a move that never happened.
+        if hedge_state.get("fut_symbol") != fut_inst.tradingsymbol:
+            if F_anchor is not None:
+                log.info("%s futures contract rolled %s → %s — re-anchoring",
+                         _LOG_PREFIX, hedge_state.get("fut_symbol"),
+                         fut_inst.tradingsymbol)
+            F_anchor = None
+            hedge_state["fut_symbol"] = fut_inst.tradingsymbol
 
         # First-tick anchor: no baseline yet, so we can't judge a move.
         if F_anchor is None:
@@ -318,8 +319,21 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             total_delta += fd
             log.info("%s FUT leg %s qty=%+d δ=%+.1f",
                      _LOG_PREFIX, fp["tradingsymbol"], fp["quantity"], fd)
+        # NATGASMINI futures (the vega guard hedges with them) are the same
+        # underlying; _matches() alone would leave them out of the book.
+        from app.hedge_core import _matches_underlying
+        mini_units = settings.MCX_LOT_UNITS.get("NATGASMINI", 250)
+        for fp in positions:
+            sym_ = fp.get("tradingsymbol") or ""
+            if (fp.get("exchange") == _EXCHANGE and fp.get("quantity", 0) != 0
+                    and _matches_underlying(sym_, "NATGASMINI") and sym_.endswith("FUT")):
+                fd = int(fp["quantity"]) * 1.0 * mini_units
+                total_delta += fd
+                log.info("%s mini FUT leg %s qty=%+d δ=%+.1f",
+                         _LOG_PREFIX, sym_, fp["quantity"], fd)
 
         per_leg_ok = False
+        per_leg: list[tuple] = []   # (sym, inst, qty, δ_unit) for the ITM roll
         for p in opts:
             sym = p["tradingsymbol"]
             inst = session.query(Instrument).filter_by(tradingsymbol=sym).first()
@@ -349,6 +363,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             leg_d = int(p["quantity"]) * d_unit * lot_units
             total_delta += leg_d
             per_leg_ok = True
+            per_leg.append((sym, inst, int(p["quantity"]), d_unit))
             log.info("%s %s %s qty=%+d @ %.2f δ_unit=%+.4f → δ=%+.1f",
                      _LOG_PREFIX, inst.instrument_type, sym, p["quantity"],
                      ltp, d_unit, leg_d)
@@ -391,86 +406,83 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             _save_state(settings, hedge_state)
             return
 
-        # ── Pick option to SELL ─────────────────────────────────────────────
-        # δ > 0 → need −δ → SELL CE (short CE = −δ)
-        # δ < 0 → need +δ → SELL PE (short PE = +δ, since PE has negative δ)
-        opt_type = "CE" if total_delta > 0 else "PE"
-        atm_inst = _pick_atm(session, opt_expiry, opt_type, F_now)
-        if atm_inst is None:
-            log.warning("%s no ATM %s instrument in DB — skipping", _LOG_PREFIX, opt_type)
-            return
-        atm_full = f"{_EXCHANGE}:{atm_inst.tradingsymbol}"
-        try:
-            atm_ltp = float(kite.ltp([atm_full]).get(atm_full, {}).get("last_price") or 0)
-        except Exception as exc:
-            log.warning("%s ATM ltp failed: %s", _LOG_PREFIX, exc)
-            return
-        if atm_ltp <= 0:
-            log.warning("%s ATM LTP zero for %s — skipping",
-                        _LOG_PREFIX, atm_inst.tradingsymbol)
-            return
-        atm_res = compute_delta(atm_inst, atm_ltp, F_now, T)
-        if atm_res.delta is None or abs(atm_res.delta) < 0.05:
-            log.warning("%s ATM δ unusable for %s (%s) — skipping",
-                        _LOG_PREFIX, atm_inst.tradingsymbol,
-                        atm_res.rejection_reason or f"δ={atm_res.delta}")
-            return
-        atm_delta_unit = atm_res.delta
-
-        # ── Solve lots ──────────────────────────────────────────────────────
-        # SELL 1 lot adds −sign(atm_δ) × |atm_δ| × lot_units to net δ.
-        # For CE (atm_δ > 0): adds −|atm_δ|×lot_units (negative). Right for δ>0.
-        # For PE (atm_δ < 0): adds +|atm_δ|×lot_units (positive). Right for δ<0.
-        # Lots to zero out δ: |δ| / (|atm_δ|×lot_units), rounded.
+        # ── Order ladder ────────────────────────────────────────────────────
+        # SELL the deficit-side option first (earns premium), BUY the opposite
+        # type when margin blocks the short, futures last. δ > 0 → SELL CE;
+        # δ < 0 → SELL PE (short PE carries +δ).
         max_lots = int(tun["max_lots_per_tick"])
-        raw = abs(total_delta) / (abs(atm_delta_unit) * lot_units)
-        lots = max(1, round(raw))
-        lots = min(lots, max_lots)
 
-        added_delta = -lots * atm_delta_unit * lot_units  # SELL sign flip
-        projected = total_delta + added_delta
+        from app import vega_guard
+        if vega_guard.sells_blocked(settings, _UNDERLYING):
+            log.info("%s [VEGA] IV episode open — SELL ladder suppressed; the band "
+                     "engine's buy-only rebalance owns δ until it ends", _LOG_PREFIX)
+            return
 
-        log.info(
-            "%s HEDGE PLAN: SELL %d lot %s (atm_δ=%+.4f, adds=%+.1f) → proj δ=%+.1f "
-            "(cap=%d, raw=%.2f)",
-            _LOG_PREFIX, lots, atm_inst.tradingsymbol, atm_delta_unit,
-            added_delta, projected, max_lots, raw,
-        )
+        # First rung: roll deep-ITM losing shorts instead of adding new ones.
+        roll_cfg = itm_roll.config(settings)
+        if roll_cfg is not None:
+            rr = itm_roll.try_roll(
+                kite=kite, session=session, settings=settings, cfg=roll_cfg,
+                underlying=_UNDERLYING, exchange=_EXCHANGE, opt_expiry=opt_expiry,
+                F=F_now, T=T, lot_units=lot_units, total_delta=total_delta,
+                tol=min_delta, legs=itm_roll.legs_from(per_leg, ltp_resp, _EXCHANGE),
+                prefix=_LOG_PREFIX, now=now,
+            )
+            if rr is not None and rr.dry_run:
+                return
+            if rr is not None and rr.ok:
+                hedge_state["F_anchor"] = F_now
+                hedge_state["delta_anchor"] = rr.delta_after
+                hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
+                hedge_state["last_hedge_at"] = now.isoformat()
+                _save_state(settings, hedge_state)
+                return
+            # None (nothing deep ITM) or every buy-back failed → normal ladder.
 
         if settings.DRY_RUN:
-            log.info("%s DRY_RUN — order not placed", _LOG_PREFIX)
+            side_hint = "CE" if total_delta > 0 else "PE"
+            log.info("%s DRY_RUN — order not placed (would SELL %s)",
+                     _LOG_PREFIX, side_hint)
             _telegram(
                 settings,
-                f"<b>[NATURALGAS fmove-hedge · DRY]</b> would SELL {lots} lot "
-                f"{atm_inst.tradingsymbol}\n"
+                f"<b>[NATURALGAS fmove-hedge · DRY]</b> would SELL {side_hint}\n"
                 f"F: {F_anchor:.2f} → {F_now:.2f} ({move:+.2f})\n"
-                f"δ before: {total_delta:+.1f} → est after: {projected:+.1f}",
+                f"δ: {total_delta:+.1f}",
             )
             return
 
-        qty = lots * atm_inst.lot_size  # MCX option lot_size=1, so qty=lots
-        oid, mode = _limit_then_market(kite, atm_inst, "SELL", qty, settings)
-        if oid is None:
-            log.error("%s hedge failed (mode=%s) — anchor NOT advanced",
-                      _LOG_PREFIX, mode)
+        result = hedge_ladder.execute(
+            kite=kite, session=session, settings=settings,
+            name=_UNDERLYING, exchange=_EXCHANGE, opt_expiry=opt_expiry,
+            F=F_now, T=T, lot_units=lot_units,
+            total_delta=total_delta, excess=abs(total_delta),
+            max_lots=max_lots, prefix=_LOG_PREFIX,
+            lot_rounding="round",
+        )
+        if not result.ok:
+            log.error("%s hedge failed on all rungs (mode=%s) — anchor NOT advanced",
+                      _LOG_PREFIX, result.mode)
             _telegram(
                 settings,
                 f"<b>[NATURALGAS fmove-hedge · FAILED]</b>\n"
                 f"F: {F_anchor:.2f} → {F_now:.2f} ({move:+.2f})\n"
-                f"δ: {total_delta:+.1f} | mode: {mode}\n"
-                f"Wanted: SELL {lots} lot {atm_inst.tradingsymbol}. Manual attention.",
+                f"δ: {total_delta:+.1f} | mode: {result.mode}\n"
+                f"Tried: SELL → BUY opposite → futures. Manual attention.",
             )
             return
 
+        projected = total_delta + result.added_delta
+
         # Mirror to Position table so EOD squareoff and portfolio-δ views
-        # see the new short. If no Position row exists (fresh strike), squareoff
+        # see the new leg. If no Position row exists (fresh strike), squareoff
         # still closes via kite.positions().
+        signed_qty = result.qty if result.side == "BUY" else -result.qty
         pos = (
             session.query(Position)
             .join(Order, Position.order_id == Order.id)
             .outerjoin(ClosedTrade, Position.id == ClosedTrade.position_id)
             .filter(
-                Position.tradingsymbol == atm_inst.tradingsymbol,
+                Position.tradingsymbol == result.instrument.tradingsymbol,
                 Position.exchange == _EXCHANGE,
                 ClosedTrade.id == None,  # noqa: E711
                 Order.dry_run == False,  # noqa: E712
@@ -479,16 +491,17 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         )
         if pos is not None:
             old_qty = pos.quantity
-            pos.quantity = old_qty - qty  # SELL reduces (further negative)
+            pos.quantity = old_qty + signed_qty
             pos.last_updated_at = now
             session.commit()
-            log.info("%s Position.id=%d qty %d→%d (SELL %d)",
-                     _LOG_PREFIX, pos.id, old_qty, pos.quantity, qty)
+            log.info("%s Position.id=%d qty %d→%d (%s %d)",
+                     _LOG_PREFIX, pos.id, old_qty, pos.quantity,
+                     result.side, result.qty)
         else:
             log.warning(
                 "%s no open Position row for %s — squareoff will still close it "
                 "via kite.positions",
-                _LOG_PREFIX, atm_inst.tradingsymbol,
+                _LOG_PREFIX, result.instrument.tradingsymbol,
             )
 
         # Advance state on successful fill
@@ -500,10 +513,10 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         _telegram(
             settings,
-            f"<b>[NATURALGAS fmove-hedge]</b> SELL {lots} lot "
-            f"{atm_inst.tradingsymbol} ({mode})\n"
+            f"<b>[NATURALGAS fmove-hedge]</b> {result.action_desc} ({result.mode})\n"
+            f"rung: {result.rung}\n"
             f"F: {F_anchor:.2f} → {F_now:.2f} ({move:+.2f})\n"
             f"δ before: {total_delta:+.1f} → est after: {projected:+.1f}\n"
-            f"hedge #{hedge_state['hedges_today']} today | oid: {oid}\n"
+            f"hedge #{hedge_state['hedges_today']} today | oid: {result.order_id}\n"
             f"new anchor: {F_now:.2f}",
         )

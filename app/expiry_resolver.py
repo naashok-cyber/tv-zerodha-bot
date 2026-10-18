@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from typing import Iterable
 
 from sqlalchemy.orm import Session
 
@@ -95,3 +96,70 @@ def resolve_expiry(
         days_to_expiry=days_to_expiry,
         rule_used=rule,
     )
+
+
+def resolve_underlying_future(
+    session: Session,
+    name: str,
+    exchange: str,
+    opt_expiry: date | None = None,
+):
+    """The futures contract an option of `opt_expiry` actually settles into.
+
+    MCX lists options *on futures*, and the option expires a few days before
+    the future it references — CRUDEOILM 26OCT options expire 2026-10-15 while
+    CRUDEOILM26OCTFUT runs to 2026-10-19. Picking the nearest future instead
+    silently prices those options off a different contract month. With crude in
+    backwardation that was a 439-point (4.8%) error, which inflated call deltas,
+    deflated put deltas, and made a flat 9400 straddle read as -32 bbl short.
+
+    Falls back to the nearest contract when `opt_expiry` is None (callers that
+    only need a price series, not a pricing forward) or when no listed future
+    survives that long.
+    """
+    from app.storage import Instrument
+
+    q = session.query(Instrument).filter(
+        Instrument.name == name,
+        Instrument.instrument_type == "FUT",
+        Instrument.exchange == exchange,
+        Instrument.expiry != None,  # noqa: E711
+    )
+    if opt_expiry is not None:
+        matched = (
+            q.filter(Instrument.expiry >= opt_expiry)
+            .order_by(Instrument.expiry.asc())
+            .first()
+        )
+        if matched is not None:
+            return matched
+    return q.order_by(Instrument.expiry.asc()).first()
+
+
+def resolve_future_for_legs(
+    session: Session,
+    name: str,
+    exchange: str,
+    tradingsymbols: Iterable[str],
+):
+    """`resolve_underlying_future` keyed off whatever option legs are open.
+
+    Uses the nearest leg expiry: with a mixed-month book the near legs dominate
+    the delta, and a near option priced off a far future is the larger error.
+    """
+    from app.storage import Instrument
+
+    symbols = list(tradingsymbols)
+    opt_expiry = None
+    if symbols:
+        row = (
+            session.query(Instrument.expiry)
+            .filter(
+                Instrument.tradingsymbol.in_(symbols),
+                Instrument.expiry != None,  # noqa: E711
+            )
+            .order_by(Instrument.expiry.asc())
+            .first()
+        )
+        opt_expiry = row[0] if row else None
+    return resolve_underlying_future(session, name, exchange, opt_expiry)

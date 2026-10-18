@@ -5,7 +5,7 @@ Single page, single request — all 4 tabs are rendered server-side in one respo
 | Tab | `#panel` id | Contents |
 |-----|------------|----------|
 | Home | `home` | Today P&L hero + sparkline, risk-guard meters, Open Positions (live greeks), Straddle Defense, Quick Trade panel |
-| Markets | `markets` | Volatility & Intelligence — one ATM-IV tile per tracked scrip, agent verdict folded in |
+| Markets | `markets` | Ad-hoc IV Probe (any F&O underlying, on demand) + Volatility & Intelligence tile grid for tracked scrips |
 | Settings | `settings` | Today's Schedule, Mode switches, Risk Controls (partial booking/entry wings), Kite Session, Background Jobs, Risk Parameters drawer |
 | More | `more` | Link-tiles to the rarely-used pages: Orders, GTTs, History, Alerts, Agents, Desk |
 
@@ -20,6 +20,16 @@ Single page, single request — all 4 tabs are rendered server-side in one respo
 - `_CSS` in app/main.py is a design-token system (CSS custom properties on `:root`, dark mode via `prefers-color-scheme`). Legacy class contracts (.card .ct .pill .btn .mr .mdr .rail .feed .sct …) are kept so /orders, /gtts, /history inherit the skin without markup changes.
 - `_shell` = single frosted sticky topbar (`.topbar/.tb-*`), adaptive theme-color metas, `xl=True` kwarg → 1200px wrap.
 - Charts (day sparkline, equity curve, volatility grid `_VOL_GRID_JS`) read CSS variables at draw time and redraw on theme change. The grid pulls `/commodity-agents/{c}/iv-history` per scrip plus `/recommendations` once (both need the zb_session cookie — 401 when logged out).
+
+## Markets tab — ad-hoc IV probe (`app/iv_adhoc.py` + `_IV_ADHOC_JS`)
+
+Top card on the Markets panel. User types any F&O underlying → POST `/control/iv-adhoc/fetch` enqueues a job and 302s back to `/control?adhoc=<key>#markets`. On page render a `#adhoc-result[data-key]` placeholder is emitted; `_IV_ADHOC_JS` polls `/control/iv-adhoc/status.json?key=…` every 2s and swaps in the PNG (served by `/control/iv-adhoc/plot.png?key=…`) plus stats + CSV download link when the job flips to `ok`.
+
+- Concurrency: `app/iv_adhoc.py` uses a **single-worker ThreadPoolExecutor** so multiple simultaneous /control users don't stampede Kite's 3-req/sec quote quota. Successful jobs cache for 30 min per `(symbol, days, strikes)` triple — identical fetches within that window return the cached PNG immediately.
+- Instrument-dump cache: NFO+NSE CSVs re-download at most hourly (module-level `_instr_cache`). First `/control` render after a container restart pays the ~1s cold-cache cost.
+- IV model: BSM with q=0 (NSE stock options are on spot, not futures — do NOT use Black-76 here; that's for `iv_scanner`'s MCX rows). Solver output range-checked to `[0.05, 3.0]` before averaging so a stale-print blow-up doesn't dominate the median.
+- Distinct from `app/iv_scanner.py` (cron-driven top-of-book cross-scrip screener at `/iv`) — the ad-hoc probe is user-initiated, per-underlying, and back-solves *historical* candles rather than the current quote.
+- Failure mode: the fetch route validates `symbol` is alphanumeric and enqueues; deep errors (symbol not in F&O, empty chain, stale Kite session) surface via `job.status="error"` and `job.error`, which the JS renders in the `.ah-err` banner.
 
 ## Markets tab — volatility grid (`_VOL_GRID_JS`)
 

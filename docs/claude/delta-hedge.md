@@ -119,13 +119,66 @@ NG and CRUDEOILM each have **two independent engines**, on two different philoso
 | Fires on | `\|net δ\|` escaping a price-derived band | `\|F − anchor\| ≥ trigger` **and** `\|δ\|` growing |
 | Anchor | none — it is a level check | re-anchors on every hedge and every skip |
 | Quiet tape | can still fire (δ drifts on theta/vega) | cannot — needs price travel |
-| Instrument | SELL/roll per the order ladder | SELL ATM |
+| Instrument | SELL/roll per the order ladder | SELL ATM, then the shared ladder |
 
 **They share no state.** Different files, different cooldowns, different daily counters, and neither reads the other's. Running both on the same underlying hedges the same book twice on different clocks. `/control` shows a `DOUBLE-HEDGING` pill and the toggle's Telegram message says so, but nothing in code prevents it — that is deliberate, since the combination is occasionally what you want during a fast trend.
 
 **NG's F-move engine has a granularity floor the crude one does not need.** One NG lot is 1250 mmBtu, so one ATM lot carries ~625 mmBtu of δ, and the lot solver rounds toward zeroing δ. `NG_FMOVE_HEDGE_MIN_DELTA_UNITS` defaults to exactly 625 (one ATM lot) so the engine never fires on a breach a single lot would overshoot and sign-flip. Crude needs no such care — its ratio is 3.2 against NG's 0.56. Lowering NG's floor re-opens the ping-pong.
 
 Trigger sizing, from crude's ₹100/bbl on F=7963 (1.26% of F): notional parity gives NG ₹3.46/mmBtu, volatility parity `× (2.0%/3.5%)` gives ₹1.98. The default ₹3.00 sits near the midpoint — the same way `CRUDEOILM_HEDGE_VOL_FACTOR=1.32` was picked between the same two anchors.
+
+## The order ladder — SELL first, everywhere
+
+Every engine now runs the same chain, factored into `app/hedge_ladder.py`:
+
+1. **SELL the deficit-side option.** `δ > 0` → SELL CE; `δ < 0` → SELL PE (a short put carries +δ). Earns premium, so the hedge pays for itself. This is the rung that gets margin-blocked — MCX shorts lock SPAN + exposure.
+2. **BUY the opposite type.** Costs premium but locks no margin, so it clears exactly when rung 1 could not. Also puts long γ back into a short-γ book.
+3. **Futures.** δ = ±1/unit exactly, no γ/θ/vega — and the coarsest instrument on the ladder, one lot being a full `lot_units` of δ.
+
+Rung 2 is only attempted when rung 1 returned `INSUFFICIENT_FUNDS`. Any other rejection (bad expiry, frozen contract, dead quote) will fail the same way on the next rung, so the ladder stops rather than firing three doomed orders into the same tick.
+
+**Each rung re-solves its own lot count.** Delta-per-lot differs by rung; reusing rung 1's size over- or under-hedges.
+
+`hedge_core` (NG + CRUDEOILM band) keeps one extra rung the shared module does not have: a **ROLL** of a deep-OTM short to an ATM short, tried between rungs 1 and 2 and gated on `T > 7/365`. It frees margin instead of spending it, but only pays when there is enough time left to sell.
+
+Two knobs exist because the ladder is not free everywhere:
+- `allow_futures=False` drops rung 3 on underlyings whose residual tolerance is finer than one futures lot. SILVERM exposes this as `SILVERM_HEDGE_ALLOW_FUTURES`.
+- `lot_rounding="round"` keeps the F-move engines' original sizing. They target δ = 0 rather than a band edge, so the band engines' `ceil` would systematically overshoot and flip the sign.
+
+**GOLDM orders its tiers through `/control` arming flags rather than the shared module**, but in the same sequence: T1 SELL opt (always) → T2 BUY opt (gated) → T3 FUT (gated). `bnf_delta_hedge.py` runs SELL → BUY-opposite and deliberately has no futures rung — see the granularity rule below.
+
+**The cost of SELL-first on silver.** An ATM SILVERM short is ≈2.5 kg of δ per lot and a futures lot is 5 kg, against a residual tolerance that was 1.0 kg when the hedger bought long OTM wings (≈1.0–1.4 kg/lot). Uniform ladder ordering was chosen over that finer granularity; `SILVERM_HEDGE_MAX_RESIDUAL_KG` and `SILVERM_FASTMOVE_RESIDUAL_KG` widen to **2.6** so one ATM short lands inside the band instead of outside it with δ sign-flipped.
+
+## Deep-ITM roll — optional rung 0 (`app/itm_roll.py`, /control `ng_roll`, **off by default**)
+
+Runs at the top of the breach path in **both** NG engines (band in `hedge_core`, after the LIVE-episode branch; F-move after `sells_blocked`), before rung 1. Built after 2026-10-16, when the SELL-first ladder added shorts into a crash and was margin-rejected twice.
+
+1. **Buy back** losing-side shorts (position δ has the book's sign) with `|δ| ≥ itm_delta` (0.65), most ITM first, capped at `max_buyback_lots`; legs whose bid-ask > `max_spread_pct` of mid are skipped.
+2. **Sell same-type ATM only to undo an overshoot**, sized by δ and never more lots than were bought back. Equal lot counts are *not* neutral — ITM ≈0.73 δ vs ATM ≈0.47, so 10-for-10 on 2026-10-16 left +1144.
+3. `plan()` brute-forces (k buy-back lots, m sell lots): fewest lots landing `|δ| ≤ tol`, ties → smaller |δ|; never returns a plan that worsens |δ|. `tol` = `NG_HEDGE_RESIDUAL_RATIO × band` (band) / `min_delta_units` (F-move).
+4. The SELL half is dropped (buy-back only) while **any** vega episode is open (ALERT included), inside `min_days_for_sell` of expiry, after `sell_rolls_per_day` selling rolls today (`data/ng_itm_roll_state.json`, shared by both engines — it is one book), or when the ATM book is too wide.
+5. Nothing qualifies → returns None → normal ladder. Every buy-back rejected → also normal ladder. Buy-backs go first (they free the margin the sell needs); a partial fill re-solves the sell against what filled.
+
+**What the replay showed (2026-10-17, stylized, margin not modelled):** on 2026-10-16 the roll cut the worst point (−₹40k vs −₹49k) and the end book (34 vs 54 short lots) but closed *worse* (−₹12.9k vs −₹2.8k) — it bought 315PE back near the low and missed the recovery. On a centred strangle, 2–3% days never push a short to 0.65 and the roll does nothing. It earns its keep in sustained trends (Sep 22: −₹17k vs −₹59k, 59 vs 169 short lots). It is a risk/size control, not a P&L enhancer.
+
+**Widen cap** (`ng` → `widen_cap`, `NG_HEDGE_WIDEN_CAP`, 0 = off): caps ADX-regime × escalation in `_compute_band`. ADX lagged the 2026-10-16 crash (16.3 at 17:50, 25 only at 18:05) and 7 hedges had escalated ×2.05, so the band sat clamped at ±2000 through the move. ADX has no continuation edge on NG (event study, 384 moves) — don't add ADX gates.
+
+## Vega guard — the one place the ladder is BUY-only (`app/vega_guard.py`)
+
+The δ band cannot see a pure vol move: F flat + IV up keeps net δ in the band while the book loses vega × ΔIV, and when δ *does* breach, rung 1 sells an ATM option — the most vega of any strike — into the expansion. Replay of NG 2026-09-25 21:00–23:00 (F +1.1, IV +2.7pp, book −₹4,658/vol pt): do-nothing −₹11.8k, sell-first rebalancing −₹17.6k and 36% *shorter* vega, a 330CE wing bought at 21:00 −₹7.7k.
+
+Runs **inside the NG band tick, before the cooldown check** (`HedgeSpec.vega_guard=True`) — not a new cron (rule 6):
+
+- **IV** = vega-weighted IV of the book's *short* legs, from bid/ask mid (LTP only when one-sided).
+- **Episode** starts when IV − (low of the last `lookback_min`, or the previous session's closing IV if lower) ≥ rung 1 and holds for `hold_min`; the anchor freezes. The previous close stays an anchor candidate for the whole next session (new session = ≥90 min since the last sample; ignored if older than 4 days) — otherwise a gapped-up open *becomes* the rolling low and the overnight/weekend jump is never defended.
+- **Active window** `active_from`–`active_until` (default 18:00–23:20 IST), or from the session open with `all_day=1` — all three live on /control. Outside it IV is still sampled (rolling low / previous close stay correct) and an open episode can still END and keep sells blocked, but nothing starts, steps up, or runs a hold clock. With the evening window a next-day gap-up is only acted on after 18:00. Replay (8 NG sessions, 1pp/15m): evening-only +₹18.8k vs all-day +₹37.0k — all-day caught Sep 24's pre-EIA drift in the morning.
+- **Ladder** (live on /control, `l1_pp/l1_cut` … `l3_pp/l3_cut`): default **+2pp → cut 40%**, **+3pp → 60%**, **+4pp → 75%** of the short vega at episode start. A rung's pp = 0 ends the ladder; rungs must rise in both columns or the rest is dropped (`ladder()`). Each step jointly picks buy-backs on the expanding side (preferred) and buy-backs / ATM buys on the other side (`plan_step`) so vega lands on the target and δ stays within the band; the book is never left net long vega. Lot-based covering plus "buy puts for δ" flipped the book to +₹2,100–2,900/pt long in the 2026-09-24/25 replay.
+- **δ target** = trend sign (F over the window, 0.2% deadzone) × `trend_bias` × band; NATGASMINI trims whatever the step leaves. A band breach during an episode (`long_only_rebalance`) buys the ATM option pulling δ back only while book vega stays ≤ 0, mini for the rest.
+- **While a LIVE episode is open**: the band's breach path calls `long_only_rebalance` instead of SELL/ROLL, and `ng_fmove_hedge` returns before its SELL ladder (`vega_guard.sells_blocked`).
+- **Episode end** (IV ≤ anchor + `end_pp`): Telegram only. Re-selling covered lots and closing guard-bought legs is manual.
+- **NATGASMINI is part of the NG book.** `HedgeSpec.mini_name/mini_units` adds mini FUT legs to δ in `hedge_core`, and `ng_fmove_hedge` counts them too — `_matches_underlying(sym, "NATURALGAS")` alone misses them and would hedge a mini-flattened book a second time.
+- **On/off**: `enabled` (1/0) on /control switches the guard on or off live. What "on" means is `NG_VEGA_GUARD_MODE` in .env: `OFF` (default) · `ALERT` (Telegram + shadow bookkeeping, hedging unchanged) · `LIVE` — so the page can always turn it off but never arms live orders by itself. `DRY_RUN` forces ALERT behaviour. State: `data/ng_vega_guard_state.json`, **not** reset at date rollover.
+- It only runs when the NG band engine itself is enabled (it rides that tick).
 
 ## Granularity rule
 
@@ -138,3 +191,29 @@ Before adding any underlying, check `band ÷ (0.5 × lot_units)`. The band must 
 | BANKNIFTY | 7.5 units | ~1.5 at parity | **0.20** | ❌ unhedgeable at notional parity |
 
 **BANKNIFTY is deliberately excluded** from this job. Beyond the granularity failure: NFO `positions()` reports quantity in *units* not lots (delta would be 15× off, and `n_lots` would read 15 lots as 225); `MCX_LOT_UNITS.get(name, 1250)` would silently give it 1250; `compute_delta` needs **spot** for NSE, not the futures price this job resolves; and `T` uses `SESSION_CLOSE_MCX` (23:30) against a 15:30 close. If ever wanted, it belongs in its own NSE-hours job.
+
+## F must come from the future the options settle into
+
+MCX lists **options on futures**, and the option expires a few days *before* the contract it references. Every engine used to resolve F with `order_by(Instrument.expiry.asc()).first()` — the nearest future — with no reference to the option legs' expiry. In contango or backwardation that prices the book off the wrong contract month.
+
+On 2026-09-20 CRUDEOILM 26OCT options (expiry 10-15) were priced off `CRUDEOILM26SEPFUT` at 9,667 instead of `CRUDEOILM26OCTFUT` at 9,228 — a **439-point (4.5%)** error. δ_CE inflated 0.4739 → 0.6596, δ_PE deflated −0.5218 → −0.4011, and a flat 9400 straddle read **−32.4 bbl** when the truth was **+0.05 bbl**. Every hedge that day chased a phantom; selling puts to "fix" it pushed a neutral book long.
+
+Basis at the time of the fix:
+
+| | front option month | next option month |
+|---|---|---|
+| CRUDEOILM / CRUDEOIL | −439 (−4.5%) | −814 (−8.4%) |
+| NATURALGAS / NATGASMINI | same contract ✅ | +13.50 (+4.8%) |
+| GOLDM | same contract ✅ | +932 (+0.6%) |
+| SILVERM | same contract ✅ | same contract ✅ |
+
+`app/expiry_resolver.py` owns the rule:
+
+- `resolve_underlying_future(session, name, exchange, opt_expiry)` — first FUT with `expiry >= opt_expiry`. Falls back to the nearest contract when `opt_expiry` is None or no listed future survives that long.
+- `resolve_future_for_legs(session, name, exchange, tradingsymbols)` — same, keyed off whatever legs are open. Uses the **nearest** leg expiry: in a mixed-month book the near legs dominate δ, and a near option priced off a far future is the bigger error.
+
+**Anchors and price windows are per-contract.** The F-move engines (`F_anchor`) and GOLDM's checkpoint store `fut_symbol` alongside; when the resolved contract rolls they re-anchor, because the inter-month basis would otherwise read as a move that never happened. The two fast-move guards do the same for their rolling `prices` window.
+
+**The guards split the two uses of F.** `silverm_fastmove_guard` keeps its move window on the front month (one consistent series) but re-quotes the option-matched contract inside `_compute_book_delta` — a move measurement and a pricing forward are different things. `goldm_fastmove_guard` only detects moves, so it needs no pricing forward at all.
+
+**Deliberately still front-month**, don't "fix" these: `scheduled_straddle` (ADX candle series) and the entry-path resolvers in `symbol_mapper` / `main` / `ema_analyzer` (routing a new trade, where front month *is* the target).

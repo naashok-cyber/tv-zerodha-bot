@@ -97,10 +97,13 @@ def _telegram(settings: Any, text: str) -> None:
 
 
 def _approx_book_delta_kg(session: Any, kite: Any, opts: list, F: float,
-                           ltp_resp: dict, lot_units: int, T: float) -> float:
+                           ltp_resp: dict, lot_units: int, T: float,
+                           futs: list | None = None) -> float:
     """Sum of leg deltas × lot_units × qty. Uses compute_delta with a floored T
     so expiry-day near-zero T doesn't kill the solver — falls back to intrinsic-
     step (±0.95) for deep ITM legs when IV solver fails.
+
+    Futures legs contribute δ=+1 per unit and are never rebalanced into.
     """
     from app.greeks import compute_delta
     from app.storage import Instrument
@@ -127,6 +130,11 @@ def _approx_book_delta_kg(session: Any, kite: Any, opts: list, F: float,
             else:
                 d_unit = 0.05 if inst.instrument_type == "CE" else -0.05
         total += d_unit * lot_units * qty
+    for p in futs or []:
+        fut_kg = int(p["quantity"]) * 1.0 * lot_units
+        total += fut_kg
+        log.info("%s FUT %s qty=%+d → contrib=%+.3f kg",
+                 _LOG_PREFIX, p["tradingsymbol"], p["quantity"], fut_kg)
     return total
 
 
@@ -142,6 +150,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     from app import state
     from app.config import IST
     from app.delta_hedge import _limit_then_market
+    from app.expiry_resolver import resolve_future_for_legs
     from app.kite_session import get_session_manager
     from app.orders import throttled_quote_call
     from app.storage import ClosedTrade, Instrument, Order, Position
@@ -188,24 +197,24 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         and _matches(p.get("tradingsymbol") or "")
         and (p["tradingsymbol"].endswith("CE") or p["tradingsymbol"].endswith("PE"))
     ]
+    futs = [
+        p for p in positions
+        if p.get("exchange") == _EXCHANGE
+        and p.get("quantity", 0) != 0
+        and _matches(p.get("tradingsymbol") or "")
+        and p["tradingsymbol"].endswith("FUT")
+    ]
     if not opts:
         log.debug("%s no SILVERM options open — nothing to rebalance", _LOG_PREFIX)
         return
 
     with session_factory() as session:
-        fut_inst = (
-            session.query(Instrument)
-            .filter(
-                Instrument.name == _UNDERLYING,
-                Instrument.instrument_type == "FUT",
-                Instrument.exchange == _EXCHANGE,
-                Instrument.expiry != None,  # noqa: E711
-            )
-            .order_by(Instrument.expiry.asc())
-            .first()
+        fut_inst = resolve_future_for_legs(
+            session, _UNDERLYING, _EXCHANGE,
+            [p["tradingsymbol"] for p in opts],
         )
         if fut_inst is None:
-            log.warning("%s no front-month FUT — skipping", _LOG_PREFIX)
+            log.warning("%s no FUT instrument — skipping", _LOG_PREFIX)
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
         leg_fulls = [f"{_EXCHANGE}:{p['tradingsymbol']}" for p in opts]
@@ -221,6 +230,16 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         ladder_state = _load_state(settings)
         F_anchor = ladder_state.get("F_anchor")
+        # The anchor is a price on one contract. When the book rolls to a new
+        # option month the resolved future rolls with it, and the basis between
+        # the two months would read as a move that never happened.
+        if ladder_state.get("fut_symbol") != fut_inst.tradingsymbol:
+            if F_anchor is not None:
+                log.info("%s futures contract rolled %s → %s — re-anchoring",
+                         _LOG_PREFIX, ladder_state.get("fut_symbol"),
+                         fut_inst.tradingsymbol)
+            F_anchor = None
+            ladder_state["fut_symbol"] = fut_inst.tradingsymbol
 
         # First-tick anchor.
         if F_anchor is None:
@@ -299,7 +318,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         T = (expiry_dt - now).total_seconds() / 31_557_600.0
 
         book_delta_kg = _approx_book_delta_kg(session, kite, opts, F_now,
-                                               ltp_resp, lot_units, T)
+                                               ltp_resp, lot_units, T, futs)
         skew_cap = float(settings.SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG)
         if abs(book_delta_kg) > skew_cap:
             log.warning("%s [SKEW-SKIP] |book δ|=%.2fkg > %.2f cap — alert-only, no fire "

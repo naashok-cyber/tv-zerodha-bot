@@ -83,11 +83,12 @@ def _fetch_candles(kite: Any, session: Any, commodity: str, now: datetime) -> li
 
 
 def _underlying_price(kite: Any, session: Any, commodity: str, now: datetime) -> float | None:
-    """Greeks reference price: index spot for NFO, front-future LTP for MCX."""
+    """Greeks reference price: index spot for NFO; for MCX, the future the
+    nearest option expiry settles into (not the nearest future)."""
     if commodity in INDEX_UNDERLYINGS:
         key = _INDEX_SPOT_KEYS[commodity]
     else:
-        fut = strikes.front_month_future(session, commodity, now.date())
+        fut = strikes.pricing_future(session, commodity, now.date())
         if fut is None:
             return None
         key = f"MCX:{fut.tradingsymbol}"

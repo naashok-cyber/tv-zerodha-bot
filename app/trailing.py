@@ -294,7 +294,9 @@ class TrailingSlManager:
                 )
         except Exception as exc:
             from kiteconnect.exceptions import InputException
-            if isinstance(exc, InputException) and "invalid trigger" in str(exc).lower():
+            if (
+                isinstance(exc, InputException) and "invalid trigger" in str(exc).lower()
+            ) or self._gtt_gone(kite_gtt_id, exc):
                 # GTT was deleted/triggered on the broker side — stop retrying
                 log.error(
                     "TrailingSL: GTT %s gone from Kite for %s (Invalid trigger ID) — "
@@ -316,6 +318,25 @@ class TrailingSlManager:
                     "TrailingSL: update failed for %s: %s", pos.tradingsymbol, exc, exc_info=True
                 )
                 self._revert(pos, old_sl)
+
+    def _gtt_gone(self, kite_gtt_id: int | None, exc: BaseException) -> bool:
+        """Kite answers a modify on a purged GTT with "Error during internal
+        conversion" rather than "Invalid trigger ID". That text is too generic
+        to trust alone, so confirm with a read: if the GTT can't be fetched
+        either, or is no longer active, it is gone."""
+        from kiteconnect.exceptions import GeneralException, InputException
+
+        if kite_gtt_id is None or not isinstance(exc, GeneralException):
+            return False
+        if "internal conversion" not in str(exc).lower():
+            return False
+        try:
+            g = self._kite_fetcher().get_gtt(kite_gtt_id)
+        except (GeneralException, InputException):
+            return True
+        except Exception:
+            return False  # network trouble — not evidence the GTT is gone
+        return str((g or {}).get("status", "")).lower() != "active"
 
     def _revert(self, pos: _TrailPos, old_sl: float) -> None:
         pos.current_sl = old_sl

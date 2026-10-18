@@ -10,7 +10,7 @@ import logging
 from datetime import date, datetime
 from typing import Any, Callable
 
-from app.commodity_agents.models import StrikeCandidate, exchange_for
+from app.commodity_agents.models import StrikeCandidate, exchange_for, expiry_close_time
 from app.config import IST, get_settings
 from app.greeks import compute_delta
 from app.storage import Instrument
@@ -20,8 +20,6 @@ log = logging.getLogger(__name__)
 TARGET_DELTAS = (0.25, 0.50, 0.65, 0.80)   # 0.25 = wings (iron fly) + skew read
 _ATM_BAND_PCT = 0.10          # only quote strikes within ±10% of the underlying
 _SECONDS_PER_YEAR = 31_557_600
-# Expiry cutoff time by exchange; being off by hours is immaterial at daily scale
-_EXPIRY_HHMM = {"MCX": (17, 0), "NFO": (15, 30)}
 
 
 def nearest_option_expiry(session: Any, underlying: str, today: date) -> date | None:
@@ -67,6 +65,23 @@ def front_month_future(session: Any, underlying: str, today: date) -> Instrument
         .order_by(Instrument.expiry.asc())
         .first()
     )
+
+
+def pricing_future(session: Any, underlying: str, today: date,
+                   opt_expiry: date | None = None) -> Instrument | None:
+    """The future that options of `opt_expiry` (default: nearest) settle into.
+
+    Not the nearest future: MCX options expire days before their contract, so
+    between the two expiries the nearest future is the previous month (on
+    2026-09-25 NG OCT options were priced off the expiring SEP future, ~4 pts
+    of basis). See CLAUDE.md rule 15.
+    """
+    from app.expiry_resolver import resolve_underlying_future
+    if opt_expiry is None:
+        opt_expiry = nearest_option_expiry(session, underlying, today)
+    if opt_expiry is None:
+        return front_month_future(session, underlying, today)
+    return resolve_underlying_future(session, underlying, exchange_for(underlying), opt_expiry)
 
 
 def build_strike_candidates(
@@ -136,7 +151,8 @@ def build_chain_snapshot(
         log.warning("[strikes] quote fetch failed for %s: %s", underlying, exc)
         return [], {}
 
-    expiry_dt = datetime(expiry.year, expiry.month, expiry.day, *_EXPIRY_HHMM[exch], tzinfo=IST)
+    expiry_dt = datetime(expiry.year, expiry.month, expiry.day,
+                         *expiry_close_time(exch, underlying), tzinfo=IST)
     t_years = max((expiry_dt - now).total_seconds() / _SECONDS_PER_YEAR, 0.0)
     # NFO rows carry the real lot size; MCX rows store lot_size=1 and the true
     # contract units live in MCX_LOT_UNITS.
@@ -225,6 +241,20 @@ def next_expiry_atm_iv(
     nxt = next_option_expiry(session, underlying, near_expiry)
     if nxt is None:
         return None
+    if exchange_for(underlying) == "MCX":
+        # The back expiry settles into a different future than the front one.
+        fut = pricing_future(session, underlying, near_expiry, opt_expiry=nxt)
+        if fut is None:
+            return None
+        key = f"MCX:{fut.tradingsymbol}"
+        try:
+            lp = (quote_fn([key]).get(key) or {}).get("last_price")
+        except Exception as exc:
+            log.debug("[strikes] back-month future quote failed for %s: %s", underlying, exc)
+            return None
+        if not lp:
+            return None
+        future_price = float(lp)
     cands, _ = build_chain_snapshot(session, quote_fn, underlying, future_price,
                                     now=now, target_deltas=(0.50,), expiry=nxt)
     return atm_iv_from_candidates(cands)

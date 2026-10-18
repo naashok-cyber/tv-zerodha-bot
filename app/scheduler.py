@@ -844,36 +844,6 @@ def make_scheduler(
             settings.SILVERM_FASTMOVE_ENABLED,
         )
 
-        # SILVERM profit-hedge — M2M-triggered iron-condor conversion. Polls
-        # every N seconds (default 15); when today's M2M sum across SILVERM
-        # legs crosses ≥ TRIGGER_INR, BUYs LOTS each of the configured CE + PE
-        # protective wings, disarms until M2M drops back below REARM_INR.
-        from app.silverm_profit_hedge import run_silverm_profit_hedge_job
-        _spf_seconds = int(getattr(settings, "SILVERM_PROFIT_HEDGE_POLL_SECONDS", 15))
-        scheduler.add_job(
-            run_silverm_profit_hedge_job,
-            trigger="interval",
-            seconds=_spf_seconds,
-            kwargs={"settings": settings, "session_factory": session_factory},
-            id="silverm_profit_hedge",
-            misfire_grace_time=5,
-            max_instances=1,
-        )
-        log.info(
-            "[scheduler] SILVERM profit-hedge cron: every %d sec (trigger=₹%+.0f "
-            "M2M, rearm=₹%+.0f, lots=%d, CE=%d, PE=%d, max_fires/day=%d, "
-            "cooldown=%dm, enabled=%s — .env defaults)",
-            _spf_seconds,
-            settings.SILVERM_PROFIT_HEDGE_TRIGGER_INR,
-            settings.SILVERM_PROFIT_HEDGE_REARM_INR,
-            settings.SILVERM_PROFIT_HEDGE_LOTS,
-            settings.SILVERM_PROFIT_HEDGE_CE_STRIKE,
-            settings.SILVERM_PROFIT_HEDGE_PE_STRIKE,
-            settings.SILVERM_PROFIT_HEDGE_MAX_FIRES_PER_DAY,
-            settings.SILVERM_PROFIT_HEDGE_COOLDOWN_MIN,
-            settings.SILVERM_PROFIT_HEDGE_ENABLED,
-        )
-
         # GOLDM fast-move guard — 10-sec catastrophic-move circuit-breaker.
         # Independent of the 1-min goldm hedge. Uses IntervalTrigger (not cron)
         # since sub-minute cadence is awkward with cron. Poll seconds are

@@ -20,12 +20,11 @@ from datetime import date, datetime
 from py_vollib.black import black as _b76_price
 from py_vollib.black_scholes_merton import black_scholes_merton as _bsm_price
 
-from app.commodity_agents.models import StrikeCandidate, exchange_for
+from app.commodity_agents.models import StrikeCandidate, exchange_for, expiry_close_time
 from app.config import IST
 
 _SECONDS_PER_YEAR = 31_557_600
 _MIN_T = 1.0 / 8760                     # 1 hour, matches greeks.py
-_EXPIRY_HHMM = {"MCX": (17, 0), "NFO": (15, 30)}
 _STRESS_MOVES = (-0.03, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03)
 _IV_SHOCK = 0.05                        # +5 vol points instant-shock column
 _TREND_THRESHOLD = 0.05                 # ±5% IV change ⇒ expanding/contracting
@@ -72,12 +71,14 @@ def _atm_pair(candidates: list[StrikeCandidate]) -> tuple[StrikeCandidate | None
     return ce, pe
 
 
-def _time_to_expiry_years(expiry_iso: str, exch: str, now: datetime) -> float | None:
+def _time_to_expiry_years(expiry_iso: str, exch: str, now: datetime,
+                          underlying: str | None = None) -> float | None:
     try:
         exp = date.fromisoformat(expiry_iso)
     except (TypeError, ValueError):
         return None
-    expiry_dt = datetime(exp.year, exp.month, exp.day, *_EXPIRY_HHMM[exch], tzinfo=IST)
+    expiry_dt = datetime(exp.year, exp.month, exp.day,
+                         *expiry_close_time(exch, underlying), tzinfo=IST)
     return max((expiry_dt - now).total_seconds() / _SECONDS_PER_YEAR, _MIN_T)
 
 
@@ -168,7 +169,7 @@ def compute_analytics(
     if credit <= 0:
         return out
     exch = exchange_for(commodity)
-    t_years = _time_to_expiry_years(ce.expiry, exch, now)
+    t_years = _time_to_expiry_years(ce.expiry, exch, now, commodity)
     if t_years is None:
         return out
 

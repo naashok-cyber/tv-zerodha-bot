@@ -49,7 +49,7 @@ def build_spec(settings: Any) -> HedgeSpec:
     Resolved per wake-up, never cached: that is what makes a /control change
     take effect on the next rebalance.
     """
-    from app import hedge_tunables
+    from app import hedge_tunables, itm_roll
 
     t = hedge_tunables.all_effective(settings, SLUG)
     return HedgeSpec(
@@ -69,6 +69,11 @@ def build_spec(settings: Any) -> HedgeSpec:
         phase_min=int(settings.NG_HEDGE_PHASE_MIN),
         velocity_samples=int(settings.NG_HEDGE_VELOCITY_SAMPLES),
         adx_fallback=float(settings.NG_DELTA_HEDGE_THRESHOLD),
+        mini_name="NATGASMINI",
+        mini_units=int(settings.MCX_LOT_UNITS["NATGASMINI"]),
+        vega_guard=True,
+        widen_cap=float(t["widen_cap"]),
+        roll=itm_roll.config(settings),
     )
 
 
@@ -293,7 +298,9 @@ def _maybe_straddle_ladder(settings: Any, session: Any, kite: Any, positions: li
     if not getattr(settings, "NG_STRADDLE_LADDER_ENABLED", False):
         return False
     state_path = settings.NG_STRADDLE_LADDER_STATE_PATH
-    if not os.path.exists(state_path):
+    # An empty file is a leftover `touch`, not a half-written state — treat it
+    # as unarmed rather than logging a JSON error every tick.
+    if not os.path.exists(state_path) or os.path.getsize(state_path) == 0:
         return False
 
     try:
@@ -329,17 +336,12 @@ def _maybe_straddle_ladder(settings: Any, session: Any, kite: Any, positions: li
     if total_m2m < next_trigger:
         return False
 
-    # Front-month futures for F
-    futures = (
-        session.query(Instrument)
-        .filter(
-            Instrument.name == _UNDERLYING,
-            Instrument.instrument_type == "FUT",
-            Instrument.exchange == "MCX",
-            Instrument.expiry != None,  # noqa: E711
-        )
-        .order_by(Instrument.expiry.asc())
-        .first()
+    # F from the future these legs settle into — the ATM ranking below is
+    # relative to it, and a different month's basis reorders the strikes.
+    from app.expiry_resolver import resolve_future_for_legs
+
+    futures = resolve_future_for_legs(
+        session, _UNDERLYING, "MCX", [p["tradingsymbol"] for p in ng]
     )
     if futures is None:
         log.warning("%s no futures instrument — skip", _LADDER_PREFIX)

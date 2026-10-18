@@ -8,7 +8,7 @@ Production algo-trading bot: TradingView webhooks + voice commands → Zerodha K
 
 | Working on… | Read first |
 |---|---|
-| `delta_hedge.py` / `hedge_core.py` / `*_delta_hedge.py` / `hedge_tunables.py` (band formula, dispatcher, live thresholds, granularity rule, why BANKNIFTY is excluded) | `docs/claude/delta-hedge.md` |
+| `delta_hedge.py` / `hedge_core.py` / `hedge_ladder.py` / `itm_roll.py` / `*_delta_hedge.py` / `*_fmove_hedge.py` / `hedge_tunables.py` / `vega_guard.py` (band formula, vega-first buy-only mode, dispatcher, order ladder, live thresholds, granularity rule, why BANKNIFTY is excluded) | `docs/claude/delta-hedge.md` |
 | `scheduled_straddle.py`, `straddle_defense.py`, `entry_wings.py`, `partial_booking.py` | `docs/claude/straddles.md` |
 | `ema_analyzer.py` | `docs/claude/ema-analyzer.md` |
 | `orderflow.py`, `/orderflow`, tick-stream footprint (quote-rule classification, diagonal imbalances, why it costs no REST quota) | `docs/claude/orderflow.md` |
@@ -44,10 +44,13 @@ app/
   auto_login.py      — Headless Kite login (password + TOTP)
   delta_hedge.py     — Delta-hedge dispatcher: ONE tick, many books (NG + CRUDEOILM)
   hedge_core.py      — Shared band engine: process_underlying, band formula, order ladder
+  hedge_ladder.py    — Shared order ladder: SELL option → BUY opposite → futures
   ng_delta_hedge.py  — NG spec + NG-gated one-shots (half-exit, BNF SL, straddle ladder)
   crudeoilm_delta_hedge.py — CRUDEOILM band-hedge spec
   ng_fmove_hedge.py  — NG 2nd trigger: F-move → SELL ATM (own cron :55)
   hedge_tunables.py  — Registry of live-editable rebalance thresholds (drives /control)
+  vega_guard.py      — NG IV-episode guard: buys back shorts as IV rises; δ rebalance BUY-only while open
+  itm_roll.py        — Optional rung 0 (off by default): buy back deep-ITM losing shorts, δ-sized ATM sell only to undo overshoot
   orderflow.py       — Tick-stream bid×ask footprint recorder (read-only; /orderflow)
   iv_scanner.py      — F&O ATM-IV screener ranked by IV/HV20 (read-only; /iv)
   scheduled_straddle.py — Automated short straddles (CRUDEOILM + NATURALGAS)
@@ -94,6 +97,7 @@ POST /webhook → AlertPayload validation → IP + HMAC check → idempotency de
 12. **Runtime overrides** live in `data/state_overrides.json` via `app/state.py` getters — check there first when behavior contradicts `.env`. Orange dot on /control = override active.
 13. **Hedge thresholds resolve per tick** via `app/hedge_tunables.py` (`/control` override → `.env` → clamped on read). Resolve once per tick with `all_effective()` and thread it through — never at scheduler-registration time, never twice in one decision.
 14. **NG and CRUDEOILM each have two hedge engines** (band + F-move) with **separate state files, cooldowns and daily counters**. Enabling both on one underlying hedges the same book twice — allowed on purpose, flagged with a `DOUBLE-HEDGING` pill on /control and in the toggle's Telegram. NG's F-move floor `NG_FMOVE_HEDGE_MIN_DELTA_UNITS=625` is one ATM lot; below it a single 1250-mmBtu lot overshoots and flips δ's sign.
+15. **F for δ comes from the future the options settle into**, never the nearest one — MCX options expire days before their contract, and the inter-month basis (439 pts / 4.5% on crude) makes a flat book read tens of units short. Use `expiry_resolver.resolve_underlying_future` / `resolve_future_for_legs`. Anything storing an F anchor or price window must also store `fut_symbol` and re-anchor when it rolls.
 
 ## Debugging quick map
 
@@ -105,6 +109,7 @@ POST /webhook → AlertPayload validation → IP + HMAC check → idempotency de
 | SL not trailing | TrailingSlManager logs; 30s throttle |
 | Session invalid | `daily_session_check()` / auto-login |
 | MCX price off by tick | missing `round_to_tick` |
+| δ disagrees with Kite by a lot | F resolved off the wrong futures month — see rule 15 |
 | Straddle skipped | `[sched_straddle]` ADX gate logs |
 
 ## Deploy

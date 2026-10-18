@@ -122,6 +122,8 @@ class Settings(BaseSettings):
     SKIP_EXPIRY_CUTOFF_MCX: str = "22:00"    # HH:MM IST; roll MCX expiry after this time
     SESSION_CLOSE_NSE: str = "15:30"         # HH:MM IST; used for time_to_expiry in greeks
     SESSION_CLOSE_MCX: str = "23:30"
+    MCX_FEED_MAX_STALE_SEC: int = 180        # last_trade_time older than this = dead feed, engines hold
+    MCX_FEED_REANCHOR_AFTER_MIN: int = 15    # feed gap this long invalidates the anchor (holiday 17:00 open)
     SL_PREMIUM_PCT: float = 0.15             # Option A: SL if premium drops 15%; target = 2× SL dist (30%)
     USE_DELTA_TRANSLATED_SL: bool = False    # Option B: translate underlying SL via delta
     MIN_OPTION_PREMIUM_INDEX: float = 5.0    # ₹; sub-₹5 index options are illiquid
@@ -331,6 +333,7 @@ class Settings(BaseSettings):
     NG_HEDGE_COOLDOWN_MIN: int = 10           # min gap between hedges (0 disables)
     NG_HEDGE_COOLDOWN_BYPASS_MULT: float = 2.0   # |δ| above this x band ignores the cooldown
     NG_HEDGE_ESCALATION_PCT: float = 0.15     # widen band this much per hedge already done today
+    NG_HEDGE_WIDEN_CAP: float = 0.0           # cap on ADX-regime x escalation widening (0 = no cap)
     NG_HEDGE_FREEZE_BEFORE_MIN: int = 20      # no new hedges this close to STRADDLE_SQUAREOFF_TIME
     NG_HEDGE_FREEZE_BYPASS_MULT: float = 3.0  # |δ| above this x band hedges anyway
 
@@ -369,6 +372,42 @@ class Settings(BaseSettings):
     NG_FMOVE_HEDGE_COOLDOWN_MIN: int = 5
     NG_FMOVE_HEDGE_MAX_HEDGES_PER_DAY: int = 20
     NG_FMOVE_HEDGE_STATE_PATH: str = "data/ng_fmove_hedge_state.json"
+
+    # ── NG vega guard (app/vega_guard.py) — rides the NG band tick ───────────
+    # OFF = not evaluated. ALERT = tracks IV episodes and Telegrams the orders it
+    # WOULD place; hedging behaviour is unchanged. LIVE = buys back shorts and
+    # switches δ rebalancing to buy-only while an episode is open. Env-only on
+    # purpose: arming live orders should take a deliberate edit + restart.
+    NG_VEGA_GUARD_MODE: str = "OFF"
+    NG_VEGA_GUARD_ENABLED: int = 1              # live /control on/off; mode above says what "on" means
+    # Ladder: IV rise above the anchor (vol pts) → % of episode-start short vega cut.
+    # A rung with 0 pp ends the ladder; each rung must rise in both columns.
+    NG_VEGA_GUARD_L1_PP: float = 2.0
+    NG_VEGA_GUARD_L1_CUT: float = 40.0
+    NG_VEGA_GUARD_L2_PP: float = 3.0
+    NG_VEGA_GUARD_L2_CUT: float = 60.0
+    NG_VEGA_GUARD_L3_PP: float = 4.0
+    NG_VEGA_GUARD_L3_CUT: float = 75.0
+    NG_VEGA_GUARD_HOLD_MIN: int = 15            # a level must hold this long before acting
+    NG_VEGA_GUARD_SMOOTH_MIN: int = 10          # day low = lowest 10-min median IV (not a single print)
+    NG_VEGA_GUARD_OPEN_SKIP_MIN: int = 5        # ignore the first minutes of the session (thin books)
+    NG_VEGA_GUARD_END_PP: float = 0.5           # episode ends when IV is back within this of the anchor
+    NG_VEGA_GUARD_TREND_BIAS: float = 0.25      # post-hedge δ target = trend sign x this x band
+    NG_VEGA_GUARD_MAX_OPT_LOTS: int = 10        # cap on options bought in one step
+    NG_VEGA_GUARD_MAX_MINI_LOTS: int = 10       # cap on NATGASMINI lots in one step
+    NG_VEGA_GUARD_ACTIVE_FROM: int = 1800       # HHMM IST — episodes start / step up only from here
+    NG_VEGA_GUARD_ACTIVE_UNTIL: int = 2320      # HHMM IST — ...until here
+    NG_VEGA_GUARD_ALL_DAY: int = 0              # 1 = active from the session open, ignoring ACTIVE_FROM
+    NG_VEGA_GUARD_STATE_PATH: str = "data/ng_vega_guard_state.json"
+
+    # ── NG deep-ITM roll (app/itm_roll.py) — first rung of the band + F-move hedges
+    NG_ITM_ROLL_ENABLED: int = 0                # 1 = buy back deep-ITM losing shorts before SELL/BUY/FUT
+    NG_ITM_ROLL_DELTA: float = 0.65             # a short is "deep ITM" at |δ| ≥ this
+    NG_ITM_ROLL_MAX_BUYBACK_LOTS: int = 10      # cap on lots bought back in one roll
+    NG_ITM_ROLL_SELL_ROLLS_PER_DAY: int = 2     # rolls/day that may also SELL ATM; after that buy-back only
+    NG_ITM_ROLL_MIN_DAYS_FOR_SELL: float = 3.0  # no ATM sell this close to expiry (gamma)
+    NG_ITM_ROLL_MAX_SPREAD_PCT: float = 5.0     # skip a leg whose bid-ask spread is wider than this % of mid
+    NG_ITM_ROLL_STATE_PATH: str = "data/ng_itm_roll_state.json"
 
     # ── CRUDEOILM delta hedge ─────────────────────────────────────────────────
     # Band bounds are in BARRELS, not mmBtu — CRUDEOILM lots are 10 bbl against
@@ -422,7 +461,15 @@ class Settings(BaseSettings):
     # an iron condor/butterfly over time. Live-toggleable at /control.
     SILVERM_HEDGE_ENABLED: bool = False
     SILVERM_HEDGE_TRIGGER_INR: float = 1500.0    # ₹/kg move from anchor (~0.6%)
-    SILVERM_HEDGE_MAX_RESIDUAL_KG: float = 1.0   # accept hedge if book |δ| ≤ this after; 1.0 closes the "any 1-lot overshoots" dead zone (min wing Δ/lot ≈ 1.0-1.4kg)
+    # Accept hedge if book |δ| ≤ this after. Was 1.0 when the hedger BUILT long
+    # OTM wings (≈1.0-1.4 kg Δ/lot). The ladder now SELLs first, and an ATM
+    # short is ≈2.5 kg/lot — at 1.0 kg every single hedge would land outside
+    # the band with δ sign-flipped, and fire again next tick.
+    SILVERM_HEDGE_MAX_RESIDUAL_KG: float = 2.6
+    # Futures are 5 kg of δ per lot. On a book whose tolerance is 2.6 kg one
+    # FUT lot can leave |δ| larger than before the hedge. Kill switch for the
+    # last ladder rung; options-only when False.
+    SILVERM_HEDGE_ALLOW_FUTURES: bool = True
     SILVERM_HEDGE_MAX_LOTS_PER_STEP: int = 3     # cap lots per hedge fire
     SILVERM_HEDGE_WING_MIN_OI: int = 200         # skip wing strikes thinner than this
     SILVERM_HEDGE_WING_MIN_DELTA: float = 0.10   # skip wings with |δ| < this (too far OTM)
@@ -447,32 +494,6 @@ class Settings(BaseSettings):
     SILVERM_LADDER_MAX_HEDGES_PER_DAY: int = 3
     SILVERM_LADDER_FREEZE_BEFORE_MIN: int = 30   # no fires in last N min before squareoff
     SILVERM_LADDER_STATE_PATH: str = "data/silverm_ladder_state.json"
-
-    # ── SILVERM profit-hedge (gain-triggered iron-condor conversion) ─────────
-    # Marks every SILVERM leg at its closing price (shorts at ask, longs at bid)
-    # from live depth, and measures the gain against a baseline taken at the
-    # first tick of the day. When that gain crosses ≥ TRIGGER_INR (default
-    # ₹10,000), BUYs protective long wings — LOTS each of CE_STRIKE and
-    # PE_STRIKE — to convert the short strangle into an iron condor and cap tail
-    # risk on the winnings already booked. Re-arms after the gain drops back
-    # below REARM_INR (default 0) so it can fire again if the book oscillates.
-    #
-    # One-shot per arm cycle (won't repeat until re-arm). MAX_FIRES_PER_DAY
-    # bounds total fires. COOLDOWN_MIN prevents rapid re-fire.
-    SILVERM_PROFIT_HEDGE_ENABLED: bool = True
-    SILVERM_PROFIT_HEDGE_TRIGGER_INR: float = 10_000.0
-    SILVERM_PROFIT_HEDGE_REARM_INR: float = 0.0
-    SILVERM_PROFIT_HEDGE_LOTS: int = 3
-    SILVERM_PROFIT_HEDGE_CE_STRIKE: int = 250_000
-    SILVERM_PROFIT_HEDGE_PE_STRIKE: int = 240_000
-    SILVERM_PROFIT_HEDGE_MAX_FIRES_PER_DAY: int = 3
-    SILVERM_PROFIT_HEDGE_COOLDOWN_MIN: int = 10
-    SILVERM_PROFIT_HEDGE_POLL_SECONDS: int = 60  # each tick costs one quote() against the 1 req/s bucket
-    # Reject a leg whose book is wider than this % of mid. Real SILVERM spreads
-    # run 0.3-1.2%; the pre-open quotes that produced a -₹1.76L baseline on
-    # 2026-09-08 were orders of magnitude wider.
-    SILVERM_PROFIT_HEDGE_MAX_SPREAD_PCT: float = 5.0
-    SILVERM_PROFIT_HEDGE_STATE_PATH: str = "data/silverm_profit_hedge_state.json"
 
     # Both SILVERM depth/price engines ignore ticks before this IST time. MCX
     # opens 09:00 but the first minutes quote wide, stale or one-sided. On
@@ -502,7 +523,7 @@ class Settings(BaseSettings):
     SILVERM_FASTMOVE_5MIN_INR: float = 1_000.0
     SILVERM_FASTMOVE_10MIN_INR: float = 1_500.0
     SILVERM_FASTMOVE_15MIN_INR: float = 2_000.0
-    SILVERM_FASTMOVE_RESIDUAL_KG: float = 1.0    # target |book δ| after fire
+    SILVERM_FASTMOVE_RESIDUAL_KG: float = 2.6    # target |book δ| after fire; see SILVERM_HEDGE_MAX_RESIDUAL_KG
     SILVERM_FASTMOVE_MAX_LOTS: int = 6           # lot cap per fire (2× main hedge)
     SILVERM_FASTMOVE_COOLDOWN_MIN: int = 5
     SILVERM_FASTMOVE_MAX_FIRES_PER_DAY: int = 5

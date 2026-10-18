@@ -341,7 +341,7 @@ def _resolve_fut_inst(session_factory: Any):
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
-    from app import hedge_tunables, state
+    from app import feed_health, hedge_tunables, state
     from app.config import IST
     from app.kite_session import get_session_manager
     from app.orders import throttled_quote_call
@@ -373,17 +373,37 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
 
     try:
-        F_now = float(throttled_quote_call(kite.ltp, [fut_full])[fut_full]["last_price"])
+        fut_quote = throttled_quote_call(kite.quote, [fut_full]).get(fut_full) or {}
     except Exception as exc:
         log.debug("%s F fetch failed: %s", _LOG_PREFIX, exc)
-        return
-    if F_now <= 0:
         return
 
     now = datetime.now(IST)
     tun = hedge_tunables.all_effective(settings, "goldm_fastmove")
 
     hedge_state = _load_state(settings)
+
+    # Stale prints repeat the previous close; a window full of them turns the
+    # session gap into a phantom fast move. This guard closes every short leg
+    # on breach, so a false positive is expensive.
+    feed = feed_health.assess(settings, fut_quote, hedge_state, now, _LOG_PREFIX)
+    if not feed.live:
+        if hedge_state.get("prices"):
+            hedge_state["prices"] = []
+        _save_state(settings, hedge_state)
+        return
+    F_now = feed.F
+    if feed.should_reanchor and hedge_state.get("prices"):
+        hedge_state["prices"] = []
+    # The window is a price series on one contract. At a monthly roll the front
+    # month changes and the basis between the two would read as a fast move.
+    if hedge_state.get("fut_symbol") != fut_inst.tradingsymbol:
+        if hedge_state.get("prices"):
+            log.info("%s futures contract rolled %s → %s — clearing move window",
+                     _LOG_PREFIX, hedge_state.get("fut_symbol"), fut_inst.tradingsymbol)
+            hedge_state["prices"] = []
+        hedge_state["fut_symbol"] = fut_inst.tradingsymbol
+
     prices = hedge_state.get("prices") or []
     prices.append({"ts": now.isoformat(), "F": F_now})
 

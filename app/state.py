@@ -36,7 +36,6 @@ _CRUDEOILM_FMOVE_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .en
 _NG_FMOVE_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env NG_FMOVE_HEDGE_ENABLED
 _SILVERM_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SILVERM_HEDGE_ENABLED
 _SILVERM_LADDER_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SILVERM_LADDER_ENABLED
-_SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SILVERM_PROFIT_HEDGE_ENABLED
 _SILVERM_FASTMOVE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SILVERM_FASTMOVE_ENABLED
 _SILVERM_FASTMOVE_MODE_OVERRIDE: Optional[str] = None  # DISABLED/ALERT/AUTO; None = use .env
 _GOLDM_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env GOLDM_HEDGE_ENABLED
@@ -89,6 +88,7 @@ def _save_overrides() -> None:
         "ng_hedge_enabled": _NG_HEDGE_ENABLED_OVERRIDE,
         "crude_hedge_enabled": _CRUDE_HEDGE_ENABLED_OVERRIDE,
         "crudeoilm_fmove_hedge_enabled": _CRUDEOILM_FMOVE_HEDGE_ENABLED_OVERRIDE,
+        "ng_fmove_hedge_enabled": _NG_FMOVE_HEDGE_ENABLED_OVERRIDE,
         "silverm_hedge_enabled": _SILVERM_HEDGE_ENABLED_OVERRIDE,
         "silverm_ladder_enabled": _SILVERM_LADDER_ENABLED_OVERRIDE,
         "goldm_hedge_enabled": _GOLDM_HEDGE_ENABLED_OVERRIDE,
@@ -194,8 +194,6 @@ def load_overrides_from_disk() -> None:
             _SILVERM_HEDGE_ENABLED_OVERRIDE = data["silverm_hedge_enabled"]
         if "silverm_ladder_enabled" in data:
             _SILVERM_LADDER_ENABLED_OVERRIDE = data["silverm_ladder_enabled"]
-        if "silverm_profit_hedge_enabled" in data:
-            _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE = data["silverm_profit_hedge_enabled"]
         if "silverm_fastmove_enabled" in data:
             _SILVERM_FASTMOVE_ENABLED_OVERRIDE = data["silverm_fastmove_enabled"]
         if "silverm_fastmove_mode" in data:
@@ -643,23 +641,6 @@ def toggle_silverm_ladder_enabled(env_default: bool) -> bool:
         _SILVERM_LADDER_ENABLED_OVERRIDE = not current
         _save_overrides()
         return _SILVERM_LADDER_ENABLED_OVERRIDE
-
-
-def is_silverm_profit_hedge_enabled(env_default: bool) -> bool:
-    with _lock:
-        return (_SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE
-                if _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE is not None else env_default)
-
-
-def toggle_silverm_profit_hedge_enabled(env_default: bool) -> bool:
-    global _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE
-    global _SILVERM_FASTMOVE_ENABLED_OVERRIDE, _SILVERM_FASTMOVE_MODE_OVERRIDE
-    with _lock:
-        current = (_SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE
-                   if _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE is not None else env_default)
-        _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE = not current
-        _save_overrides()
-        return _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE
 
 
 # ── SILVERM fast-move guard (rolling window δ-neutralize) ────────────────────
@@ -1197,7 +1178,6 @@ def get_all_overrides() -> dict:
             "ng_fmove_hedge_enabled": _NG_FMOVE_HEDGE_ENABLED_OVERRIDE,
             "silverm_hedge_enabled": _SILVERM_HEDGE_ENABLED_OVERRIDE,
             "silverm_ladder_enabled": _SILVERM_LADDER_ENABLED_OVERRIDE,
-            "silverm_profit_hedge_enabled": _SILVERM_PROFIT_HEDGE_ENABLED_OVERRIDE,
             "silverm_fastmove_enabled": _SILVERM_FASTMOVE_ENABLED_OVERRIDE,
             "silverm_fastmove_mode": _SILVERM_FASTMOVE_MODE_OVERRIDE,
         "silverm_fastmove_enabled": _SILVERM_FASTMOVE_ENABLED_OVERRIDE,

@@ -156,3 +156,105 @@ def test_empty_expiry_list_raises(monkeypatch):
 
     with pytest.raises(NoEligibleExpiryError, match="No future expiries"):
         resolve_expiry("NIFTY", session=None, now=now, settings=_s())  # type: ignore[arg-type]
+
+
+# ── resolve_underlying_future / resolve_future_for_legs ───────────────────────
+#
+# MCX options are options *on futures*, and the option expires days before the
+# future it settles into. CRUDEOILM 26OCT options expired 2026-10-15 while
+# CRUDEOILM26OCTFUT ran to 2026-10-19, so "nearest future" picked the SEP
+# contract — 439 points (4.8%) away in backwardation. That inflated call deltas,
+# deflated put deltas, and made a flat 9400 straddle read as -32 bbl short.
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.expiry_resolver import resolve_future_for_legs, resolve_underlying_future
+from app.storage import Base, Instrument
+
+
+@pytest.fixture
+def fut_session():
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    rows = [
+        # (token, tradingsymbol, expiry, type, strike)
+        (1, "CRUDEOILM26SEPFUT", date(2026, 9, 17), "FUT", None),
+        (2, "CRUDEOILM26OCTFUT", date(2026, 10, 19), "FUT", None),
+        (3, "CRUDEOILM26NOVFUT", date(2026, 11, 18), "FUT", None),
+        (4, "CRUDEOILM26OCT9400CE", date(2026, 10, 15), "CE", 9400.0),
+        (5, "CRUDEOILM26OCT9400PE", date(2026, 10, 15), "PE", 9400.0),
+        (6, "CRUDEOILM26NOV9600CE", date(2026, 11, 14), "CE", 9600.0),
+    ]
+    for token, sym, exp, itype, strike in rows:
+        session.add(Instrument(
+            instrument_token=token, exchange_token=token, tradingsymbol=sym,
+            name="CRUDEOILM", expiry=exp, strike=strike, tick_size=1.0,
+            lot_size=1, instrument_type=itype, segment="MCX-OPT", exchange="MCX",
+        ))
+    session.commit()
+    yield session
+    session.close()
+
+
+def test_future_matches_option_not_nearest(fut_session):
+    """The OCT option settles into OCTFUT, even though SEPFUT expires sooner."""
+    inst = resolve_underlying_future(
+        fut_session, "CRUDEOILM", "MCX", date(2026, 10, 15)
+    )
+    assert inst.tradingsymbol == "CRUDEOILM26OCTFUT"
+
+
+def test_future_exact_expiry_match(fut_session):
+    inst = resolve_underlying_future(
+        fut_session, "CRUDEOILM", "MCX", date(2026, 9, 17)
+    )
+    assert inst.tradingsymbol == "CRUDEOILM26SEPFUT"
+
+
+def test_future_falls_back_to_nearest_without_expiry(fut_session):
+    """Callers that only need a price series pass None and get the front month."""
+    inst = resolve_underlying_future(fut_session, "CRUDEOILM", "MCX", None)
+    assert inst.tradingsymbol == "CRUDEOILM26SEPFUT"
+
+
+def test_future_falls_back_when_no_contract_survives(fut_session):
+    """An option outliving every listed future still gets a forward, not None."""
+    inst = resolve_underlying_future(
+        fut_session, "CRUDEOILM", "MCX", date(2027, 6, 1)
+    )
+    assert inst.tradingsymbol == "CRUDEOILM26SEPFUT"
+
+
+def test_future_none_when_underlying_unknown(fut_session):
+    assert resolve_underlying_future(fut_session, "SILVERM", "MCX", None) is None
+
+
+def test_legs_resolve_to_their_own_month(fut_session):
+    inst = resolve_future_for_legs(
+        fut_session, "CRUDEOILM", "MCX",
+        ["CRUDEOILM26OCT9400CE", "CRUDEOILM26OCT9400PE"],
+    )
+    assert inst.tradingsymbol == "CRUDEOILM26OCTFUT"
+
+
+def test_legs_mixed_months_use_the_nearest(fut_session):
+    """Near legs dominate the book's delta, so they set the pricing forward."""
+    inst = resolve_future_for_legs(
+        fut_session, "CRUDEOILM", "MCX",
+        ["CRUDEOILM26NOV9600CE", "CRUDEOILM26OCT9400PE"],
+    )
+    assert inst.tradingsymbol == "CRUDEOILM26OCTFUT"
+
+
+def test_legs_empty_falls_back_to_front(fut_session):
+    inst = resolve_future_for_legs(fut_session, "CRUDEOILM", "MCX", [])
+    assert inst.tradingsymbol == "CRUDEOILM26SEPFUT"
+
+
+def test_legs_unknown_symbol_falls_back_to_front(fut_session):
+    inst = resolve_future_for_legs(
+        fut_session, "CRUDEOILM", "MCX", ["CRUDEOILM26DEC9999CE"]
+    )
+    assert inst.tradingsymbol == "CRUDEOILM26SEPFUT"

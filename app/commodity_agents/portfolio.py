@@ -16,14 +16,13 @@ import time
 from datetime import datetime
 from typing import Any
 
-from app.commodity_agents.models import INDEX_UNDERLYINGS
+from app.commodity_agents.models import INDEX_UNDERLYINGS, expiry_close_time
 from app.config import IST
 from app.greeks import compute_delta
 
 log = logging.getLogger(__name__)
 
 _SECONDS_PER_YEAR = 31_557_600
-_EXPIRY_HHMM = {"MCX": (17, 0), "NFO": (15, 30)}
 _ALERT_COOLDOWN_S = 3600            # one drift alert per straddle per hour
 _last_alert: dict[str, float] = {}
 
@@ -128,7 +127,7 @@ def compute_portfolio_greeks(session: Any, kite: Any, settings: Any,
             "delta": None, "vega": None, "theta_per_day": None, "iv": None,
         }
         if inst is not None and under and ltp > 0 and inst.expiry:
-            hh, mm = _EXPIRY_HHMM[exch]
+            hh, mm = expiry_close_time(exch, pos.underlying)
             expiry_dt = datetime(inst.expiry.year, inst.expiry.month, inst.expiry.day,
                                  hh, mm, tzinfo=IST)
             t_years = max((expiry_dt - now).total_seconds() / _SECONDS_PER_YEAR, 1.0 / 8760)

@@ -626,6 +626,35 @@ class TestStrikes:
             iv = strikes.atm_iv_from_candidates(cands)
             assert iv is not None and abs(iv - 0.15) < 0.03
 
+    def test_pricing_future_is_the_one_options_settle_into(self, db_factory):
+        # 2026-09-25: SEP future expires today, OCT options (23 Oct) settle into
+        # OCT future (27 Oct). The nearest future is the wrong forward.
+        with db_factory() as session:
+            for tok, sym, exp in ((1, "NATURALGAS26SEPFUT", date(2026, 9, 25)),
+                                  (2, "NATURALGAS26OCTFUT", date(2026, 10, 27))):
+                session.add(Instrument(
+                    instrument_token=tok, exchange_token=tok, tradingsymbol=sym,
+                    name="NATURALGAS", expiry=exp, strike=None, tick_size=0.1,
+                    lot_size=1, instrument_type="FUT", segment="MCX", exchange="MCX"))
+            session.add(Instrument(
+                instrument_token=3, exchange_token=3, tradingsymbol="NATURALGAS26OCT310CE",
+                name="NATURALGAS", expiry=date(2026, 10, 23), strike=310.0, tick_size=0.05,
+                lot_size=1, instrument_type="CE", segment="MCX-OPT", exchange="MCX"))
+            session.commit()
+            today = date(2026, 9, 25)
+            assert strikes.front_month_future(session, "NATURALGAS", today).tradingsymbol \
+                == "NATURALGAS26SEPFUT"
+            assert strikes.pricing_future(session, "NATURALGAS", today).tradingsymbol \
+                == "NATURALGAS26OCTFUT"
+
+    def test_expiry_close_time_per_underlying(self):
+        from app.commodity_agents.models import expiry_close_time
+        assert expiry_close_time("MCX", "GOLDM") == (21, 0)
+        assert expiry_close_time("MCX", "SILVERM") == (21, 0)
+        assert expiry_close_time("MCX", "NATURALGAS") == (23, 30)
+        assert expiry_close_time("MCX", "CRUDEOILM") == (23, 30)
+        assert expiry_close_time("NFO", "NIFTY") == (15, 30)
+
     def test_no_expiry_returns_empty(self, db_factory):
         with db_factory() as session:
             now = datetime(2026, 7, 5, 12, 0, tzinfo=IST)

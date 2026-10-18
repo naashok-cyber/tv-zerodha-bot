@@ -19,6 +19,25 @@ def exchange_for(underlying: str) -> str:
     return "NFO" if underlying in INDEX_UNDERLYINGS else "MCX"
 
 
+# Bullion options' effective expiry anchor. Calibrated, not from a contract
+# spec: back-solving Kite's GOLDM IV on the 2026-09-25 expiry day from stored
+# LTPs fits 21:00 IST across the whole session (23:30 read ~7pp low, 17:00 read
+# 2x high by the afternoon). Energy (NG/crude) matches Kite at SESSION_CLOSE_MCX.
+_MCX_BULLION = frozenset({"GOLD", "GOLDM", "SILVER", "SILVERM"})
+_MCX_BULLION_CLOSE = (21, 0)
+
+
+def expiry_close_time(exch: str, underlying: str | None = None) -> tuple[int, int]:
+    """(HH, MM) IST used as the option expiry instant for time-to-expiry."""
+    if exch == "MCX" and underlying and underlying.upper() in _MCX_BULLION:
+        return _MCX_BULLION_CLOSE
+    from app.config import get_settings
+    s = get_settings()
+    hhmm = s.SESSION_CLOSE_MCX if exch == "MCX" else s.SESSION_CLOSE_NSE
+    h, m = hhmm.split(":")
+    return int(h), int(m)
+
+
 # One macro shock hits a whole group at once — a correlated short-vega book is
 # one bad night away from simultaneous max losses. The Risk Guard allows at
 # most one open short-premium underlying per group. Mini contracts count with

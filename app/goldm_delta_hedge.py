@@ -10,10 +10,10 @@ minute (cron :45):
        b. If |δ| < GOLDM_HEDGE_MIN_DELTA_UNITS → advance checkpoint, no order
        c. Run the fallback ladder:
             Tier 1 · SELL ATM opt (walk ±3 OTM)                       [always]
-            Tier 2 · GOLDM SEP FUT (SELL if δ>0, BUY if δ<0)           [gated]
-            Tier 3 · BUY option — ITM-only on expiry day, ATM+3 OTM
-                    otherwise. Optionally a second BUY at a neighboring
-                    strike to shave residual δ.                        [gated]
+            Tier 2 · BUY option — ITM-only on expiry day, ATM+3 OTM
+                     otherwise. Optionally a second BUY at a neighboring
+                     strike to shave residual δ.                       [gated]
+            Tier 3 · GOLDM SEP FUT (SELL if δ>0, BUY if δ<0)           [gated]
        d. On first success: advance checkpoint, bump hedges_today, cooldown.
        e. Tiers 2 and 3 are live-armed on /control (see is_goldm_hedge_fallback_*).
        f. Any successful tier counts against GOLDM_HEDGE_MAX_HEDGES_PER_DAY.
@@ -22,11 +22,13 @@ minute (cron :45):
 Why the ladder:
   - Tier 1 pays for the hedge with premium (short vega, short γ). Cheapest
     when the option book is liquid.
-  - Tier 2 uses SEP FUT — δ = ±10/lot exactly, no γ/θ/vega. Falls back here
-    when options are stale/illiquid; margin-heavier but predictable.
-  - Tier 3 is the "spend to cover" path — long option adds gamma back to a
-    short-γ book, useful on expiry day when Kite blocks BUY-to-open OTM but
-    ITM strikes (behaving as synthetic FUT with δ ≈ 1) are still fillable.
+  - Tier 2 is the "spend to cover" path — long option adds gamma back to a
+    short-γ book, and locks no margin, so it clears exactly when Tier 1's
+    short was margin-blocked. Useful on expiry day too: Kite blocks
+    BUY-to-open OTM but ITM strikes (synthetic FUT, δ ≈ 1) still fill.
+  - Tier 3 uses SEP FUT — δ = ±10/lot exactly, no γ/θ/vega. Last rung because
+    it is the coarsest instrument and the margin-heaviest, but it is also the
+    one that still works when both option rungs are stale or illiquid.
 
 State: data/goldm_hedge_state.json — {date, F_checkpoint, hedges_today,
 last_hedge_at}. Resets on date rollover. Checkpoint gets set on first tick
@@ -353,7 +355,7 @@ def _try_tier1_sell_option(
     }, "OK"
 
 
-def _try_tier2_fut(
+def _try_fut(
     kite: Any,
     session: Any,
     settings: Any,
@@ -382,7 +384,7 @@ def _try_tier2_fut(
 
     if settings.DRY_RUN:
         return {
-            "tier": "T2",
+            "tier": "T3",
             "leg": fut_inst.tradingsymbol,
             "side": side,
             "lots": lots,
@@ -401,7 +403,7 @@ def _try_tier2_fut(
     signed_qty = qty if side == "BUY" else -qty
     _mirror_position(session, fut_inst.tradingsymbol, signed_qty, now)
     return {
-        "tier": "T2",
+        "tier": "T3",
         "leg": fut_inst.tradingsymbol,
         "side": side,
         "lots": lots,
@@ -412,7 +414,7 @@ def _try_tier2_fut(
     }, "OK"
 
 
-def _tier3_option_walk(
+def _buy_option_walk(
     F_now: float,
     opt_type: str,
     strike_steps: int,
@@ -436,7 +438,7 @@ def _tier3_option_walk(
     return [atm - i * _STRIKE_STEP for i in range(strike_steps + 1)]
 
 
-def _try_tier3_buy_option(
+def _try_buy_option(
     kite: Any,
     session: Any,
     settings: Any,
@@ -476,7 +478,7 @@ def _try_tier3_buy_option(
     min_prem_t3 = 5.0
     min_oi = int(getattr(settings, "GOLDM_HEDGE_OPT_MIN_OI", 200))
 
-    walk = _tier3_option_walk(F_now, opt_type, strike_steps, is_expiry_day)
+    walk = _buy_option_walk(F_now, opt_type, strike_steps, is_expiry_day)
     picked = _pick_hedge_option(
         kite, session, opt_type, opt_expiry, walk, F_now, T_opt, min_prem_t3, min_oi,
     )
@@ -504,7 +506,7 @@ def _try_tier3_buy_option(
 
     if settings.DRY_RUN:
         fills.append({
-            "tier": "T3", "leg": picked["inst"].tradingsymbol, "side": "BUY",
+            "tier": "T2", "leg": picked["inst"].tradingsymbol, "side": "BUY",
             "lots": lots1, "delta_added": added_delta_1, "debit": debit_1,
             "oid": "DRY", "mode": "DRY",
         })
@@ -517,7 +519,7 @@ def _try_tier3_buy_option(
             return [], f"ORDER_REJECTED:{mode1}"
         _mirror_position(session, picked["inst"].tradingsymbol, +qty1, now)
         fills.append({
-            "tier": "T3", "leg": picked["inst"].tradingsymbol, "side": "BUY",
+            "tier": "T2", "leg": picked["inst"].tradingsymbol, "side": "BUY",
             "lots": lots1, "delta_added": added_delta_1, "debit": debit_1,
             "oid": oid1, "mode": mode1,
         })
@@ -560,7 +562,7 @@ def _try_tier3_buy_option(
 
     if settings.DRY_RUN:
         fills.append({
-            "tier": "T3", "leg": picked2["inst"].tradingsymbol, "side": "BUY",
+            "tier": "T2", "leg": picked2["inst"].tradingsymbol, "side": "BUY",
             "lots": lots2, "delta_added": added_delta_2, "debit": debit_2,
             "oid": "DRY", "mode": "DRY",
         })
@@ -575,7 +577,7 @@ def _try_tier3_buy_option(
 
     _mirror_position(session, picked2["inst"].tradingsymbol, +qty2, now)
     fills.append({
-        "tier": "T3", "leg": picked2["inst"].tradingsymbol, "side": "BUY",
+        "tier": "T2", "leg": picked2["inst"].tradingsymbol, "side": "BUY",
         "lots": lots2, "delta_added": added_delta_2, "debit": debit_2,
         "oid": oid2, "mode": mode2,
     })
@@ -588,6 +590,7 @@ def _try_tier3_buy_option(
 def _run_impl(settings: Any, session_factory: Any) -> None:
     from app import hedge_tunables, state
     from app.config import IST
+    from app.expiry_resolver import resolve_future_for_legs
     from app.greeks import compute_delta
     from app.kite_session import get_session_manager
     from app.orders import throttled_quote_call
@@ -639,19 +642,12 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         return
 
     with session_factory() as session:
-        fut_inst = (
-            session.query(Instrument)
-            .filter(
-                Instrument.name == _UNDERLYING,
-                Instrument.instrument_type == "FUT",
-                Instrument.exchange == _EXCHANGE,
-                Instrument.expiry != None,  # noqa: E711
-            )
-            .order_by(Instrument.expiry.asc())
-            .first()
+        fut_inst = resolve_future_for_legs(
+            session, _UNDERLYING, _EXCHANGE,
+            [p["tradingsymbol"] for p in goldm_opts],
         )
         if fut_inst is None:
-            log.warning("%s no front-month futures instrument — skipping", _LOG_PREFIX)
+            log.warning("%s no futures instrument — skipping", _LOG_PREFIX)
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
 
@@ -666,6 +662,16 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         hedge_state = _load_state(settings)
         F_checkpoint = hedge_state.get("F_checkpoint")
+        # The checkpoint is a price on one contract. When the book rolls to a
+        # new option month the resolved future rolls with it, and the basis
+        # between the two months would read as a move that never happened.
+        if hedge_state.get("fut_symbol") != fut_inst.tradingsymbol:
+            if F_checkpoint is not None:
+                log.info("%s futures contract rolled %s → %s — re-anchoring",
+                         _LOG_PREFIX, hedge_state.get("fut_symbol"),
+                         fut_inst.tradingsymbol)
+            F_checkpoint = None
+            hedge_state["fut_symbol"] = fut_inst.tradingsymbol
 
         if F_checkpoint is None:
             hedge_state["F_checkpoint"] = F_now
@@ -794,11 +800,11 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             return
 
         # ── Fallback ladder: T1 → T2 → T3 ────────────────────────────────
-        t2_armed = state.is_goldm_hedge_fallback_fut_enabled(
-            settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED
-        )
-        t3_armed = state.is_goldm_hedge_fallback_buyopt_enabled(
+        t2_armed = state.is_goldm_hedge_fallback_buyopt_enabled(
             settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED
+        )
+        t3_armed = state.is_goldm_hedge_fallback_fut_enabled(
+            settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED
         )
 
         # Tier 1.
@@ -814,15 +820,17 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             return
         log.warning("%s [T1] failed: %s", _LOG_PREFIX, t1_reason)
 
-        # Tier 2 (FUT).
+        # Tier 2 (BUY option).
         if t2_armed:
-            t2_result, t2_reason = _try_tier2_fut(
-                kite, session, settings, fut_inst, total_delta, lot_units, now, tun,
+            t2_fills, t2_reason = _try_buy_option(
+                kite, session, settings, goldm_opts, total_delta, F_now, lot_units,
+                now, close_h, close_m, tun,
             )
-            if t2_result is not None:
+            if t2_fills:
                 _finalize_hedge(
                     settings, hedge_state, F_checkpoint, F_now, move, total_delta,
-                    [t2_result], now, tier_label=f"Tier 2 · {t2_result['side']} FUT (T1: {t1_reason})",
+                    t2_fills, now,
+                    tier_label=f"Tier 2 · BUY opt ×{len(t2_fills)} (T1: {t1_reason})",
                 )
                 return
             log.warning("%s [T2] failed: %s", _LOG_PREFIX, t2_reason)
@@ -830,17 +838,16 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             t2_reason = "DISARMED"
             log.info("%s [T2] disarmed — skipping to T3", _LOG_PREFIX)
 
-        # Tier 3 (BUY option).
+        # Tier 3 (FUT).
         if t3_armed:
-            t3_fills, t3_reason = _try_tier3_buy_option(
-                kite, session, settings, goldm_opts, total_delta, F_now, lot_units,
-                now, close_h, close_m, tun,
+            t3_result, t3_reason = _try_fut(
+                kite, session, settings, fut_inst, total_delta, lot_units, now, tun,
             )
-            if t3_fills:
+            if t3_result is not None:
                 _finalize_hedge(
                     settings, hedge_state, F_checkpoint, F_now, move, total_delta,
-                    t3_fills, now,
-                    tier_label=f"Tier 3 · BUY opt ×{len(t3_fills)} (T1: {t1_reason}, T2: {t2_reason})",
+                    [t3_result], now,
+                    tier_label=f"Tier 3 · {t3_result['side']} FUT (T1: {t1_reason}, T2: {t2_reason})",
                 )
                 return
             log.warning("%s [T3] failed: %s", _LOG_PREFIX, t3_reason)
