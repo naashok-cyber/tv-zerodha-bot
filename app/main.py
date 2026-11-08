@@ -6107,8 +6107,8 @@ def tape_meta(
     _: None = Depends(_auth_guard),
     settings: Settings = Depends(get_current_settings),
 ) -> dict:
-    """Slow-moving tile context: contracts, hedge triggers, order flow, ATM IV, alerts."""
-    from app import live_tape
+    """Slow-moving tile context: contracts, hedge triggers, order flow, ATM IV, events, alerts."""
+    from app import live_tape, market_events
     tape = _tape_or_503()
     tape.refresh()
     contracts = tape.contracts()
@@ -6117,6 +6117,7 @@ def tape_meta(
         ("hedge", lambda: live_tape.hedge_context(settings, contracts)),
         ("orderflow", lambda: live_tape.orderflow_context(session, settings)),
         ("iv", lambda: live_tape.atm_iv_context(session)),
+        ("events", lambda: market_events.upcoming(list(live_tape.SCRIPS))),
     ):
         try:
             out[key] = fn()
@@ -6160,13 +6161,76 @@ def payoff_books(
         if not paper:
             raise HTTPException(status_code=503, detail="no Kite session")
     try:
-        return payoff.cached_books(kite, _SessionFactory, settings, paper=paper,
+        data = payoff.cached_books(kite, _SessionFactory, settings, paper=paper,
                                    tape=get_tape(), force=bool(force))
     except HTTPException:
         raise
     except Exception as exc:
         log.exception("[payoff] build failed")
         raise HTTPException(status_code=502, detail=f"positions unavailable: {exc}")
+    # Account-level loss budget — same numbers as the Home risk meter.
+    max_loss = float(state.get_max_daily_loss(settings.MAX_DAILY_LOSS_ABS))
+    with _SessionFactory() as session:
+        today_loss = float(_realised_loss_today(session, paper=paper))
+    return {**data, "risk": {"max_loss": max_loss, "today_loss": today_loss,
+                             "headroom": max(max_loss - today_loss, 0.0)}}
+
+
+@app.get("/api/payoff/chain.json")
+def payoff_chain(
+    scrip: str,
+    expiry: str | None = None,
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> dict:
+    """±10 strikes for the what-if builder and roll ideas (one throttled quote, cached 20 s)."""
+    from app import payoff
+    try:
+        kite = get_session_manager().get_kite()
+    except Exception:
+        raise HTTPException(status_code=503, detail="no Kite session")
+    try:
+        return payoff.cached_chain(kite, _SessionFactory, settings, scrip, expiry)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        log.exception("[payoff] chain %s failed", scrip)
+        raise HTTPException(status_code=502, detail=f"chain unavailable: {exc}")
+
+
+@app.post("/api/payoff/margin")
+async def payoff_margin(request: Request, _: None = Depends(_auth_guard)) -> dict:
+    """Kite basket margin for a what-if, netted against open positions. Read-only."""
+    from starlette.concurrency import run_in_threadpool
+    from app import payoff
+    body = await request.json()
+    try:
+        kite = get_session_manager().get_kite()
+    except Exception:
+        raise HTTPException(status_code=503, detail="no Kite session")
+    try:
+        return await run_in_threadpool(payoff.basket_margin, kite, list(body.get("orders") or []))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc) or "bad basket")
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"margin unavailable: {exc}")
+
+
+@app.post("/api/events")
+async def market_event_add(request: Request, _: None = Depends(_auth_guard)) -> dict:
+    from app import market_events
+    body = await request.json()
+    try:
+        return market_events.add_custom(str(body.get("title") or ""), str(body.get("at") or ""),
+                                        list(body.get("scrips") or []))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc) or "bad event")
+
+
+@app.post("/api/events/{event_id}/delete")
+def market_event_delete(event_id: str, _: None = Depends(_auth_guard)) -> dict:
+    from app import market_events
+    return {"removed": market_events.remove_custom(event_id)}
 
 
 @app.get("/payoff")

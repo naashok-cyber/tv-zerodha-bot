@@ -385,3 +385,148 @@ def test_tape_stream_rejects_missing_session_cookie(client, monkeypatch) -> None
     monkeypatch.setattr(main_module, "get_settings",
                         lambda: Settings(_env_file=None, SECRET_KEY="", DASHBOARD_PASSWORD="pw"))
     assert client.get("/api/tape/stream").status_code == 401
+
+
+# ── decision aids: events, band context, chain, margin, stops ───────────────
+
+def test_weekly_events_follow_us_daylight_saving(tmp_path) -> None:
+    from app import market_events
+    path = str(tmp_path / "ev.json")
+    # Thu 2026-11-05 is after US DST ended (Nov 1) → EIA storage 10:30 ET = 21:00 IST
+    now = datetime(2026, 11, 5, 12, 0, tzinfo=IST)
+    ev = market_events.upcoming(["NATURALGAS", "CRUDEOILM"], now=now, horizon_h=24, path=path)
+    eia = [e for e in ev["NATURALGAS"] if e["title"] == "EIA gas storage"]
+    assert eia and eia[0]["at"].endswith("21:00+05:30") and eia[0]["in_min"] == 540
+    assert any(e["title"] == "18:00 shock window" for e in ev["NATURALGAS"])
+    assert not any("gas" in e["title"] for e in ev["CRUDEOILM"])
+    # summer: 20:00 IST
+    summer = market_events.upcoming(["NATURALGAS"], now=datetime(2026, 7, 2, 12, 0, tzinfo=IST),
+                                    horizon_h=24, path=path)
+    assert any(e["at"].endswith("20:00+05:30") for e in summer["NATURALGAS"] if e["kind"] == "release")
+
+
+def test_custom_events_add_scope_and_remove(tmp_path) -> None:
+    from app import market_events
+    path = str(tmp_path / "ev.json")
+    now = datetime.now(IST)
+    at = (now + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M")
+    row = market_events.add_custom("US CPI", at, [], path=path)
+    only_nifty = market_events.add_custom("RBI policy", at, ["nifty"], path=path)
+    ev = market_events.upcoming(["NATURALGAS", "NIFTY"], path=path)
+    assert [e["title"] for e in ev["NATURALGAS"] if e["kind"] == "custom"] == ["US CPI"]
+    assert {e["title"] for e in ev["NIFTY"]} >= {"US CPI", "RBI policy"}
+    assert market_events.remove_custom(row["id"], path=path)
+    assert not market_events.remove_custom(row["id"], path=path)
+    with pytest.raises(ValueError):
+        market_events.add_custom("", at, [], path=path)
+    assert only_nifty["scrips"] == ["NIFTY"]
+
+
+def test_hedge_context_reports_fresh_band_only_for_the_same_month(tmp_path) -> None:
+    band_file = tmp_path / "band.json"
+    now = datetime.now(IST)
+    band_file.write_text(json.dumps({"naturalgas": {"last_band": {
+        "units": 900.0, "delta": -120.0, "F": 284.8, "fut": "NATURALGAS26NOVFUT",
+        "at": now.isoformat()}}, "crudeoilm": {"last_band": {
+        "units": 40.0, "delta": 5.0, "F": 8480, "fut": "CRUDEOILM26OCTFUT", "at": now.isoformat()}}}))
+    s = Settings(SECRET_KEY="x" * 32, NG_HEDGE_STATE_PATH=str(band_file),
+                 NG_FMOVE_HEDGE_STATE_PATH=str(tmp_path / "none.json"),
+                 CRUDEOILM_FMOVE_HEDGE_STATE_PATH=str(tmp_path / "none.json"))
+    out = live_tape.hedge_context(s, {"NATURALGAS": {"fut": "NATURALGAS26NOVFUT"},
+                                      "CRUDEOILM": {"fut": "CRUDEOILM26NOVFUT"}})
+    assert out["NATURALGAS"]["band"]["units"] == 900.0
+    assert "band" not in out["CRUDEOILM"]              # computed on the expired month
+    assert out["NATURALGAS"]["fmove_min_delta"] == s.NG_FMOVE_HEDGE_MIN_DELTA_UNITS
+
+
+def test_chain_prices_strikes_off_the_settlement_future() -> None:
+    from py_vollib.black import black
+    now = datetime(2026, 11, 7, 12, 0, tzinfo=IST)
+    f = _factory()
+    with f() as s:
+        _inst(s, "NATURALGAS26NOVFUT", "NATURALGAS", "FUT", date(2026, 11, 24))
+        for K in (275, 280, 285, 290, 295):
+            for typ in ("CE", "PE"):
+                _inst(s, f"NATURALGAS26NOV{K}{typ}", "NATURALGAS", typ, date(2026, 11, 20), K)
+        s.commit()
+    st = Settings(SECRET_KEY="x" * 32)
+    t = payoff._t_years("MCX", "NATURALGAS", date(2026, 11, 20), now)
+    quotes = {"MCX:NATURALGAS26NOVFUT": _q(284.8, 284.7, 284.9)}
+    for K in (275, 280, 285, 290, 295):
+        for typ, flag in (("CE", "c"), ("PE", "p")):
+            px = round(black(flag, 284.8, K, t, st.RISK_FREE_RATE, 0.65), 2)
+            quotes[f"MCX:NATURALGAS26NOV{K}{typ}"] = _q(px, px - 0.05, px + 0.05)
+    kite = MagicMock()
+    kite.quote.side_effect = lambda keys: {k: quotes[k] for k in keys if k in quotes}
+    with f() as s:
+        ch = payoff.chain(kite, s, st, "NATURALGAS", n=1, now=now)
+    assert ch["lot"] == 1250 and ch["F0"] == pytest.approx(284.8) and ch["axis"] == "NATURALGAS26NOVFUT"
+    assert [r["K"] for r in ch["strikes"]] == [280, 285, 290]           # ATM ±1
+    atm = ch["strikes"][1]
+    assert atm["ce"]["iv"] == pytest.approx(0.65, abs=0.01)
+    assert 0.5 < atm["ce"]["delta"] < 0.6 and -0.5 < atm["pe"]["delta"] < -0.4
+    with f() as s, pytest.raises(ValueError):
+        payoff.chain(kite, s, st, "NATURALGAS", expiry="2026-12-31", now=now)
+
+
+def test_basket_margin_passes_kite_quantities_and_reads_final() -> None:
+    kite = MagicMock()
+    kite.basket_order_margins.return_value = {"initial": {"total": 90000}, "final": {"total": 41000}}
+    out = payoff.basket_margin(kite, [
+        {"sym": "NATURALGAS26NOV300CE", "exchange": "MCX", "side": "SELL", "quantity": 2},
+        {"sym": "BANKNIFTY26NOV57000PE", "exchange": "NFO", "side": "BUY", "quantity": 60},
+    ])
+    assert out == {"initial": 90000.0, "final": 41000.0}
+    basket = kite.basket_order_margins.call_args[0][0]
+    assert [o["quantity"] for o in basket] == [2, 60]
+    assert kite.basket_order_margins.call_args.kwargs["consider_positions"] is True
+    with pytest.raises(ValueError):
+        payoff.basket_margin(kite, [{"sym": "X", "exchange": "MCX", "side": "HOLD", "quantity": 1}])
+
+
+def test_books_carry_bot_stop_levels_for_open_legs() -> None:
+    from app.storage import Order, Position
+    now = datetime(2026, 11, 7, 12, 0, tzinfo=IST)
+    f = _factory()
+    with f() as s:
+        _inst(s, "NATURALGAS26NOVFUT", "NATURALGAS", "FUT", date(2026, 11, 24))
+        _inst(s, "NATURALGAS26NOV285CE", "NATURALGAS", "CE", date(2026, 11, 20), 285)
+        ts = datetime(2026, 11, 6, 10, 0, tzinfo=IST)
+        for i, dry in enumerate((False, True)):      # the paper twin must not leak into live
+            o = Order(alert_id=1, kite_order_id=f"K{i}", tradingsymbol="NATURALGAS26NOV285CE",
+                      variety="regular", exchange="MCX", transaction_type="SELL", order_type="LIMIT",
+                      product="NRML", quantity=1, status="COMPLETE", fill_price=14.0,
+                      placed_at=ts, updated_at=ts, dry_run=dry)
+            s.add(o)
+            s.flush()
+            s.add(Position(order_id=o.id, tradingsymbol="NATURALGAS26NOV285CE", exchange="MCX",
+                           underlying="NATURALGAS", instrument_type="CE", quantity=1, lot_size=1,
+                           entry_premium=14.0, current_sl=21.0 if not dry else 99.0,
+                           opened_at=ts, last_updated_at=ts))
+        s.commit()
+    kite = MagicMock()
+    kite.positions.return_value = {"net": [_pos("NATURALGAS26NOV285CE", -1, 1250, 14.0)]}
+    kite.quote.side_effect = lambda keys: {k: v for k, v in {
+        "MCX:NATURALGAS26NOVFUT": _q(284.8, 284.7, 284.9),
+        "MCX:NATURALGAS26NOV285CE": _q(14.9, 14.8, 15.0)}.items() if k in keys}
+    with f() as s:
+        b = payoff.build_books(kite, s, Settings(SECRET_KEY="x" * 32), paper=False, now=now)["books"]["NATURALGAS"]
+    assert b["stops"] == {"NATURALGAS26NOV285CE": 21.0}
+
+
+def test_books_route_adds_loss_budget_and_event_routes(client, monkeypatch, tmp_path) -> None:
+    from app import market_events
+    monkeypatch.setattr(market_events, "EVENTS_PATH_DEFAULT", str(tmp_path / "ev.json"))
+    monkeypatch.setattr(payoff, "cached_books",
+                        lambda *a, **k: {"mode": "paper", "at": "x", "step": 0.0025, "steps": 12, "books": {}})
+    r = client.get("/api/payoff/books.json")
+    assert r.status_code == 200
+    rk = r.json()["risk"]
+    assert set(rk) == {"max_loss", "today_loss", "headroom"} and rk["headroom"] >= 0
+    at = (datetime.now(IST) + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M")
+    ev = client.post("/api/events", json={"title": "US CPI", "at": at, "scrips": []})
+    assert ev.status_code == 200
+    meta = client.get("/api/tape/meta.json").json()
+    assert any(e["title"] == "US CPI" for e in meta["events"]["NATURALGAS"])
+    assert client.post(f"/api/events/{ev.json()['id']}/delete").json() == {"removed": True}
+    assert client.post("/api/events", json={"title": "", "at": at}).status_code == 422

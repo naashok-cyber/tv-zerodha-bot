@@ -569,8 +569,35 @@ def hedge_context(settings: Any, contracts: dict[str, dict]) -> dict[str, dict]:
         if trig and anchor:
             row.update({"anchor": anchor, "anchor_date": anchor_date, "trigger": trig,
                         "up": anchor + trig, "down": anchor - trig})
+        if b.band:
+            try:
+                fmin = float(hedge_tunables.all_effective(settings, b.trigger_slug).get("min_delta_units", 0))
+            except Exception:
+                fmin = 0.0
+            row["fmove_min_delta"] = fmin
+            band = _last_band(settings, b.name, (contracts.get(b.name) or {}).get("fut"))
+            if band:
+                row["band"] = band
         out[b.name] = row
     return out
+
+
+def _last_band(settings: Any, name: str, fut: Optional[str]) -> Optional[dict]:
+    """The band engine's most recent ± band (hedge_core writes `last_band` each
+    tick). Dropped when it was computed on another futures month or > 6 h ago —
+    the band scales with F, ADX and book size, so an old one misleads."""
+    try:
+        with open(settings.NG_HEDGE_STATE_PATH) as f:
+            st = json.load(f)
+        lb = (st.get(name.lower()) or {}).get("last_band")
+        if not lb or (fut and lb.get("fut") not in (None, fut)):
+            return None
+        at = datetime.fromisoformat(lb["at"])
+        if datetime.now(IST) - at > timedelta(hours=6):
+            return None
+        return lb
+    except Exception:
+        return None
 
 
 def orderflow_context(session: Any, settings: Any, now: Optional[datetime] = None) -> dict[str, dict]:
@@ -617,7 +644,7 @@ def atm_iv_context(session: Any, now: Optional[datetime] = None) -> dict[str, di
     out: dict[str, dict] = {}
     for s in SCRIPS:
         r = (
-            session.query(AgentRun.atm_iv, AgentRun.started_at)
+            session.query(AgentRun.atm_iv, AgentRun.started_at, AgentRun.analytics_json)
             .filter(AgentRun.commodity == s, AgentRun.atm_iv != None)  # noqa: E711
             .order_by(AgentRun.started_at.desc())
             .first()
@@ -627,7 +654,13 @@ def atm_iv_context(session: Any, now: Optional[datetime] = None) -> dict[str, di
         ts = r[1] if r[1].tzinfo else r[1].replace(tzinfo=IST)
         if ts < cutoff:
             continue
-        out[s] = {"iv": float(r[0]), "at": ts.isoformat(timespec="minutes")}
+        rv = None
+        try:
+            v = (json.loads(r[2] or "{}").get("vrp") or {}).get("realized_vol_pct")
+            rv = float(v) / 100.0 if v else None
+        except (TypeError, ValueError):
+            pass
+        out[s] = {"iv": float(r[0]), "rv": rv, "at": ts.isoformat(timespec="minutes")}
     return out
 
 

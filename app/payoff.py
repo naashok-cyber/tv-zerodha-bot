@@ -197,6 +197,7 @@ def build_books(kite: Any, session: Any, settings: Any, *, paper: bool,
     now = now or datetime.now(IST)
     r = float(settings.RISK_FREE_RATE)
     raw = _raw_legs_paper(session, settings) if paper else _raw_legs_live(kite)
+    stops = _bot_stops(session, paper)
 
     plan: dict[str, dict] = {}
     for name in SCRIPS:
@@ -256,6 +257,7 @@ def build_books(kite: Any, session: Any, settings: Any, *, paper: bool,
                          if p["mine"] and not paper else None),
             "realised": None, "S0": None, "nearest_t": None, "nearest_expiry": None,
             "tick": p["tick"],
+            "stops": {x["sym"]: stops[x["sym"]] for x in p["open"] if x["sym"] in stops},
         }
         if not p["open"]:
             book["realised"] = book["const"] if p["mine"] else None
@@ -326,10 +328,165 @@ def build_books(kite: Any, session: Any, settings: Any, *, paper: bool,
             "step": STEP, "steps": STEPS, "books": books}
 
 
+def _bot_stops(session: Any, paper: bool) -> dict[str, float]:
+    """Current SL (option premium) of the bot's own open positions, by symbol —
+    the chart converts each to the underlying level where it would trigger."""
+    from app.storage import ClosedTrade, Order, Position
+    rows = (
+        session.query(Position.tradingsymbol, Position.current_sl)
+        .join(Order, Position.order_id == Order.id)
+        .outerjoin(ClosedTrade, Position.id == ClosedTrade.position_id)
+        .filter(ClosedTrade.id == None, Order.dry_run == paper,  # noqa: E711
+                Position.current_sl != None)  # noqa: E711
+        .all()
+    )
+    return {sym: float(sl) for sym, sl in rows if sl}
+
+
+# ── option chain (what-if builder, roll ideas) ───────────────────────────────
+
+def b76_delta(flag: str, F: float, K: float, t: float, r: float, sigma: float) -> Optional[float]:
+    if t <= 0 or sigma <= 0 or F <= 0 or K <= 0:
+        return None
+    sd = sigma * math.sqrt(t)
+    d1 = (math.log(F / K) + 0.5 * sd * sd) / sd
+    df = math.exp(-r * t)
+    return df * _ncdf(d1) if flag == "c" else -df * _ncdf(-d1)
+
+
+def chain(kite: Any, session: Any, settings: Any, scrip: str, expiry: Optional[str] = None,
+          n: int = 10, now: Optional[datetime] = None) -> dict:
+    """±n strikes around the money for one expiry: mid, IV, Black-76 δ. One
+    throttled quote call. `S` is the axis price at fetch time so the client
+    can rescale `F0` onto its own snapshot."""
+    from datetime import date as _date
+    from app.expiry_resolver import resolve_underlying_future
+    from app.greeks import implied_volatility_b76
+    from app.orders import throttled_quote_call
+    from app.storage import Instrument
+
+    scrip = scrip.upper()
+    if scrip not in SCRIPS:
+        raise ValueError(f"unknown scrip {scrip}")
+    now = now or datetime.now(IST)
+    exch = exchange_of(scrip)
+    r = float(settings.RISK_FREE_RATE)
+    exps = [
+        e for (e,) in session.query(Instrument.expiry)
+        .filter(Instrument.name == scrip, Instrument.exchange == exch,
+                Instrument.instrument_type.in_(["CE", "PE"]), Instrument.expiry >= now.date())
+        .distinct().order_by(Instrument.expiry.asc()).limit(6).all()
+    ]
+    if not exps:
+        raise ValueError("no option expiries listed")
+    exp = _date.fromisoformat(expiry) if expiry else exps[0]
+    if exp not in exps:
+        raise ValueError("expiry not listed")
+    t = _t_years(exch, scrip, exp, now)
+
+    if exch == "MCX":
+        fut = resolve_underlying_future(session, scrip, exch, exp)
+        if fut is None:
+            raise ValueError("no settlement future")
+        axis_key = f"MCX:{fut.tradingsymbol}"
+        lot = int(settings.MCX_LOT_UNITS.get(scrip, 1))
+    else:
+        axis_key = f"NSE:{INDEX_SPOT[scrip][0]}"
+        lot = None
+    head = throttled_quote_call(kite.quote, [axis_key]) or {}
+    q0 = head.get(axis_key) or {}
+    S = (_mark(q0)[0] if exch == "MCX" else float(q0.get("last_price") or 0)) or None
+    if not S:
+        raise ValueError("no underlying price")
+    q_div = float(settings.DIVIDEND_YIELD_OVERRIDES.get(scrip, settings.DIVIDEND_YIELD_DEFAULT)) \
+        if exch == "NFO" else 0.0
+    F0 = S if exch == "MCX" else S * math.exp((r - q_div) * t)
+
+    opts = (
+        session.query(Instrument)
+        .filter(Instrument.name == scrip, Instrument.exchange == exch,
+                Instrument.instrument_type.in_(["CE", "PE"]), Instrument.expiry == exp)
+        .all()
+    )
+    strikes = sorted({float(o.strike) for o in opts if o.strike})
+    if not strikes:
+        raise ValueError("empty chain")
+    atm = min(range(len(strikes)), key=lambda i: abs(strikes[i] - F0))
+    pick = strikes[max(0, atm - n): atm + n + 1]
+    by = {(float(o.strike), o.instrument_type): o for o in opts if o.strike and float(o.strike) in pick}
+    if lot is None:
+        lot = int(next(iter(by.values())).lot_size or 1)
+    keys = [f"{exch}:{o.tradingsymbol}" for o in by.values()]
+    quotes = throttled_quote_call(kite.quote, keys) or {}
+    rows = []
+    for K in pick:
+        row: dict[str, Any] = {"K": K}
+        for typ in ("CE", "PE"):
+            o = by.get((K, typ))
+            if o is None:
+                continue
+            mark, src = _mark(quotes.get(f"{exch}:{o.tradingsymbol}") or {})
+            flag = "c" if typ == "CE" else "p"
+            iv = implied_volatility_b76(mark, F0, K, r, t, flag) if mark and t > 0 else None
+            if iv is not None and not (_IV_LO <= iv <= _IV_HI):
+                iv = None
+            row[typ.lower()] = {
+                "sym": o.tradingsymbol, "mark": mark, "mark_src": src,
+                "iv": float(iv) if iv else None,
+                "delta": b76_delta(flag, F0, K, t, r, iv) if iv else None,
+            }
+        rows.append(row)
+    return {"scrip": scrip, "exchange": exch, "expiry": exp.isoformat(),
+            "expiries": [e.isoformat() for e in exps], "t": t, "S": S, "F0": F0,
+            "lot": lot, "axis": axis_key.split(":", 1)[1],
+            "at": now.isoformat(timespec="seconds"), "strikes": rows}
+
+
+def basket_margin(kite: Any, orders: list[dict]) -> dict:
+    """Kite's margin for a hypothetical basket, netted against open positions.
+    `orders`: [{sym, exchange, side BUY|SELL, quantity}] in Kite's own units —
+    NFO quantity is units (lots × lot size), MCX quantity is lots."""
+    basket = []
+    for o in orders:
+        exch = str(o["exchange"]).upper()
+        side = str(o["side"]).upper()
+        qty = int(o["quantity"])
+        if exch not in ("MCX", "NFO") or side not in ("BUY", "SELL") or qty <= 0:
+            raise ValueError("bad order")
+        basket.append({
+            "exchange": exch, "tradingsymbol": str(o["sym"]), "transaction_type": side,
+            "variety": "regular", "product": "NRML", "order_type": "MARKET",
+            "quantity": qty, "price": 0, "trigger_price": 0,
+        })
+    if not basket:
+        raise ValueError("empty basket")
+    data = kite.basket_order_margins(basket, consider_positions=True, mode="compact") or {}
+    init = (data.get("initial") or {}).get("total")
+    final = (data.get("final") or {}).get("total")
+    return {"initial": float(init) if init is not None else None,
+            "final": float(final) if final is not None else None}
+
+
 # ── shared cache (Home tiles + /payoff hit the same snapshot) ────────────────
 
 _cache_lock = threading.Lock()
 _cache: dict[str, tuple[float, dict]] = {}
+_chain_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_CHAIN_TTL = 20.0
+
+
+def cached_chain(kite: Any, session_factory: Any, settings: Any, scrip: str,
+                 expiry: Optional[str]) -> dict:
+    key = (scrip.upper(), expiry or "")
+    with _cache_lock:
+        hit = _chain_cache.get(key)
+        if hit and time.monotonic() - hit[0] < _CHAIN_TTL:
+            return hit[1]
+    with session_factory() as session:
+        data = chain(kite, session, settings, scrip, expiry)
+    with _cache_lock:
+        _chain_cache[key] = (time.monotonic(), data)
+    return data
 
 
 def cached_books(kite: Any, session_factory: Any, settings: Any, *, paper: bool,

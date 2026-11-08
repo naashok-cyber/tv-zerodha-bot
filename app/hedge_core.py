@@ -809,6 +809,11 @@ def process_underlying(
             f"{_adx_val:.1f}" if _adx_val is not None else "n/a", _adx_regime,
             "trending" if velocity_confirms else "no",
         )
+        # Display-only (/payoff marks where |δ| would breach it); nothing reads it back.
+        hedge_state["last_band"] = {
+            "units": round(float(threshold), 2), "delta": round(float(total_delta), 2),
+            "F": F, "fut": futures.tradingsymbol, "at": now.isoformat(timespec="seconds"),
+        }
 
         # ── Circuit breakers ─────────────────────────────────────────────────
         # Freeze near the squareoff: paying a round-trip spread on delta that

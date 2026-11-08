@@ -91,3 +91,30 @@ on closed legs sits in the constant. Paper mode uses dry-run Position rows (open
   per-second live reprice need no server round-trip. JS vs Python agree to < ₹0.15 (erf approximation).
   Keep them in step; tests pin the Python side.
 - Books cache 15 s server-side (Home tiles + /payoff share it); clients poll every 60 s.
+
+### Decision aids on /payoff (2026-11-08)
+
+All read-only; nothing here places an order.
+- **Status line** per card: short/long γ, δ vs the band hedge's last band, nearest breakeven in σ-to-expiry,
+  Θ/day, days to expiry, distance to (or past) the F-move trigger, DOUBLE-HEDGING, IV vs realised
+  (`AgentRun.analytics_json → vrp.realized_vol_pct`), next event, where the daily loss cap would be hit.
+- **Expected move** = F × IV × √(years to expiry) — calendar time, the basis the IVs are solved on.
+  The tile's "1σ day" uses IV/√252 (≈ calendar IV spread over trading days).
+- **Chart/table markers**: F-move ▲/▼ levels (engine state file), band-breach zones where |δ(S)| > the band
+  (`hedge_core` now writes `last_band` into `ng_hedge_state.json` each tick — display-only; dropped when
+  > 6 h old or on another futures month), SL levels (bot `Position.current_sl` converted to the underlying
+  price by scanning the leg's model value), and the account's daily-loss-cap line
+  (`books.json → risk`, same numbers as the Home meter). The table's "What happens" column names the first
+  row where each fires; the F-move note says "sell ATM PE/CE" by δ sign, or "anchor moves" when |δ| < min.
+- **Odds & decay**: POP and expected P&L at the nearest expiry (driftless lognormal at ATM IV), touch odds
+  per breakeven (reflection rule), and a now/+1d/+3d/expiry × (−1σ day, flat, +1σ day) grid.
+- **Legs & risk**: legs sorted by worst P&L on a ±1% move; the short with the largest |Δ| (> 0.45) is TESTED;
+  "Roll ideas" pulls the chain (`/api/payoff/chain.json`, ±10 strikes, one throttled quote, cached 20 s) and
+  proposes the ~30Δ OTM strike, which "Try in what-if" loads as close + open.
+- **What-if builder**: hypothetical legs (chain strikes, FUT, or ticking "Close?") enter at the model price
+  at the moment they're added; overlaid in `--whatif` purple with a now-vs-what-if comparison.
+  "Check margin" = `kite.basket_order_margins(consider_positions=True)` via `/api/payoff/margin`
+  (quantities in Kite units: NFO units, MCX lots).
+- **Events** (`app/market_events.py`): EIA gas storage (Thu) and crude inventories (Wed) at 10:30 ET — so IST
+  follows US DST — plus the NG 18:00 IST shock window, and one-off events added on /payoff
+  (`data/market_events.json`). Shown on tiles (next 24 h) and in status lines.
