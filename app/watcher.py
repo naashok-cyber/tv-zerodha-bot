@@ -48,6 +48,7 @@ class OrderWatcher:
         self._ticker: Any = None
         self._subscribed_tokens: set[int] = set()
         self._full_mode_tokens: set[int] = set()
+        self._pinned_tokens: set[int] = set()
         self._watched_order_ids: set[str] = set()
         self._pending_timers: dict[str, threading.Timer] = {}
         self._lock = threading.Lock()
@@ -151,13 +152,34 @@ class OrderWatcher:
         self._subscribed_tokens.update(instrument_tokens)
         if self._ticker is not None:
             self._ticker.subscribe(instrument_tokens)
+            # A fresh subscribe drops a token back to quote mode server-side;
+            # re-assert FULL for any token another consumer asked depth for.
+            if self._full_mode_tokens.intersection(instrument_tokens):
+                self._apply_full_mode()
+
+    def pin(self, instrument_tokens: list[int]) -> None:
+        """Subscribe and protect from `unsubscribe`.
+
+        Trailing SL unsubscribes a position's token when its trade closes. A
+        future that is also the live tape's (or a hedge's) price source must
+        keep ticking after an NG futures trade on the same contract closes.
+        """
+        self._pinned_tokens.update(instrument_tokens)
+        self.subscribe(instrument_tokens)
+
+    def unpin(self, instrument_tokens: list[int]) -> None:
+        for token in instrument_tokens:
+            self._pinned_tokens.discard(token)
 
     def unsubscribe(self, instrument_tokens: list[int]) -> None:
-        for token in instrument_tokens:
+        tokens = [t for t in instrument_tokens if t not in self._pinned_tokens]
+        if not tokens:
+            return
+        for token in tokens:
             self._subscribed_tokens.discard(token)
             self._full_mode_tokens.discard(token)
         if self._ticker is not None:
-            self._ticker.unsubscribe(instrument_tokens)
+            self._ticker.unsubscribe(tokens)
 
     def subscribe_full(self, instrument_tokens: list[int]) -> None:
         """Subscribe in FULL mode — adds 5-level market depth to each tick.

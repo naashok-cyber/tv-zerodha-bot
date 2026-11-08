@@ -13,7 +13,7 @@ Production algo-trading bot: TradingView webhooks + voice commands → Zerodha K
 | `ema_analyzer.py` | `docs/claude/ema-analyzer.md` |
 | `orderflow.py`, `/orderflow`, tick-stream footprint (quote-rule classification, diagonal imbalances, why it costs no REST quota) | `docs/claude/orderflow.md` |
 | `paper_trading.py` / anything touching `dry_run` scoping | `docs/claude/paper-trading.md` |
-| `/control` UI, `_shell`, `_SWIPE_JS`, CSS | `docs/claude/trade-desk.md` |
+| `/control` UI, `_shell`, `_SWIPE_JS`, CSS, live futures tape, `/payoff` (`live_tape.py`, `payoff.py`, `tape_ui.py`) | `docs/claude/trade-desk.md` |
 | Routes, scheduled jobs, ORM models, config params, state overrides, security, auto-login, deployment | `docs/claude/reference.md` |
 
 ## Directory Map
@@ -54,6 +54,9 @@ app/
   tick_trigger.py    — Optional live-price wake per MCX book (off by default): fut ticks → run that book's hedge jobs now (2nd engine +25 s)
   orderflow.py       — Tick-stream bid×ask footprint recorder (read-only; /orderflow)
   iv_scanner.py      — F&O ATM-IV screener ranked by IV/HV20 (read-only; /iv)
+  live_tape.py       — Tick cache for the 6 scrips' futures (SSE to /control Home) + Telegram price alerts
+  payoff.py          — Per-scrip books from kite.positions(), Black-76 payoff/greeks (/payoff)
+  tape_ui.py         — Markup/CSS/JS for the tape tiles and /payoff (incl. JS port of payoff.py)
   scheduled_straddle.py — Automated short straddles (CRUDEOILM + NATURALGAS)
   straddle_defense.py — 1-min short-straddle monitor: IV alerts + wing hedging
   webauthn_routes.py — Dashboard login (password → session cookie)

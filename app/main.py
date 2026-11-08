@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import secrets
+import threading
 import traceback
 
 logging.basicConfig(
@@ -21,7 +22,7 @@ from typing import Any
 from cachetools import TTLCache
 from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -32,6 +33,7 @@ from app.auth import IPBlockedError, RateLimitError, check_ip, check_rate_limit
 from app.config import IST, Settings, get_settings
 from app.expiry_resolver import NoEligibleExpiryError, resolve_expiry
 from app.kite_session import get_session_manager
+from app import tape_ui as _tape_ui
 from app.orders import cancel_gtt, modify_gtt, place_entry, place_gtt_oco, square_off
 from app.scheduler import daily_session_check, get_last_checked_at, make_scheduler, refresh_instruments_job
 from app.storage import (
@@ -1180,10 +1182,23 @@ async def lifespan(app: FastAPI):
     _tick_trigger = TickTrigger(settings_fn=get_settings)
     set_trigger(_tick_trigger)
 
+    # Live futures tape (/control Home tiles, /payoff). Read-only cache of the
+    # same ticks; after the wake so it can never delay a hedge.
+    from app.live_tape import LiveTape, set_tape
+    from app.commodity_agents.notify import send_telegram as _tape_telegram
+    _live_tape = LiveTape(
+        session_factory=_SessionFactory,
+        settings_fn=get_settings,
+        kite_fn=lambda: get_session_manager().get_kite(),
+        notify_fn=lambda text: _tape_telegram(get_settings(), text),
+    )
+    set_tape(_live_tape)
+
     def _fan_out_ticks(ticks: list[dict]) -> None:
         _trailing_manager.on_ticks(ticks)
         _orderflow.on_ticks(ticks)
         _tick_trigger.on_ticks(ticks)
+        _live_tape.on_ticks(ticks)
 
     _watcher = OrderWatcher(
         on_entry_filled=_on_entry_filled,
@@ -1200,6 +1215,7 @@ async def lifespan(app: FastAPI):
     def _watcher_restart(api_key: str, access_token: str) -> None:
         if _watcher is not None:
             _watcher.restart(api_key=api_key, access_token=access_token)
+            _live_tape.start_background()   # no-op once running
 
     def _watcher_subscribe_full(tokens: list[int]) -> None:
         if _watcher is not None:
@@ -1228,6 +1244,14 @@ async def lifespan(app: FastAPI):
     _tick_trigger.set_wake_fn(_wake_job)
     if _watcher is not None:
         _tick_trigger.set_subscribe_fn(_watcher.subscribe)
+
+        def _tape_subscribe(tokens: list[int]) -> None:
+            # Pinned: a closing trade on the same contract must not unsubscribe
+            # it. FULL mode for the spread on the tiles (a dozen tokens).
+            _watcher.pin(tokens)
+            _watcher.subscribe_full(tokens)
+
+        _live_tape.set_subscribe_fn(_tape_subscribe)
     daily_session_check(now=datetime.now(IST))
     # Start watcher immediately if a valid token is already stored, so fill
     # events are not missed after a container restart (the watcher is also
@@ -1243,6 +1267,9 @@ async def lifespan(app: FastAPI):
                 )
                 log.info("OrderWatcher started at startup with stored token")
                 _restore_trailing_sl()
+                # Subscribe the tape now (and re-resolve every few minutes) so
+                # ticks, sparklines and price alerts run with no page open.
+                _live_tape.start_background()
         except Exception as _exc:
             log.warning("Could not start OrderWatcher at startup: %s", _exc)
     # Run instrument refresh in a background thread so the server starts
@@ -2227,6 +2254,9 @@ async def kite_callback(status: str = "unknown", request_token: str = "") -> Res
     settings = get_settings()
     if _watcher is not None:
         _watcher.restart(api_key=settings.KITE_API_KEY, access_token=access_token)
+        from app.live_tape import get_tape
+        if (tape := get_tape()) is not None:
+            tape.start_background()
     # Validate the fresh token immediately so SESSION_INVALID is cleared and
     # checked_at reflects the actual login time, not the stale startup check.
     daily_session_check()
@@ -2309,6 +2339,7 @@ _SW_JS = (
     "self.clients.claim()});"
     "self.addEventListener('fetch',e=>{"
     "if(e.request.method!=='GET')return;"
+    "if((e.request.headers.get('accept')||'').indexOf('text/event-stream')>=0)return;"
     "e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)))});"
 )
 
@@ -5628,6 +5659,9 @@ async def control_page(
         + "<div id='day-spark' style='padding:0 18px 12px'></div>"
         + "</div>"
 
+        # live futures tape — app/tape_ui.py, streamed from /api/tape/stream
+        + _tape_ui.home_tape_card()
+
         # risk summary
         + "<div class='card'><div class='ct'>Today's Risk Summary</div>"
         + f"<div class='mr'><div class='ml'>Daily loss</div>"
@@ -5707,8 +5741,16 @@ async def control_page(
         "</div>"
     )
 
+    payoff_card = (
+        "<a class='card' href='/payoff' style='display:flex;align-items:center;gap:12px;"
+        "padding:14px 18px;text-decoration:none;color:var(--ink)'>"
+        "<div><b style='font-size:15px'>Payoff &amp; scenarios</b>"
+        "<div style='font-size:12px;color:var(--ink2);margin-top:2px'>Sensibull-style curves and "
+        "&plusmn;3% P&amp;L tables for every scrip&rsquo;s live book</div></div>"
+        "<span style='margin-left:auto;color:var(--accent);font-size:20px'>&rsaquo;</span></a>"
+    )
     markets_panel = (
-        "<section class='panel' id='markets'>" + adhoc_card + vol_card + "</section>"
+        "<section class='panel' id='markets'>" + payoff_card + adhoc_card + vol_card + "</section>"
     )
 
     # ── Settings panel — configuration, checked occasionally ─────────────────
@@ -5945,6 +5987,7 @@ async def control_page(
 
     # ── More panel — everything rarely used, one hop away ────────────────────
     _more_links = [
+        ("/payoff", "Payoff", "Live payoff curves &amp; &plusmn;3% P&amp;L tables per scrip"),
         ("/orders", "Orders", "Placed trades, fills, live P&amp;L per order"),
         ("/gtts", "GTTs", "Live stop-loss / target OCO orders"),
         ("/history", "History", "Closed trades, performance, scorecard"),
@@ -5980,11 +6023,162 @@ async def control_page(
         + f"window.__snaps={json.dumps(snaps)};"
         + "</script>"
         + _CONTROL_LIVE_JS
+        + _tape_ui.TAPE_CLIENT_JS
+        + _tape_ui.PAYOFF_ENGINE_JS
+        + _tape_ui.HOME_TAPE_JS
         + _VOL_GRID_JS
         + _IV_ADHOC_JS
         + _SWIPE_JS
     )
     return Response(content=_shell("home", body, settings, live=True), media_type="text/html")
+
+
+# ── Live futures tape + payoff (app/live_tape.py, app/payoff.py, app/tape_ui.py) ──
+
+def _cookie_session_ok(request: Request) -> bool:
+    """_auth_guard's session-cookie check, for the SSE stream: that dependency
+    holds a DB session open for the life of the response, which for a stream
+    is minutes. This one opens and closes its own."""
+    settings = get_settings()
+    if not settings.DASHBOARD_PASSWORD:
+        return True
+    token = request.cookies.get("zb_session")
+    if not token or _SessionFactory is None:
+        return False
+    with _SessionFactory() as db:
+        return db.query(WebSession).filter(
+            WebSession.token == token,
+            WebSession.expires_at > datetime.now(timezone.utc),
+        ).first() is not None
+
+
+def _tape_or_503():
+    from app.live_tape import get_tape
+    tape = get_tape()
+    if tape is None:
+        raise HTTPException(status_code=503, detail="live tape not running")
+    return tape
+
+
+_TAPE_STREAM_MAX_S = 600   # client reconnects; also re-checks the session cookie
+
+
+@app.get("/api/tape/stream")
+async def tape_stream(request: Request) -> Response:
+    """SSE: one snapshot per second from the in-memory tick cache (no Kite REST)."""
+    if not _cookie_session_ok(request):
+        return Response(status_code=401)
+    from starlette.concurrency import run_in_threadpool
+    tape = _tape_or_503()
+    await run_in_threadpool(tape.refresh)
+
+    async def gen():
+        yield "retry: 3000\n\n"
+        yield "event: hist\ndata: " + json.dumps(tape.history()) + "\n\n"
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        n = 0
+        while loop.time() - start < _TAPE_STREAM_MAX_S:
+            if await request.is_disconnected():
+                break
+            yield "data: " + json.dumps(tape.snapshot()) + "\n\n"
+            n += 1
+            if n % 60 == 0:
+                await run_in_threadpool(tape.refresh)
+            await asyncio.sleep(1.0)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/tape/snapshot.json")
+def tape_snapshot(_: None = Depends(_auth_guard)) -> dict:
+    """Polling fallback for browsers where EventSource fails."""
+    tape = _tape_or_503()
+    tape.refresh()
+    return tape.snapshot()
+
+
+@app.get("/api/tape/meta.json")
+def tape_meta(
+    session: Session = Depends(get_db_session),
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> dict:
+    """Slow-moving tile context: contracts, hedge triggers, order flow, ATM IV, alerts."""
+    from app import live_tape
+    tape = _tape_or_503()
+    tape.refresh()
+    contracts = tape.contracts()
+    out: dict[str, Any] = {"contracts": contracts, "alerts": tape.alerts()}
+    for key, fn in (
+        ("hedge", lambda: live_tape.hedge_context(settings, contracts)),
+        ("orderflow", lambda: live_tape.orderflow_context(session, settings)),
+        ("iv", lambda: live_tape.atm_iv_context(session)),
+    ):
+        try:
+            out[key] = fn()
+        except Exception:
+            log.exception("[tape] meta %s failed", key)
+            out[key] = {}
+    return out
+
+
+@app.post("/api/tape/alerts")
+async def tape_alert_add(request: Request, _: None = Depends(_auth_guard)) -> dict:
+    tape = _tape_or_503()
+    try:
+        body = await request.json()
+        return tape.add_alert(str(body.get("scrip", "")), float(body.get("level")),
+                              str(body.get("note") or ""))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc) or "invalid alert")
+
+
+@app.post("/api/tape/alerts/{alert_id}/delete")
+def tape_alert_delete(alert_id: str, _: None = Depends(_auth_guard)) -> dict:
+    return {"removed": _tape_or_503().remove_alert(alert_id)}
+
+
+@app.get("/api/payoff/books.json")
+def payoff_books(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+    force: int = Query(default=0),
+) -> dict:
+    """Per-scrip option books (legs + IVs). Cached 15 s across tabs; one
+    kite.positions() + one throttled quote per refresh."""
+    from app import payoff
+    from app.live_tape import get_tape
+    paper = state.is_paper_mode(settings.DRY_RUN)
+    kite = None
+    try:
+        kite = get_session_manager().get_kite()
+    except Exception:
+        if not paper:
+            raise HTTPException(status_code=503, detail="no Kite session")
+    try:
+        return payoff.cached_books(kite, _SessionFactory, settings, paper=paper,
+                                   tape=get_tape(), force=bool(force))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("[payoff] build failed")
+        raise HTTPException(status_code=502, detail=f"positions unavailable: {exc}")
+
+
+@app.get("/payoff")
+async def payoff_page(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    from app import tape_ui
+    body = (tape_ui.payoff_page_body() + tape_ui.TAPE_CLIENT_JS
+            + tape_ui.PAYOFF_ENGINE_JS + tape_ui.PAYOFF_PAGE_JS)
+    return Response(content=_shell("markets", body, settings, wide=True, live=True),
+                    media_type="text/html")
 
 
 @app.get("/api/control/summary")

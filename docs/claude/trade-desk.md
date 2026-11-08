@@ -4,8 +4,8 @@ Single page, single request — all 4 tabs are rendered server-side in one respo
 
 | Tab | `#panel` id | Contents |
 |-----|------------|----------|
-| Home | `home` | Today P&L hero + sparkline, risk-guard meters, Open Positions (live greeks), Straddle Defense, Quick Trade panel |
-| Markets | `markets` | Ad-hoc IV Probe (any F&O underlying, on demand) + Volatility & Intelligence tile grid for tracked scrips |
+| Home | `home` | Today P&L hero + sparkline, **Live Futures tape**, risk-guard meters, Open Positions (live greeks), Straddle Defense, Quick Trade panel |
+| Markets | `markets` | Payoff link card, Ad-hoc IV Probe (any F&O underlying, on demand) + Volatility & Intelligence tile grid for tracked scrips |
 | Settings | `settings` | Today's Schedule, Mode switches, Risk Controls (partial booking/entry wings), Kite Session, Background Jobs, Risk Parameters drawer |
 | More | `more` | Link-tiles to the rarely-used pages: Orders, GTTs, History, Alerts, Agents, Desk |
 
@@ -49,3 +49,45 @@ Small multiples + detail-on-demand, replacing the old single chart with its scri
 ## Browser-pane testing quirk
 
 `swipe.scrollTo({behavior:'smooth'})` doesn't reliably animate in the Claude Browser pane's automated rendering context (direct `scrollLeft=` assignment always works; second+ smooth calls sometimes never progress). Harness quirk, not a Safari issue — the instant-feedback design sidesteps it.
+
+## Live futures tape (`app/live_tape.py`, Home tab) and `/payoff` (`app/payoff.py`)
+
+Shipped 2026-11-07. All markup/CSS/JS lives in `app/tape_ui.py` (main.py only wires it).
+
+**Tape.** A seventh tick consumer (`_fan_out_ticks`, last — after the wake) caches the latest
+quote for each of NATURALGAS, CRUDEOILM, GOLDM, SILVERM, NIFTY, BANKNIFTY: the future the nearest
+options settle into (`strikes.pricing_future`, rule 15), the next month (roll basis) and, for the
+two indices, the spot index. `/api/tape/stream` is SSE — one JSON snapshot per second from memory,
+zero Kite REST. The only REST is a one-off `kite.quote()` seed for tokens that never ticked
+(restart after hours), at most every 5 min. `/api/tape/snapshot.json` is the polling fallback.
+- Tokens are **pinned** on the watcher (`OrderWatcher.pin`) and FULL mode (for the spread).
+  `unsubscribe()` skips pinned tokens — before this, closing an NG futures trade unsubscribed the
+  same contract that the hedges' tick_trigger was watching. `subscribe()` now re-asserts FULL mode
+  for depth tokens (a plain re-subscribe drops a token back to quote mode server-side).
+- The SSE route checks the session cookie itself (`_cookie_session_ok`) rather than `_auth_guard`:
+  a yield dependency would hold a DB session open for the stream's life. Streams end after 10 min;
+  EventSource reconnects (and re-auths). The service worker skips `text/event-stream` requests.
+- `start_background()` (startup with a stored token, `/kite/callback`, auto-login restart) re-resolves
+  contracts every 5 min so ticks, history and alerts run with no page open.
+- Tile status: green dot = tick < 10 s old inside hours; amber "no tick Ns" = inside hours but silent
+  (the dangerous case — a frozen price looks like a live one); grey = closed / seeded.
+- `/api/tape/meta.json` (30 s): contracts, hedge context (F-move anchor ± trigger from the engine's own
+  state file — dropped if `fut_symbol` is another month), DOUBLE-HEDGING flag, order-flow buy−sell
+  (today + 15 min, from `OrderFlowBar`), ATM IV (`AgentRun.atm_iv` ≤ 3 days, else the book's), alerts.
+- **Price alerts**: one-shot, `data/price_alerts.json` (not state_overrides — not an .env override).
+  Direction is fixed at creation from the current price; crossing fires one Telegram from a worker
+  thread (never on the WebSocket thread) and disarms.
+
+**Payoff.** `build_books` reads `kite.positions()["net"]` in live mode — not the Position table, which
+misses hedge-ladder legs, futures hedges and manual trades — grouped by `_matches_underlying`.
+P&L uses Kite's identity `pnl = (sell_value − buy_value) + qty·multiplier·price`, so today's realised
+on closed legs sits in the constant. Paper mode uses dry-run Position rows (open legs only).
+- Black-76 on each leg's own forward: MCX → that option's settlement future (a DEC leg in a NOV book is
+  priced off DECFUT, scaled with the axis); NFO → spot axis with F = S·e^{(r−q)t} (= BSM). IVs solved from
+  the **mid** (last print when one side is empty); legs that don't solve use the nearest-ATM IV (flagged).
+  Verified 2026-11-07 against live books: model P&L at S0 equals Kite's `pnl` to the rupee.
+- "At expiry" = nearest expiry in the book; later legs keep time value (Sensibull convention).
+- `PAYOFF_ENGINE_JS` is a port of payoff.py so sliders (target date, IV shift, ±3/6/10 % range) and the
+  per-second live reprice need no server round-trip. JS vs Python agree to < ₹0.15 (erf approximation).
+  Keep them in step; tests pin the Python side.
+- Books cache 15 s server-side (Home tiles + /payoff share it); clients poll every 60 s.
