@@ -2711,6 +2711,7 @@ _CSS = (
     ".vm-con{color:var(--gain);background:var(--gain-soft)}"
     ".vm-std{color:var(--ink2);background:var(--line-soft)}"
     ".vgt-c{position:relative;margin-top:6px}"
+    ".vgt-c canvas{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}"
     ".vgt-c canvas{display:block;width:100%;height:62px}"
     ".vgt.on .vgt-c canvas{height:280px}"
     "@media (max-width:640px){.vgt.on .vgt-c canvas{height:230px}}"
@@ -3164,7 +3165,16 @@ return (h<10?'0':'')+h+':'+(m<10?'0':'')+m}
 /* One renderer, two densities: collapsed tiles drop the axes, grid and date
    labels entirely (at the ~150px a two-up phone grid allows, chrome would eat
    the line), expanded tiles get the full chart the old monitor drew. */
+/* draw() = full render + a snapshot of the result, so a drag-to-zoom selection
+   repaints only snapshot + highlight per frame instead of re-rendering the
+   whole series (and rewriting the stats DOM) on every pointermove. */
 function draw(t){
+drawCore(t);
+if(!t.expanded)return;
+if(!t.bg)t.bg=document.createElement('canvas');
+t.bg.width=t.cv.width;t.bg.height=t.cv.height;
+if(t.bg.width&&t.bg.height)t.bg.getContext('2d').drawImage(t.cv,0,0)}
+function drawCore(t){
 var all=(cache[t.c]&&cache[t.c].pts)||[];
 var canvas=t.cv,ctx=t.ctx,big=t.expanded;
 var dpr=window.devicePixelRatio||1;
@@ -3402,25 +3412,37 @@ t.tip.style.left=t.view.X(i)+'px';
 t.tip.style.top=t.view.Y(p.iv)+'px';
 t.tip.textContent=p.t.getDate()+' '+MO[p.t.getMonth()]+' '+fmtHM(p.t)+
 ' · '+p.iv.toFixed(1)+'%'}
+var bandRaf=null;
 function band(x0,x1){
-draw(t);
-var H=t.cv.clientHeight||240,lo=Math.min(x0,x1),hi=Math.max(x0,x1);
-var c=t.ctx;
+/* one paint per frame, from the snapshot — never a full redraw mid-drag */
+if(bandRaf)return;
+bandRaf=requestAnimationFrame(function(){bandRaf=null;
+if(!t.drag||!t.bg)return;
+var c=t.ctx,W=t.cv.clientWidth,H=t.cv.clientHeight||240,lo=Math.min(t.drag.x0,t.drag.x1),hi=Math.max(t.drag.x0,t.drag.x1);
+c.save();c.setTransform(1,0,0,1,0,0);c.clearRect(0,0,t.cv.width,t.cv.height);c.drawImage(t.bg,0,0);c.restore();
 c.fillStyle=tok('--accent');c.globalAlpha=.14;c.fillRect(lo,0,hi-lo,H);c.globalAlpha=1;
 c.strokeStyle=tok('--accent');c.lineWidth=1;c.setLineDash([4,3]);
 c.beginPath();c.moveTo(lo,0);c.lineTo(lo,H);c.moveTo(hi,0);c.lineTo(hi,H);c.stroke();
-c.setLineDash([])}
+c.setLineDash([]);
+/* live label: the window you're about to zoom into */
+if(t.view.pts.length){var a=t.view.pts[nearest(lo)].t,b=t.view.pts[nearest(hi)].t,
+lab=a.getDate()+' '+MO[a.getMonth()]+' '+fmtHM(a)+' → '+b.getDate()+' '+MO[b.getMonth()]+' '+fmtHM(b);
+c.font='600 11px -apple-system,sans-serif';var tw=c.measureText(lab).width+12,lx=Math.min(Math.max((lo+hi)/2-tw/2,2),W-tw-2);
+c.fillStyle=tok('--surface');c.globalAlpha=.92;c.fillRect(lx,4,tw,18);c.globalAlpha=1;
+c.fillStyle=tok('--accent');c.textAlign='left';c.textBaseline='middle';c.fillText(lab,lx+6,13)}})}
 t.cv.addEventListener('pointerdown',function(ev){
 if(!t.expanded)return;
 var r=t.cv.getBoundingClientRect();
-t.drag={x0:ev.clientX-r.left,x1:ev.clientX-r.left,moved:false};
+t.drag={x0:ev.clientX-r.left,x1:ev.clientX-r.left,y0:ev.clientY,moved:false};
 try{t.cv.setPointerCapture(ev.pointerId)}catch(e){}});
 t.cv.addEventListener('pointermove',function(ev){
 if(!t.expanded)return;
 var r=t.cv.getBoundingClientRect(),mx=ev.clientX-r.left;
 if(t.drag){
 t.drag.x1=mx;
-if(Math.abs(t.drag.x1-t.drag.x0)>ZOOM_MIN_PX){
+var dx=Math.abs(t.drag.x1-t.drag.x0),dy=Math.abs(ev.clientY-t.drag.y0);
+/* only a clearly sideways drag selects; a mostly-vertical one is a scroll */
+if(t.drag.moved||(dx>ZOOM_MIN_PX&&dx>1.5*dy)){
 t.drag.moved=true;t.tip.style.display='none';band(t.drag.x0,t.drag.x1);return}}
 showTip(mx)});
 function endDrag(){
@@ -3431,7 +3453,10 @@ if(i1-i0>=2){var base=t.zoom?t.zoom.i0:0;t.zoom={i0:base+i0,i1:base+i1}}}
 t.drag=null;draw(t);syncReset()}
 t.cv.addEventListener('dblclick',function(){if(t.expanded&&t.zoom)resetZoom(t)});
 t.cv.addEventListener('pointerup',endDrag);
-t.cv.addEventListener('pointercancel',endDrag);
+/* pointercancel = the browser took the gesture (scroll, system swipe): drop the
+   half-made selection instead of zooming into it */
+t.cv.addEventListener('pointercancel',function(){var had=t.drag&&t.drag.moved;t.drag=null;
+t.tip.style.display='none';if(had)draw(t)});
 t.cv.addEventListener('pointerleave',function(){if(!t.drag)t.tip.style.display='none'});
 /* Collapsed: the whole tile expands. Expanded: only the header collapses, so
    dragging the chart or reaching for Approve can't fold the tile away. */
