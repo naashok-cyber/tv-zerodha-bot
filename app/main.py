@@ -3373,10 +3373,11 @@ if(t.expanded===on)return;
 t.expanded=on;t.zoom=null;
 t.el.classList.toggle('on',on);
 t.el.setAttribute('aria-expanded',on?'true':'false');
-/* pan-y while expanded: a vertical swipe still scrolls the page past six
-   stacked charts, a horizontal drag goes to drag-to-zoom. Collapsed tiles
+/* touch-action:none while expanded — the chart owns the whole gesture and
+   decides itself (see bind(): direction lock). pan-y let iOS claim any drag
+   that drifted vertically and cancel the selection half-way. Collapsed tiles
    leave touch alone so a horizontal swipe still moves the tab carousel. */
-t.cv.style.touchAction=on?'pan-y':'';
+t.cv.style.touchAction=on?'none':'';
 t.tip.style.display='none'}
 function setOpen(scrip,on){
 tiles.forEach(function(t){if(t.c===scrip)setExpanded(t,on)});
@@ -3397,7 +3398,14 @@ b.style.display=tiles.some(function(t){return t.zoom})?'inline-flex':'none'}
 function resetZoom(t){t.zoom=null;draw(t);syncReset()}
 
 /* ── per-tile pointer handling (tooltip + drag-to-zoom, expanded only) ──── */
-var ZOOM_MIN_PX=10;
+var ZOOM_MIN_PX=10,LOCK_PX=8;
+/* momentum after a scroll-mode touch, so the page doesn't stop dead */
+var glideRaf=null;
+function stopGlide(){if(glideRaf){cancelAnimationFrame(glideRaf);glideRaf=null}}
+function glide(v){stopGlide();var last=null;
+function step(ts){if(last!==null){var dt=ts-last;window.scrollBy(0,v*dt);v*=Math.pow(.995,dt)}
+last=ts;if(Math.abs(v)>.02)glideRaf=requestAnimationFrame(step);else glideRaf=null}
+if(Math.abs(v)>.05)glideRaf=requestAnimationFrame(step)}
 function bind(t){
 function nearest(mx){
 var best=0,bd=Infinity;
@@ -3433,19 +3441,30 @@ c.fillStyle=tok('--accent');c.textAlign='left';c.textBaseline='middle';c.fillTex
 t.cv.addEventListener('pointerdown',function(ev){
 if(!t.expanded)return;
 var r=t.cv.getBoundingClientRect();
-t.drag={x0:ev.clientX-r.left,x1:ev.clientX-r.left,y0:ev.clientY,moved:false};
+stopGlide();
+t.drag={x0:ev.clientX-r.left,x1:ev.clientX-r.left,y0:ev.clientY,lastY:ev.clientY,lastT:ev.timeStamp||Date.now(),
+v:0,mode:null,moved:false,touch:ev.pointerType!=='mouse'};
 try{t.cv.setPointerCapture(ev.pointerId)}catch(e){}});
 t.cv.addEventListener('pointermove',function(ev){
 if(!t.expanded)return;
 var r=t.cv.getBoundingClientRect(),mx=ev.clientX-r.left;
 if(t.drag){
-t.drag.x1=mx;
-var dx=Math.abs(t.drag.x1-t.drag.x0),dy=Math.abs(ev.clientY-t.drag.y0);
-/* only a clearly sideways drag selects; a mostly-vertical one is a scroll */
-if(t.drag.moved||(dx>ZOOM_MIN_PX&&dx>1.5*dy)){
-t.drag.moved=true;t.tip.style.display='none';band(t.drag.x0,t.drag.x1);return}}
+var d=t.drag;
+/* Direction lock: the first ~8 px decide select (sideways) or scroll
+   (vertical) for the rest of the touch, so a finger drifting off-axis
+   can't flip a half-made selection into a scroll or vice versa. */
+if(!d.mode){var dx=Math.abs(mx-d.x0),dy=Math.abs(ev.clientY-d.y0);
+if(Math.max(dx,dy)>=LOCK_PX)d.mode=dx>=dy?'select':'scroll'}
+if(d.mode==='select'){d.x1=mx;d.moved=Math.abs(d.x1-d.x0)>ZOOM_MIN_PX;
+t.tip.style.display='none';if(d.moved)band(d.x0,d.x1);return}
+if(d.mode==='scroll'){
+if(d.touch){var now=ev.timeStamp||Date.now(),dyp=d.lastY-ev.clientY,dt=Math.max(1,now-d.lastT);
+window.scrollBy(0,dyp);d.v=.8*(dyp/dt)+.2*d.v;d.lastY=ev.clientY;d.lastT=now}
+t.tip.style.display='none';return}
+return}
 showTip(mx)});
 function endDrag(){
+if(t.drag&&t.drag.mode==='scroll'){var v=t.drag.v;t.drag=null;glide(v);return}
 if(t.drag&&t.drag.moved&&t.view.pts.length>3){
 var i0=nearest(Math.min(t.drag.x0,t.drag.x1));
 var i1=nearest(Math.max(t.drag.x0,t.drag.x1));
