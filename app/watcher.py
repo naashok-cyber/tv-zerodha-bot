@@ -26,6 +26,10 @@ class GttFilledEvent:
     data: dict = field(default_factory=dict)
 
 
+# Kite order tags whose fills are handled by their own placer (app/fair_exec.py).
+IGNORED_TAGS: frozenset[str] = frozenset({"fairexec"})
+
+
 class OrderWatcher:
     """Wraps KiteTicker to watch for order postbacks and tick data.
 
@@ -234,6 +238,13 @@ class OrderWatcher:
         log.info("Order update: id=%s status=%s", order_id, status)
 
         if status != "COMPLETE":
+            return
+
+        # Orders the bot places outside the entry→GTT flow carry a tag. Without
+        # this, a fill on a symbol the bot also holds would be booked as that
+        # position's GTT exit (ClosedTrade + straddle paired-leg squareoff).
+        if str(data.get("tag") or "") in IGNORED_TAGS:
+            log.info("Order update: id=%s tag=%s — not a GTT exit, ignored", order_id, data.get("tag"))
             return
 
         with self._lock:

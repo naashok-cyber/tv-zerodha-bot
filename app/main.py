@@ -1194,6 +1194,15 @@ async def lifespan(app: FastAPI):
     )
     set_tape(_live_tape)
 
+    # Fair-price order placement for /payoff (user-initiated; live gated by FAIR_EXEC_LIVE_ENABLED).
+    from app.fair_exec import FairExecutor, set_executor
+    set_executor(FairExecutor(
+        session_factory=_SessionFactory,
+        settings_fn=get_settings,
+        kite_fn=lambda: get_session_manager().get_kite(),
+        notify_fn=lambda text: _tape_telegram(get_settings(), text),
+    ))
+
     def _fan_out_ticks(ticks: list[dict]) -> None:
         _trailing_manager.on_ticks(ticks)
         _orderflow.on_ticks(ticks)
@@ -6216,6 +6225,49 @@ async def payoff_margin(request: Request, _: None = Depends(_auth_guard)) -> dic
         raise HTTPException(status_code=502, detail=f"margin unavailable: {exc}")
 
 
+def _fair_exec_or_503():
+    from app.fair_exec import get_executor
+    ex = get_executor()
+    if ex is None:
+        raise HTTPException(status_code=503, detail="fair executor not running")
+    return ex
+
+
+@app.post("/api/fair/preview")
+async def fair_preview(request: Request, _: None = Depends(_auth_guard)) -> dict:
+    """Fair / start / floor per leg + gates + a one-time token. Places nothing."""
+    from starlette.concurrency import run_in_threadpool
+    body = await request.json()
+    ex = _fair_exec_or_503()
+    try:
+        return await run_in_threadpool(ex.preview, list(body.get("legs") or []))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc) or "bad basket")
+    except Exception as exc:
+        log.exception("[fair_exec] preview failed")
+        raise HTTPException(status_code=502, detail=f"preview failed: {exc}")
+
+
+@app.post("/api/fair/execute")
+async def fair_execute(request: Request, _: None = Depends(_auth_guard)) -> dict:
+    """Second tap: starts the fair-price worker for a previewed basket."""
+    body = await request.json()
+    try:
+        return _fair_exec_or_503().start(str(body.get("token") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.get("/api/fair/jobs.json")
+def fair_jobs(_: None = Depends(_auth_guard)) -> dict:
+    return {"jobs": _fair_exec_or_503().jobs()}
+
+
+@app.post("/api/fair/jobs/{job_id}/cancel")
+def fair_job_cancel(job_id: str, _: None = Depends(_auth_guard)) -> dict:
+    return {"cancelled": _fair_exec_or_503().cancel(job_id)}
+
+
 @app.post("/api/events")
 async def market_event_add(request: Request, _: None = Depends(_auth_guard)) -> dict:
     from app import market_events
@@ -6239,7 +6291,7 @@ async def payoff_page(
     settings: Settings = Depends(get_current_settings),
 ) -> Response:
     from app import tape_ui
-    body = (tape_ui.payoff_page_body() + tape_ui.TAPE_CLIENT_JS
+    body = (tape_ui.payoff_page_body(settings.FAIR_BAND_PCT) + tape_ui.TAPE_CLIENT_JS
             + tape_ui.PAYOFF_ENGINE_JS + tape_ui.PAYOFF_PAGE_JS)
     return Response(content=_shell("markets", body, settings, wide=True, live=True),
                     media_type="text/html")

@@ -57,6 +57,8 @@ app/
   live_tape.py       — Tick cache for the 6 scrips' futures (SSE to /control Home) + Telegram price alerts
   payoff.py          — Per-scrip books from kite.positions(), Black-76 payoff/greeks (/payoff)
   tape_ui.py         — Markup/CSS/JS for the tape tiles and /payoff (incl. JS port of payoff.py)
+  market_events.py   — EIA weekly releases (US-DST aware), NG 18:00 window, one-off events (data/market_events.json)
+  fair_exec.py       — "Place at fair": smile-fair LIMIT orders stepping to fair ±5%, cancel on timeout (live gate env-only)
   scheduled_straddle.py — Automated short straddles (CRUDEOILM + NATURALGAS)
   straddle_defense.py — 1-min short-straddle monitor: IV alerts + wing hedging
   webauthn_routes.py — Dashboard login (password → session cookie)
@@ -101,6 +103,7 @@ POST /webhook → AlertPayload validation → IP + HMAC check → idempotency de
 12. **Runtime overrides** live in `data/state_overrides.json` via `app/state.py` getters — check there first when behavior contradicts `.env`. Orange dot on /control = override active.
 13. **Hedge thresholds resolve per tick** via `app/hedge_tunables.py` (`/control` override → `.env` → clamped on read). Resolve once per tick with `all_effective()` and thread it through — never at scheduler-registration time, never twice in one decision.
 14. **NG and CRUDEOILM each have two hedge engines** (band + F-move) with **separate state files, cooldowns and daily counters**. Enabling both on one underlying hedges the same book twice — allowed on purpose, flagged with a `DOUBLE-HEDGING` pill on /control and in the toggle's Telegram. NG's F-move floor `NG_FMOVE_HEDGE_MIN_DELTA_UNITS=625` is one ATM lot; below it a single 1250-mmBtu lot overshoots and flips δ's sign.
+16. **Orders outside the entry→GTT flow must carry a watcher-ignored Kite tag** (`watcher.IGNORED_TAGS`, e.g. `fairexec`). The watcher books every untagged, unwatched COMPLETE order as a GTT exit of any open bot Position on that symbol — ClosedTrade + straddle paired-leg squareoff. `FAIR_EXEC_LIVE_ENABLED` is env-only, like rule 10.
 15. **F for δ comes from the future the options settle into**, never the nearest one — MCX options expire days before their contract, and the inter-month basis (439 pts / 4.5% on crude) makes a flat book read tens of units short. Use `expiry_resolver.resolve_underlying_future` / `resolve_future_for_legs`. Anything storing an F anchor or price window must also store `fut_symbol` and re-anchor when it rolls.
 
 ## Debugging quick map

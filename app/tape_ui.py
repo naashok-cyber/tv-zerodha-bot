@@ -536,7 +536,7 @@ var rz;window.addEventListener('resize',function(){clearTimeout(rz);rz=setTimeou
 """
 
 
-def payoff_page_body() -> str:
+def payoff_page_body(band_pct: float = 5.0) -> str:
     chips = "".join(
         f"<a class='pf-chip' href='#pf-{s}' data-s='{s}'><b>{escape(LABELS.get(s, s))}</b>"
         f"<span data-r='px'>&mdash;</span><span data-r='pl'></span></a>"
@@ -551,11 +551,14 @@ def payoff_page_body() -> str:
     )
     return (
         TAPE_CSS
+        + f"<span id='pf-cfg' data-band='{band_pct:g}' hidden></span>"
         + "<div class='pf-top'><h1>Payoff</h1><span class='pill pm' id='pf-mode'>&hellip;</span>"
         "<span class='sp'><span id='pf-at'></span><span id='pf-conn'></span>"
         "<button class='btn bn' id='pf-ref' type='button' style='font-size:12px;padding:6px 12px'>Refresh positions</button>"
         "</span></div>"
         "<div id='pf-err'></div>"
+        "<div class='card' id='pf-jobs' hidden><div class='ct'>Fair-price orders</div>"
+        "<div class='pf-pad' style='padding-top:6px' data-r='list'></div></div>"
         "<nav class='pf-nav' aria-label='Scrips'>" + chips + "</nav>"
         + cards
         + "<div class='card' id='pf-events'><div class='ct'>Market events &middot; next 72 h</div>"
@@ -687,6 +690,7 @@ function build(n){
     var cb=e.target.closest('input[data-close]');if(cb){toggleClose(n,cb.getAttribute('data-close'),cb.checked);return}
     var rb=e.target.closest('button[data-roll]');if(rb){rollIdea(n,rb.getAttribute('data-roll'));return}
     var tb=e.target.closest('button[data-tryroll]');if(tb){tryRoll(n);return}
+    var fb2=e.target.closest('button[data-legfair]');if(fb2){legFairs(n);return}
   });
   renderLegs(n);renderWi(n);
 }
@@ -869,10 +873,12 @@ function renderLegs(n){
        +"<td><input type='checkbox' data-close='"+esc(L.sym)+"'"+(closing[L.sym]?' checked':'')+" aria-label='Close "+esc(L.sym)+" in what-if'></td></tr>"}).join('')
    +"</tbody></table></div><div class='pf-pad'><div class='pf-note'>Sorted by the worst P&amp;L hit on a 1% move either way. * last print (no two-sided quote) · † ATM IV fallback. "
    +"Ticking “Close?” adds the closing trade to the what-if builder.</div>";
+  h+="<div style='margin-top:10px'><button class='btn bn' type='button' data-legfair='1' style='font-size:12px;padding:5px 10px'>Check fair values</button><div data-r='legfair' style='margin-top:8px'></div></div>";
   if(tl)h+="<div style='margin-top:10px'><b>"+esc(tl.L.sym)+"</b> is the tested short (|Δ| "+tl.d.toFixed(2)+"). <button class='btn bn' type='button' data-roll='"+esc(tl.L.sym)
     +"' style='font-size:12px;padding:5px 10px;margin-left:6px'>Roll ideas</button><div data-r='roll' style='margin-top:8px'></div></div>";
   h+="</div>";c.r.legs.innerHTML=h;c.r.roll=q(c.r.legs,'roll');
   if(c.r.roll&&prevRoll)c.r.roll.innerHTML=prevRoll;
+  c.r.legfair=q(c.r.legs,'legfair');if(c.r.legfair&&c.legFairHtml)c.r.legfair.innerHTML=c.legFairHtml;
 }
 
 // ── chain + what-if ──
@@ -945,17 +951,24 @@ function renderWi(n){
      +"<label>Type<select data-r='wtyp'>"+['CE','PE','FUT'].map(function(t){return"<option"+(t===typ?' selected':'')+">"+t+"</option>"}).join('')+"</select></label>"
      +"<label"+(typ==='FUT'?' hidden':'')+">Strike<select data-r='wk'>"+ch.strikes.map(function(row,i){var o=row[typ.toLowerCase()];if(!o)return'';
         return"<option value='"+i+"'"+(Math.abs(row.K-ch.F0)===Math.min.apply(null,ch.strikes.map(function(r){return Math.abs(r.K-ch.F0)}))?' selected':'')+">"
-          +row.K+" · ₹"+PF.num(o.mark,2)+(o.delta!=null?" · Δ"+Math.abs(o.delta).toFixed(2):'')+"</option>"}).join('')+"</select></label>"
+          +row.K+" · ₹"+PF.num(o.mark,2)+(o.fair?" · fair "+PF.num(o.fair,2):'')+(o.delta!=null?" · Δ"+Math.abs(o.delta).toFixed(2):'')+"</option>"}).join('')+"</select></label>"
      +"<label>Side<span class='pf-seg'><button type='button' data-wside='BUY'"+(c.st.side==='BUY'?" class='on'":"")+">Buy</button><button type='button' data-wside='SELL'"+(c.st.side==='SELL'?" class='on'":"")+">Sell</button></span></label>"
      +"<label>Lots<input type='number' min='1' step='1' value='1' data-r='wlots' inputmode='numeric'></label>"
      +"<button class='btn ba' type='submit'>Add</button></form>"
-     +"<div class='pf-note'>Lot = "+ch.lot+(b.exchange==='MCX'?' units (Kite qty in lots)':' units')+" · prices at chain time "+new Date(ch.at).toLocaleTimeString('en-IN')+". New trades enter at the model price (no spread).</div>";}
-  c.r.wi.innerHTML=list+form+"<div data-r='wcmp'></div>";
+     +"<div class='pf-fair' data-r='wfair'></div>"
+     +"<div class='pf-note'>Lot = "+ch.lot+(b.exchange==='MCX'?' units (Kite qty in lots)':' units')+" · prices at chain time "+new Date(ch.at).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata'})+". New trades enter at the model price (no spread).</div>";}
+  var place=c.st.wi.length?"<div style='margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap'>"
+     +"<button class='btn ba' type='button' data-r='wplace'>Place at fair…</button>"
+     +"<span class='pf-note' style='margin:0'>Sells start at fair and step down to fair −"+FAIR_BAND+"%; buys up to +"+FAIR_BAND+"%. Unfilled = cancelled, never chased.</span></div>"
+     +"<div data-r='wprev'></div>":"";
+  c.r.wi.innerHTML=list+form+"<div data-r='wcmp'></div>"+place;
   c.r.wcmp=q(c.r.wi,'wcmp');
+  var pb=q(c.r.wi,'wplace');if(pb)pb.addEventListener('click',function(){fairPreview(n)});
   c.r.wi.querySelectorAll('[data-wdel]').forEach(function(btn){btn.addEventListener('click',function(){c.st.wi.splice(+btn.getAttribute('data-wdel'),1);renderLegs(n);renderWi(n);render(n,true)})});
   var clr=c.r.wi.querySelector('[data-wclr]');if(clr)clr.addEventListener('click',function(){c.st.wi=[];renderLegs(n);renderWi(n);render(n,true)});
   if(!ch)return;
   var f=q(c.r.wi,'wform');
+  var wk=q(f,'wk');if(wk)wk.addEventListener('change',function(){fairPanel(n)});fairPanel(n);
   q(f,'wexp').addEventListener('change',function(e){loadChain(n,e.target.value)});
   q(f,'wtyp').addEventListener('change',function(e){c.st.typ=e.target.value;renderWi(n);render(n,true)});
   f.querySelectorAll('[data-wside]').forEach(function(btn){btn.addEventListener('click',function(){c.st.side=btn.getAttribute('data-wside');
@@ -965,6 +978,93 @@ function renderWi(n){
     if(!L){c.r.wcmp.innerHTML="<div class='pf-warn' style='margin:8px 0 0'>No live price for that contract yet.</div>";return}c.st.wi.push(L);renderWi(n);render(n,true)});
   if(c.st.wi.length)render(n,true);
 }
+// ── fair value: check + place ──
+var FAIR_BAND=+((document.getElementById('pf-cfg')||{dataset:{}}).dataset.band)||5;
+function fairHtml(o,lotU){
+  if(!o)return'';var f=o.fair,b=FAIR_BAND/100,h="<div class='lt-kv' style='margin-top:10px'>";
+  h+="<span>Bid · Ask · Mid</span><span>"+(o.bid?'₹'+PF.num(o.bid,2):'—')+" · "+(o.ask?'₹'+PF.num(o.ask,2):'—')+" · "+(o.mark?'₹'+PF.num(o.mark,2):'—')+"</span>";
+  if(!f)return h+"<span>Fair</span><span class='lt-w'>not available — too few well-quoted neighbouring strikes</span></div>";
+  h+="<span>Fair (smile)</span><span><b>₹"+PF.num(f,2)+"</b> · IV "+(o.fair_iv*100).toFixed(1)+"% from "+o.fair_pts+" strikes"+(o.fair_pts<3?" <span class='lt-w'>(rough)</span>":"")+"</span>";
+  h+="<span>Sell floor / buy cap</span><span>₹"+PF.num(f*(1-b),2)+" / ₹"+PF.num(f*(1+b),2)+"</span>";
+  if(o.bid){var g=f-o.bid,pc=g/f*100;h+="<span>Selling at the bid</span><span class='"+(o.bid<f*(1-b)?'lt-l':g>0?'lt-w':'lt-g')+"'>"
+    +(g>0?PF.inr(g*lotU)+'/lot below fair ('+pc.toFixed(1)+'%)':PF.inr(-g*lotU)+'/lot above fair')+"</span>"}
+  if(o.ask){var g2=o.ask-f,pc2=g2/f*100;h+="<span>Buying at the ask</span><span class='"+(o.ask>f*(1+b)?'lt-l':g2>0?'lt-w':'lt-g')+"'>"
+    +(g2>0?PF.inr(g2*lotU)+'/lot over fair ('+pc2.toFixed(1)+'%)':PF.inr(-g2*lotU)+'/lot under fair')+"</span>"}
+  return h+"</div>";
+}
+function fairPanel(n){
+  var c=cards[n],ch=c.chain,el=c.r.wi&&q(c.r.wi,'wfair'),f=c.r.wi&&q(c.r.wi,'wform');if(!ch||!el||!f)return;
+  var typ=c.st.typ||'CE';if(typ==='FUT'){el.innerHTML='';return}
+  var row=ch.strikes[+q(f,'wk').value];el.innerHTML=fairHtml(row&&row[typ.toLowerCase()],ch.lot);
+}
+function legFairs(n){
+  var c=cards[n],b=c.b,el=c.r.legfair;if(!el)return;el.innerHTML="<div class='pf-note'>Loading chains…</div>";
+  var exps={};b.legs.forEach(function(L){if(L.kind!=='FUT'&&L.expiry)exps[L.expiry]=1});
+  var out={};
+  Promise.all(Object.keys(exps).map(function(e){return fetch('/api/payoff/chain.json?scrip='+n+'&expiry='+e,{credentials:'same-origin'})
+    .then(function(r){return r.json().then(function(j){if(!r.ok)throw j.detail||'chain failed';return j})})
+    .then(function(ch){ch.strikes.forEach(function(row){['ce','pe'].forEach(function(t){if(row[t])out[row[t].sym]=row[t]})})})}))
+   .then(function(){
+     var h="<div class='pf-tw'><table class='pf-tbl'><thead><tr><th>Leg</th><th>Bid</th><th>Ask</th><th>Fair</th><th>To close now</th></tr></thead><tbody>";
+     b.legs.forEach(function(L){if(L.kind==='FUT')return;var o=out[L.sym];
+       if(!o){h+="<tr><td>"+esc(L.sym)+"</td><td colspan='4' class='lt-n'>outside the ±10-strike chain</td></tr>";return}
+       var closeTxt='—';
+       if(o.fair){if(L.units<0&&o.ask){var d=(o.ask-o.fair)*Math.abs(L.units);closeTxt="buy at ask: "+(d>0?PF.inr(d)+' over fair':PF.inr(-d)+' under fair')}
+         else if(L.units>0&&o.bid){var d2=(o.fair-o.bid)*L.units;closeTxt="sell at bid: "+(d2>0?PF.inr(d2)+' under fair':PF.inr(-d2)+' over fair')}}
+       h+="<tr><td>"+esc(L.sym)+"</td><td>"+(o.bid?PF.num(o.bid,2):'—')+"</td><td>"+(o.ask?PF.num(o.ask,2):'—')+"</td><td><b>"+(o.fair?PF.num(o.fair,2):'—')+"</b>"
+         +(o.fair&&o.fair_pts<3?" <span class='lt-w'>rough</span>":"")+"</td><td>"+closeTxt+"</td></tr>"});
+     h+="</tbody></table></div><div class='pf-note'>Fair = Black-76 at the IV of the neighbouring strikes' smile (leave-one-out), latest F and DTE. To act on it, tick “Close?” and use Place at fair in the What-if builder.</div>";
+     c.legFairHtml=h;el.innerHTML=h})
+   .catch(function(m){el.innerHTML="<div class='pf-warn' style='margin:0'>"+esc(m)+"</div>"});
+}
+function fairPreview(n){
+  var c=cards[n],el=q(c.r.wi,'wprev');
+  if(c.st.wi.some(function(w){return w.kind==='FUT'})){el.innerHTML="<div class='pf-warn' style='margin:8px 0 0'>Futures legs aren't fair-priced — remove them first (options only).</div>";return}
+  var legs=c.st.wi.map(function(w){return w.closes?{sym:w.sym,side:w.side,qty:w.qty}:{sym:w.sym,side:w.side,lots:w.lots}});
+  el.innerHTML="<div class='pf-note'>Pricing at fair…</div>";
+  fetch('/api/fair/preview',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({legs:legs})})
+   .then(function(r){return r.json().then(function(j){if(!r.ok)throw j.detail||'preview failed';return j})})
+   .then(function(p){
+     var h="<div style='border:1px solid var(--line);border-radius:12px;margin-top:10px;padding:10px 12px'>"
+      +"<div style='display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px'><b>Fair-price order</b>"
+      +"<span class='pill "+(p.paper?'pa':'pg')+"'>"+(p.paper?'PAPER':'LIVE')+"</span>"+(p.paired?"<span class='pill pm'>paired — a one-sided fill is evened out at MARKET</span>":"")+"</div>"
+      +"<div class='pf-tw'><table class='pf-cmp'><tr><th>Leg</th><th>Bid · Ask</th><th>Fair</th><th>Starts</th><th>Floor / cap</th><th>₹ at fair</th></tr>"
+      +p.legs.map(function(L){return"<tr><td>"+L.side+" "+L.lots+"× "+esc(L.sym)+"</td><td>"+(L.bid?PF.num(L.bid,2):'—')+" · "+(L.ask?PF.num(L.ask,2):'—')+"</td><td><b>"
+        +(L.fair?PF.num(L.fair,2):'—')+"</b></td><td>"+(L.start!=null?PF.num(L.start,2):'—')+"</td><td>"+(L.bound!=null?PF.num(L.bound,2):'—')+"</td><td>"
+        +(L.value_at_fair!=null?PF.inr(L.value_at_fair):'—')+"</td></tr>"}).join('')+"</table></div>"
+      +"<div class='pf-note'>Re-priced every "+p.reprice_sec+" s from the latest smile, up to "+p.max_reprices+" times (≈"+(Math.round(p.reprice_sec*(p.max_reprices+1)/6)/10)+" min), never past ±"+p.band_pct+"% of fair; then any unfilled quantity is cancelled.</div>"
+      +(p.warnings.length?"<div class='pf-warn' style='margin:8px 0 0'>"+p.warnings.map(esc).join('<br>')+"</div>":"")
+      +(p.blocked.length?"<div class='pf-warn' style='margin:8px 0 0'><b>Can't place:</b> "+p.blocked.map(esc).join('; ')+"</div>":"")
+      +(p.token?"<div style='margin-top:10px'><button class='btn "+(p.paper?'bn':'br2')+"' type='button' data-r='wgo'>"+(p.paper?'Simulate (paper)':'Confirm &amp; place live orders')+"</button></div>":"")
+      +"</div>";
+     el.innerHTML=h;var go=q(el,'wgo');
+     if(go)go.addEventListener('click',function(){go.disabled=true;go.textContent='Starting…';
+       fetch('/api/fair/execute',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:p.token})})
+        .then(function(r){return r.json().then(function(j){if(!r.ok)throw j.detail||'failed';return j})})
+        .then(function(){el.innerHTML="<div class='pf-note'>Started — progress is in “Fair-price orders” at the top of the page.</div>";loadJobs(true)})
+        .catch(function(m){el.innerHTML="<div class='pf-warn' style='margin:8px 0 0'>"+esc(m)+"</div>"})});
+   })
+   .catch(function(m){el.innerHTML="<div class='pf-warn' style='margin:8px 0 0'>"+esc(m)+"</div>"});
+}
+var jobsEl=document.getElementById('pf-jobs'),jobsT=null;
+function loadJobs(soon){
+  clearTimeout(jobsT);if(!jobsEl)return;
+  fetch('/api/fair/jobs.json',{credentials:'same-origin'}).then(function(r){if(!r.ok)throw 0;return r.json()}).then(function(d){
+    var js=d.jobs||[],running=js.some(function(j){return j.status==='RUNNING'});
+    jobsEl.hidden=!js.length;
+    q(jobsEl,'list').innerHTML=js.slice(0,6).map(function(j){
+      var cl=j.status==='FILLED'?'pg':j.status==='RUNNING'?'pm':j.status==='PARTIAL'?'pa':'pr';
+      return"<div class='pf-ev' style='flex-wrap:wrap'><span class='pill "+cl+"'>"+(j.paper?'PAPER ':'')+j.status+"</span>"
+        +"<span>"+j.legs.map(function(L){return L.side+' '+esc(L.sym)+' '+L.filled+'/'+L.qty+(L.avg?' @ '+L.avg:'')+(L.price&&L.status==='OPEN'?' (working '+L.price+')':'')}).join(' · ')+"</span>"
+        +(j.status==='RUNNING'?"<button type='button' data-jcancel='"+j.id+"' aria-label='Cancel'>Cancel</button>":"")
+        +"<div class='pf-note' style='width:100%;margin:2px 0 0'>"+esc((j.log||[]).slice(-3).join(' · '))+"</div></div>"}).join('');
+    jobsT=setTimeout(loadJobs,(running||soon)?2000:30000);
+  }).catch(function(){jobsT=setTimeout(loadJobs,30000)});
+}
+if(jobsEl)jobsEl.addEventListener('click',function(e){var b=e.target.closest('[data-jcancel]');if(!b)return;
+  fetch('/api/fair/jobs/'+b.getAttribute('data-jcancel')+'/cancel',{method:'POST',credentials:'same-origin'}).then(function(){loadJobs(true)})});
+loadJobs(false);
+
 function renderWiCmp(n,S,tau,div,g,st){
   var c=cards[n],b=c.b,wb=wiBook(c,b);if(!c.r.wcmp||!wb)return;
   var wg=PF.greeks(wb,S,tau,div),ws=curveStats(c.cache.xs,c.cache.wye),d=dec(b),o=c.odds,wo=c.wodds;

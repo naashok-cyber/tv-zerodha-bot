@@ -720,6 +720,18 @@ class Settings(BaseSettings):
     # /orderflow. Default OFF; live-toggleable at /control.
     ORDERFLOW_ENABLED: bool = False
     ORDERFLOW_SYMBOLS: list[str] = ["NATURALGAS", "CRUDEOILM"]
+
+    # ── Fair-value order placement (/payoff what-if → "Place at fair") ───────
+    # Sells start at the smile-fair price and step down to fair × (1 − band);
+    # buys step up to fair × (1 + band). Unfilled quantity is cancelled, never
+    # chased; a one-sided straddle/strangle fill is bought back at MARKET.
+    # FAIR_EXEC_LIVE_ENABLED is env-only (like STRADDLE_DEFENSE_AUTO_EXECUTE):
+    # the page can preview and paper-simulate, but only .env arms real orders.
+    FAIR_EXEC_LIVE_ENABLED: bool = False
+    FAIR_BAND_PCT: float = 5.0
+    FAIR_EXEC_REPRICE_SEC: float = 12.0
+    FAIR_EXEC_MAX_REPRICES: int = 8          # ≤ Kite's ~25 modifications per order
+    FAIR_EXEC_MAX_LOTS: int = 10             # per leg
     ORDERFLOW_ALLOWED_SYMBOLS: list[str] = [   # menu shown in the /control picker
         "NATURALGAS", "CRUDEOILM", "GOLDM", "SILVERM", "NIFTY", "BANKNIFTY",
     ]

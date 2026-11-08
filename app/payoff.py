@@ -139,6 +139,67 @@ def _mark(q: dict) -> tuple[Optional[float], str]:
     return (ltp, "ltp") if ltp > 0 else (None, "none")
 
 
+def _bidask(q: dict) -> tuple[Optional[float], Optional[float]]:
+    depth = q.get("depth") or {}
+    buys, sells = depth.get("buy") or [], depth.get("sell") or []
+    bid = float(buys[0].get("price") or 0) if buys else 0.0
+    ask = float(sells[0].get("price") or 0) if sells else 0.0
+    return (bid or None), (ask or None)
+
+
+# ── smile-fair value ─────────────────────────────────────────────────────────
+#
+# An option's own IV always reprices it to exactly its own price, so "fair"
+# has to come from somewhere else: the *neighbouring* strikes. Each strike's
+# fair IV is a weighted quadratic in log-moneyness fitted to the nearest
+# well-quoted strikes, leaving the strike itself out. A strike whose bid sits
+# far under that is one you'd be giving the spread away on.
+
+_SMILE_MAX_SPREAD = 0.30      # (ask−bid)/mid above this → not a usable IV point
+_SMILE_NEIGHBOURS = 6
+
+
+def smile_points(rows: list[dict], F: float) -> list[tuple[float, float, float]]:
+    """(K, log-moneyness, iv) per strike from the OTM side's mid-IV (the
+    better-quoted side); the ITM side only when the OTM one is unusable."""
+    pts = []
+    for row in rows:
+        K = row["K"]
+        order = ("ce", "pe") if K >= F else ("pe", "ce")
+        for side in order:
+            o = row.get(side)
+            if not o or not o.get("mid_iv"):
+                continue
+            pts.append((K, math.log(K / F), float(o["mid_iv"])))
+            break
+    return pts
+
+
+def smile_iv(pts: list[tuple[float, float, float]], K: float, F: float) -> tuple[Optional[float], int]:
+    """Leave-one-out smile IV at strike K. Returns (iv, n_points_used)."""
+    k0 = math.log(K / F)
+    near = sorted((p for p in pts if p[0] != K), key=lambda p: abs(p[1] - k0))[:_SMILE_NEIGHBOURS]
+    n = len(near)
+    if n == 0:
+        return None, 0
+    if n == 1:
+        return near[0][2], 1
+    xs = [p[1] for p in near]
+    ys = [p[2] for p in near]
+    if n == 2 or max(xs) - min(xs) < 1e-9:
+        (x1, y1), (x2, y2) = (xs[0], ys[0]), (xs[1], ys[1])
+        iv = y1 if abs(x2 - x1) < 1e-12 else y1 + (y2 - y1) * (k0 - x1) / (x2 - x1)
+        return max(iv, _IV_LO), n
+    import numpy as np
+    w = [1.0 / (1.0 + 20.0 * abs(x - k0)) for x in xs]       # nearer strikes count more
+    deg = 2 if n >= 4 else 1
+    coef = np.polyfit(xs, ys, deg, w=w)
+    iv = float(np.polyval(coef, k0))
+    # Extrapolating a quadratic past the quoted wing can run away — clamp to the observed range ±25%.
+    iv = min(max(iv, min(ys) * 0.75), max(ys) * 1.25)
+    return max(iv, _IV_LO), n
+
+
 def _t_years(exch: str, name: str, expiry: Any, now: datetime) -> float:
     from app.commodity_agents.models import expiry_close_time
     hh, mm = expiry_close_time(exch, name)
@@ -425,17 +486,32 @@ def chain(kite: Any, session: Any, settings: Any, scrip: str, expiry: Optional[s
             o = by.get((K, typ))
             if o is None:
                 continue
-            mark, src = _mark(quotes.get(f"{exch}:{o.tradingsymbol}") or {})
+            qd = quotes.get(f"{exch}:{o.tradingsymbol}") or {}
+            mark, src = _mark(qd)
+            bid, ask = _bidask(qd)
             flag = "c" if typ == "CE" else "p"
             iv = implied_volatility_b76(mark, F0, K, r, t, flag) if mark and t > 0 else None
             if iv is not None and not (_IV_LO <= iv <= _IV_HI):
                 iv = None
+            tight = bool(bid and ask and ask >= bid and (ask - bid) / ((ask + bid) / 2) <= _SMILE_MAX_SPREAD)
             row[typ.lower()] = {
-                "sym": o.tradingsymbol, "mark": mark, "mark_src": src,
+                "sym": o.tradingsymbol, "mark": mark, "mark_src": src, "bid": bid, "ask": ask,
+                "tick": float(o.tick_size or 0.05),
                 "iv": float(iv) if iv else None,
+                "mid_iv": float(iv) if (iv and src == "mid" and tight) else None,
                 "delta": b76_delta(flag, F0, K, t, r, iv) if iv else None,
             }
         rows.append(row)
+    pts = smile_points(rows, F0)
+    for row in rows:
+        fiv, npts = smile_iv(pts, row["K"], F0)
+        for typ in ("ce", "pe"):
+            o = row.get(typ)
+            if not o:
+                continue
+            o["fair_iv"] = fiv
+            o["fair_pts"] = npts
+            o["fair"] = b76(typ[0], F0, row["K"], t, r, fiv) if fiv and t > 0 else None
     return {"scrip": scrip, "exchange": exch, "expiry": exp.isoformat(),
             "expiries": [e.isoformat() for e in exps], "t": t, "S": S, "F0": F0,
             "lot": lot, "axis": axis_key.split(":", 1)[1],

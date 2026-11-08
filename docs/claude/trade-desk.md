@@ -122,3 +122,23 @@ All read-only; nothing here places an order.
 - **Events** (`app/market_events.py`): EIA gas storage (Thu) and crude inventories (Wed) at 10:30 ET — so IST
   follows US DST — plus the NG 18:00 IST shock window, and one-off events added on /payoff
   (`data/market_events.json`). Shown on tiles (next 24 h) and in status lines.
+
+### Fair value & "Place at fair" (`app/fair_exec.py`, 2026-11-08)
+
+- **Smile-fair** (`payoff.smile_iv`): an option's own IV always reprices it to its own price, so fair comes
+  from the *neighbours* — a weighted quadratic in log-moneyness over the 6 nearest well-quoted strikes
+  (OTM side's mid-IV, spread ≤ 30 % of mid), **leaving the strike itself out**, clamped to the observed IV
+  range ±25 %. `chain.json` carries `bid/ask/fair/fair_iv/fair_pts` per option; < 3 points → shown as "rough".
+- **Check**: the What-if strike picker shows fair, with a panel for bid/ask/mid, sell floor / buy cap and
+  ₹/lot given away selling at the bid or buying at the ask. Legs & risk → "Check fair values" does the same
+  for open legs (cost to close at the touch vs fair).
+- **Place at fair**: preview (one-time token, 120 s) → confirm tap → worker thread. SELL starts at fair and
+  steps linearly to fair × (1 − `FAIR_BAND_PCT`/100) over `FAIR_EXEC_MAX_REPRICES` re-prices
+  `FAIR_EXEC_REPRICE_SEC` apart, re-reading the smile each time; BUY mirrors up to the cap. Ticks round
+  *inside* the band. Timeout → **cancel**, never MARKET. A *paired* basket (2 SELL legs, CE+PE, same lots and
+  expiry) that ends one-sided buys back the excess lots at MARKET — the only MARKET order.
+- Orders carry Kite tag `fairexec` (watcher ignores them — CLAUDE.md rule 16) and create no Position rows.
+- Gates: `FAIR_EXEC_LIVE_ENABLED` (env-only, default off) for live; paper mode simulates fills against the
+  live bid/ask; refused under emergency stop, invalid session, or closed market. Options only (no futures).
+- Jobs are in memory (lost on restart — a restart mid-job leaves any open LIMIT working at Kite; check the
+  order book). Telegram summary at the end of each job.
