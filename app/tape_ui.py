@@ -995,16 +995,18 @@ function fairHtml(o,lotU){
 function fairPanel(n){
   var c=cards[n],ch=c.chain,el=c.r.wi&&q(c.r.wi,'wfair'),f=c.r.wi&&q(c.r.wi,'wform');if(!ch||!el||!f)return;
   var typ=c.st.typ||'CE';if(typ==='FUT'){el.innerHTML='';return}
+  if(!ch.quotes_live){el.innerHTML="<div class='pf-warn' style='margin:10px 0 0'>No live bid/ask in this chain (market closed?) — fair value needs two-sided quotes. Option IVs above are from last trades.</div>";return}
   var row=ch.strikes[+q(f,'wk').value];el.innerHTML=fairHtml(row&&row[typ.toLowerCase()],ch.lot);
 }
 function legFairs(n){
   var c=cards[n],b=c.b,el=c.r.legfair;if(!el)return;el.innerHTML="<div class='pf-note'>Loading chains…</div>";
   var exps={};b.legs.forEach(function(L){if(L.kind!=='FUT'&&L.expiry)exps[L.expiry]=1});
-  var out={};
+  var out={},noLive=false;
   Promise.all(Object.keys(exps).map(function(e){return fetch('/api/payoff/chain.json?scrip='+n+'&expiry='+e,{credentials:'same-origin'})
     .then(function(r){return r.json().then(function(j){if(!r.ok)throw j.detail||'chain failed';return j})})
-    .then(function(ch){ch.strikes.forEach(function(row){['ce','pe'].forEach(function(t){if(row[t])out[row[t].sym]=row[t]})})})}))
+    .then(function(ch){if(!ch.quotes_live)noLive=true;ch.strikes.forEach(function(row){['ce','pe'].forEach(function(t){if(row[t])out[row[t].sym]=row[t]})})})}))
    .then(function(){
+     if(noLive){el.innerHTML="<div class='pf-warn' style='margin:0'>No live bid/ask (market closed?) — fair values need two-sided quotes.</div>";return}
      var h="<div class='pf-tw'><table class='pf-tbl'><thead><tr><th>Leg</th><th>Bid</th><th>Ask</th><th>Fair</th><th>To close now</th></tr></thead><tbody>";
      b.legs.forEach(function(L){if(L.kind==='FUT')return;var o=out[L.sym];
        if(!o){h+="<tr><td>"+esc(L.sym)+"</td><td colspan='4' class='lt-n'>outside the ±10-strike chain</td></tr>";return}

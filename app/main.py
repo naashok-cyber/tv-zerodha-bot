@@ -2712,8 +2712,8 @@ _CSS = (
     ".vm-std{color:var(--ink2);background:var(--line-soft)}"
     ".vgt-c{position:relative;margin-top:6px}"
     ".vgt-c canvas{display:block;width:100%;height:62px}"
-    ".vgt.on .vgt-c canvas{height:240px}"
-    "@media (max-width:640px){.vgt.on .vgt-c canvas{height:190px}}"
+    ".vgt.on .vgt-c canvas{height:280px}"
+    "@media (max-width:640px){.vgt.on .vgt-c canvas{height:230px}}"
     # Expanded-only block: stats, reasoning, actions.
     ".vgt-x{display:none}"
     ".vgt.on .vgt-x{display:block;margin-top:10px}"
@@ -3354,20 +3354,25 @@ fetchRecs(function(){tiles.forEach(applyRec)})})
 .catch(function(){flash('network error')})};
 
 /* ── expand / collapse ──────────────────────────────────────────────────── */
-function setOpen(scrip){
-tiles.forEach(function(t){
-var on=t.c===scrip;
+/* Every tile starts expanded (the full chart is the useful view); a header tap
+   collapses just that tile and is remembered in localStorage['vg-closed'].
+   Not an accordion any more — all six stack one below the other. */
+function closedSet(){try{return JSON.parse(localStorage.getItem('vg-closed')||'[]')}catch(e){return[]}}
+function setExpanded(t,on){
 if(t.expanded===on)return;
 t.expanded=on;t.zoom=null;
 t.el.classList.toggle('on',on);
 t.el.setAttribute('aria-expanded',on?'true':'false');
-/* touch-action:none only while expanded — otherwise a horizontal drag that
-   starts over a sparkline would be swallowed instead of swiping the tab
-   carousel. */
-t.cv.style.touchAction=on?'none':'';
-t.tip.style.display='none'});
-var b=$('vg-collapse');if(b)b.style.display=scrip?'inline-flex':'none';
-try{localStorage.setItem('vg-open',scrip||'')}catch(e){}
+/* pan-y while expanded: a vertical swipe still scrolls the page past six
+   stacked charts, a horizontal drag goes to drag-to-zoom. Collapsed tiles
+   leave touch alone so a horizontal swipe still moves the tab carousel. */
+t.cv.style.touchAction=on?'pan-y':'';
+t.tip.style.display='none'}
+function setOpen(scrip,on){
+tiles.forEach(function(t){if(t.c===scrip)setExpanded(t,on)});
+var cl=tiles.filter(function(t){return!t.expanded}).map(function(t){return t.c});
+try{localStorage.setItem('vg-closed',JSON.stringify(cl))}catch(e){}
+syncReset();
 /* Redraw synchronously, not via rAF: the .on class change is already applied
    to layout, so reading clientWidth/Height here yields the new box — while a
    rAF callback never fires at all if the page isn't compositing, which leaves
@@ -3375,6 +3380,11 @@ try{localStorage.setItem('vg-open',scrip||'')}catch(e){}
    Panel height changes too; the ResizeObserver in _SWIPE_JS repins the
    carousel off that. */
 tiles.forEach(function(t){draw(t)})}
+/* "Reset zoom" (and a double-tap on a chart) returns to the full range but
+   keeps the tile expanded. */
+function syncReset(){var b=$('vg-collapse');if(!b)return;
+b.style.display=tiles.some(function(t){return t.zoom})?'inline-flex':'none'}
+function resetZoom(t){t.zoom=null;draw(t);syncReset()}
 
 /* ── per-tile pointer handling (tooltip + drag-to-zoom, expanded only) ──── */
 var ZOOM_MIN_PX=10;
@@ -3418,7 +3428,8 @@ if(t.drag&&t.drag.moved&&t.view.pts.length>3){
 var i0=nearest(Math.min(t.drag.x0,t.drag.x1));
 var i1=nearest(Math.max(t.drag.x0,t.drag.x1));
 if(i1-i0>=2){var base=t.zoom?t.zoom.i0:0;t.zoom={i0:base+i0,i1:base+i1}}}
-t.drag=null;draw(t)}
+t.drag=null;draw(t);syncReset()}
+t.cv.addEventListener('dblclick',function(){if(t.expanded&&t.zoom)resetZoom(t)});
 t.cv.addEventListener('pointerup',endDrag);
 t.cv.addEventListener('pointercancel',endDrag);
 t.cv.addEventListener('pointerleave',function(){if(!t.drag)t.tip.style.display='none'});
@@ -3427,11 +3438,11 @@ t.cv.addEventListener('pointerleave',function(){if(!t.drag)t.tip.style.display='
 t.el.addEventListener('click',function(ev){
 if(ev.target.closest('button,a'))return;
 if(t.expanded&&!ev.target.closest('.vgt-h'))return;
-setOpen(t.expanded?'':t.c)});
+setOpen(t.c,!t.expanded)});
 t.el.addEventListener('keydown',function(ev){
 if(ev.key!=='Enter'&&ev.key!==' ')return;
 if(ev.target!==t.el)return;
-ev.preventDefault();setOpen(t.expanded?'':t.c)})}
+ev.preventDefault();setOpen(t.c,!t.expanded)})}
 
 /* ── wiring ─────────────────────────────────────────────────────────────── */
 Array.prototype.forEach.call(grid.querySelectorAll('.vgt'),function(el){
@@ -3453,10 +3464,10 @@ seg.querySelectorAll('button').forEach(function(x){x.classList.remove('on')});
 b.classList.add('on');
 rangeDays=parseInt(b.getAttribute('data-d'),10);
 try{localStorage.setItem('vm-range',String(rangeDays))}catch(e){}
-tiles.forEach(function(t){t.zoom=null});
+tiles.forEach(function(t){t.zoom=null});syncReset();
 load()})}
 var cb=$('vg-collapse');
-if(cb)cb.addEventListener('click',function(){setOpen('')});
+if(cb)cb.addEventListener('click',function(){tiles.forEach(function(t){t.zoom=null});tiles.forEach(draw);syncReset()});
 
 function load(){
 tiles.forEach(function(t){fetchSeries(t.c,function(){draw(t)})});
@@ -3468,8 +3479,9 @@ if(window.ResizeObserver)new ResizeObserver(redraw).observe(grid);
 if(window.matchMedia)
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',redraw);
 
-var wasOpen='';try{wasOpen=localStorage.getItem('vg-open')||''}catch(e){}
-if(wasOpen)setOpen(wasOpen);
+var closed=closedSet();
+tiles.forEach(function(t){setExpanded(t,closed.indexOf(t.c)<0)});
+tiles.forEach(draw);
 load();setInterval(load,300000);
 })();
 </script>
@@ -5626,7 +5638,7 @@ async def control_page(
         "</div>"
         "<div class='vgt-sum' data-r='sum'></div>"
         "<div class='cabtns' data-r='btns'></div>"
-        "<div class='vgt-hint'>Drag to zoom &middot; tap a point to inspect &middot; "
+        "<div class='vgt-hint'>Drag sideways to zoom &middot; double-tap or Reset zoom for the full range &middot; tap a point to inspect &middot; "
         "only trading-hours samples are plotted</div>"
         "</div></article>".format(c=c, n=_VOL_LABELS.get(c, c))
         for c in vol_scrips
@@ -5642,11 +5654,11 @@ async def control_page(
         "</span>"
         "<button id='vg-collapse' class='btn bn' type='button' "
         "style='display:none;font-size:.72em;padding:5px 10px;white-space:nowrap'>"
-        "&#8617; Collapse</button>"
+        "&#8634; Reset zoom</button>"
         "</div>"
         "<div class='vg-grid' id='vg-grid'>" + vol_tiles + "</div>"
         "<div class='vm-foot'>"
-        "<span>Tap a tile for the full chart, stats and the agent&rsquo;s call</span>"
+        "<span>Tap a scrip&rsquo;s header to fold or unfold its chart</span>"
         "<span class='vm-legend'>"
         "<span><i style='background:var(--loss-b)'></i>rising &mdash; hurts short vol</span>"
         "<span><i style='background:var(--gain-b)'></i>falling &mdash; theta wins</span>"
@@ -5828,6 +5840,12 @@ async def control_page(
 
         # background jobs
         + "<div class='card'><div class='ct'>Background Jobs</div>"
+        # read-only: the live gate is env-only (like STRADDLE_DEFENSE_AUTO_EXECUTE)
+        + f"<div class='mdr'><div class='mdl'>Fair-price orders&ensp;<span class='pill {'pg' if settings.FAIR_EXEC_LIVE_ENABLED else 'pr'}'>"
+        + ("LIVE" if settings.FAIR_EXEC_LIVE_ENABLED else "OFF") + "</span>"
+        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;/payoff &rarr; What-if &rarr; Place at fair &middot; sells fair &rarr; fair &minus;{settings.FAIR_BAND_PCT:g}%, "
+        + f"buys up to +{settings.FAIR_BAND_PCT:g}% &middot; {settings.FAIR_EXEC_MAX_REPRICES} re-prices / {settings.FAIR_EXEC_REPRICE_SEC:g}s, then cancel &middot; set in .env (FAIR_EXEC_LIVE_ENABLED)</span></div>"
+        + "<a href='/payoff' class='btn bn' style='text-decoration:none'>Open</a></div>"
         + f"<div class='mdr'><div class='mdl'>NG Delta Hedge&ensp;<span class='pill {hedge_pill}'>{hedge_label}</span>"
         + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 2 min (odd) &middot; {widen_txt} &middot; incl. half-exit, BNF SL, straddle ladder</span></div>"
         + "<form method='post' action='/control/ng-hedge/toggle' style='margin:0'>"

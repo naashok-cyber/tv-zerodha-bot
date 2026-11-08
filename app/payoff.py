@@ -200,6 +200,18 @@ def smile_iv(pts: list[tuple[float, float, float]], K: float, F: float) -> tuple
     return max(iv, _IV_LO), n
 
 
+def implied_forward(pairs: list[tuple[float, float, float]], S: float, t: float,
+                    r: float, n: int = 3) -> Optional[float]:
+    """Median of K + (C − P)·e^{rt} over the `n` strikes nearest S with two-sided
+    call and put quotes. None when there aren't any."""
+    near = sorted(pairs, key=lambda p: abs(p[0] - S))[:n]
+    if not near or t <= 0:
+        return None
+    vals = sorted(K + (C - P) * math.exp(r * t) for K, C, P in near)
+    m = len(vals)
+    return vals[m // 2] if m % 2 else (vals[m // 2 - 1] + vals[m // 2]) / 2
+
+
 def _t_years(exch: str, name: str, expiry: Any, now: datetime) -> float:
     from app.commodity_agents.models import expiry_close_time
     hh, mm = expiry_close_time(exch, name)
@@ -479,6 +491,25 @@ def chain(kite: Any, session: Any, settings: Any, scrip: str, expiry: Optional[s
         lot = int(next(iter(by.values())).lot_size or 1)
     keys = [f"{exch}:{o.tradingsymbol}" for o in by.values()]
     quotes = throttled_quote_call(kite.quote, keys) or {}
+    fwd_src = "future" if exch == "MCX" else "carry"
+    if exch == "NFO":
+        # Index options: S·e^{(r−q)t} can sit ~100 pts off the forward the options
+        # actually price (basis isn't pure carry). A wrong F makes calls and puts
+        # disagree on IV at the same strike, and the OTM-put/OTM-call smile then
+        # steps at the money. Put-call parity on the nearest strikes gives the
+        # market's own forward.
+        pairs = []
+        for K in pick:
+            c, p_ = by.get((K, "CE")), by.get((K, "PE"))
+            if c is None or p_ is None:
+                continue
+            cb, ca = _bidask(quotes.get(f"{exch}:{c.tradingsymbol}") or {})
+            pb, pa = _bidask(quotes.get(f"{exch}:{p_.tradingsymbol}") or {})
+            if cb and ca and pb and pa:
+                pairs.append((K, (cb + ca) / 2, (pb + pa) / 2))
+        Fp = implied_forward(pairs, S, t, r)
+        if Fp:
+            F0, fwd_src = Fp, "parity"
     rows = []
     for K in pick:
         row: dict[str, Any] = {"K": K}
@@ -512,8 +543,10 @@ def chain(kite: Any, session: Any, settings: Any, scrip: str, expiry: Optional[s
             o["fair_iv"] = fiv
             o["fair_pts"] = npts
             o["fair"] = b76(typ[0], F0, row["K"], t, r, fiv) if fiv and t > 0 else None
+    live = sum(1 for row in rows for typ in ("ce", "pe") if row.get(typ) and row[typ]["bid"] and row[typ]["ask"])
     return {"scrip": scrip, "exchange": exch, "expiry": exp.isoformat(),
             "expiries": [e.isoformat() for e in exps], "t": t, "S": S, "F0": F0,
+            "forward_src": fwd_src, "quotes_live": live,
             "lot": lot, "axis": axis_key.split(":", 1)[1],
             "at": now.isoformat(timespec="seconds"), "strikes": rows}
 

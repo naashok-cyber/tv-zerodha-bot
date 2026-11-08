@@ -268,3 +268,12 @@ def test_watcher_ignores_tagged_fills() -> None:
     w.on_order_update(None, {"order_id": "2", "status": "COMPLETE", "tradingsymbol": "X",
                              "average_price": 1, "filled_quantity": 1})
     gtt.assert_called_once()
+
+
+def test_implied_forward_from_put_call_parity() -> None:
+    import math
+    from py_vollib.black import black
+    F, r, t = 58910.0, 0.065, 15 / 365
+    pairs = [(K, black("c", F, K, t, r, 0.17), black("p", F, K, t, r, 0.17)) for K in (58700, 58800, 58900, 59000, 59100)]
+    assert payoff.implied_forward(pairs, 58850.0, t, r) == pytest.approx(F, abs=0.5)
+    assert payoff.implied_forward([], 58850.0, t, r) is None
