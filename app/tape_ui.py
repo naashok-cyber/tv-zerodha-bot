@@ -151,6 +151,12 @@ canvas.lt-sp{display:block;width:100%;height:34px;margin:6px 0 2px}
 .pf-ctl label span{display:flex;justify-content:space-between;gap:8px}
 .pf-ctl label em{font-style:normal;color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
 .pf-ctl input[type=range]{width:100%;accent-color:var(--accent)}
+.pf-lab{display:flex;flex-direction:column;gap:6px;flex:1;min-width:200px}
+.pf-lab label{min-width:0}
+.pf-steps{display:flex;gap:6px;flex-wrap:wrap}
+.pf-steps button{border:1px solid var(--line);background:var(--surface);color:var(--ink2);font-size:12px;font-weight:600;
+  padding:5px 10px;border-radius:8px;cursor:pointer;font-variant-numeric:tabular-nums}
+.pf-steps button:disabled{opacity:.4;cursor:default}
 .pf-cw{position:relative;padding:4px 10px 0}
 .pf-cw canvas{display:block;width:100%;height:280px;touch-action:pan-y}
 @media (max-width:520px){.pf-cw canvas{height:230px}}
@@ -443,13 +449,13 @@ function eventLine(n){
   var o=tiles[n],evs=meta&&meta.events&&meta.events[n],e=null;
   if(evs)e=evs.find(function(x){return x.in_min>=-30&&x.in_min<=24*60&&(x.kind!=='pattern'||x.in_min<=180)});
   if(!e){o.r.ev.hidden=true;return}
-  var at=new Date(e.at).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'}),m=e.in_min;
+  var at=new Date(e.at).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit'}),m=e.in_min;
   o.r.ev.textContent='⏱ '+e.title+' '+at+' · '+(m<0?Math.abs(m)+'m ago':m<60?'in '+m+'m':'in '+Math.floor(m/60)+'h '+(m%60)+'m');
   o.r.ev.className='lt-ev'+(m<=120?' w':'');o.r.ev.hidden=false;
 }
 function days(iso){if(!iso)return null;var t=Date.parse(iso+'T23:59:00+05:30');return Math.ceil((t-Date.now())/864e5)}
 function dmy(iso){if(!iso)return'—';var d=new Date(iso+'T12:00:00+05:30');
-  return d.toLocaleDateString('en-IN',{day:'numeric',month:'short'})}
+  return d.toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata',day:'numeric',month:'short'})}
 function renderKV(n,snap){
   var o=tiles[n],row=(snap||Tape.last||{scrips:{}}).scrips[n]||{},f=row.fut||{},nx=row.next,c=(meta&&meta.contracts||{})[n]||{},d=dec(n),h=[];
   var oe=c.opt_expiry,od=days(oe),fe=c.fut_expiry,fd=days(fe);
@@ -586,6 +592,14 @@ var conn=document.getElementById('pf-conn');
 Tape.onState(function(s){conn.textContent=s==='live'?'● live':s==='polling'?'polling':s==='offline'?'offline':'reconnecting…'});
 
 function dec(b){return PF.decOf(b.tick)}
+// Next session open in IST (MCX 09:00, NSE 09:15), weekdays only — exchange holidays aren't modelled.
+function nextOpen(exch){
+  var hh=9,mm=exch==='NFO'?15:0,ist=new Date(Date.now()+330*60e3),
+      d=new Date(Date.UTC(ist.getUTCFullYear(),ist.getUTCMonth(),ist.getUTCDate(),hh,mm)-330*60e3);
+  if(d.getTime()<=Date.now())d=new Date(d.getTime()+864e5);
+  while(true){var wd=new Date(d.getTime()+330*60e3).getUTCDay();if(wd!==0&&wd!==6)break;d=new Date(d.getTime()+864e5)}
+  return d;
+}
 function axisS(n,b){return PF.liveAxis(n,b,snap)||b.S0}
 function tauNow(){return PF.elapsedYears(data.at)}
 function tauOf(c){return tauNow()+c.st.hrs*3600/SPY}
@@ -641,7 +655,9 @@ function build(n){
    +"<div class='pf-ctl'>"
    +"<span class='pf-seg' role='group' aria-label='Chart range'>"+[3,6,10].map(function(r){
       return"<button type='button' data-range='"+r+"'"+(r===c.st.range?" class='on'":"")+">±"+r+"%</button>"}).join('')+"</span>"
-   +"<label><span>Target date <em data-r='tlbl'></em></span><input type='range' data-r='tsl' min='0' max='"+maxH+"' step='1' value='"+c.st.hrs+"'"+(maxH?'':' disabled')+"></label>"
+   +"<div class='pf-lab'><label><span>Target date <em data-r='tlbl'></em></span><input type='range' data-r='tsl' min='0' max='"+maxH+"' step='1' value='"+Math.round(c.st.hrs)+"'"+(maxH?'':' disabled')+"></label>"
+   +"<span class='pf-steps'><button type='button' data-step='-24'"+(maxH?'':' disabled')+">−1 day</button><button type='button' data-step='24'"+(maxH?'':' disabled')+">+1 day</button>"
+   +"<button type='button' data-step='open'"+(maxH?'':' disabled')+">Next open</button></span></div>"
    +"<label><span>IV shift <em data-r='vlbl'></em></span><input type='range' data-r='vsl' min='-15' max='15' step='0.5' value='"+(c.st.div*100)+"'></label>"
    +"<button class='btn bn' type='button' data-r='rst' style='font-size:12px;padding:6px 10px'>Reset</button>"
    +"</div>"
@@ -655,6 +671,10 @@ function build(n){
   body.querySelectorAll('[data-range]').forEach(function(btn){btn.addEventListener('click',function(){
     c.st.range=+btn.getAttribute('data-range');body.querySelectorAll('[data-range]').forEach(function(x){x.classList.toggle('on',x===btn)});render(n,true)})});
   c.r.tsl.addEventListener('input',function(){c.st.hrs=+c.r.tsl.value;render(n,true)});
+  // ±1 day jumps keep the slider's hourly steps; "Next open" lands on the session open exactly
+  body.querySelectorAll('[data-step]').forEach(function(btn){btn.addEventListener('click',function(){
+    var v=btn.getAttribute('data-step'),h=v==='open'?(nextOpen(b.exchange)-Date.now())/3600e3:c.st.hrs+(+v);
+    c.st.hrs=Math.max(0,Math.min(maxH,h));c.r.tsl.value=Math.round(c.st.hrs);render(n,true)})});
   c.r.vsl.addEventListener('input',function(){c.st.div=+c.r.vsl.value/100;render(n,true)});
   c.r.rst.addEventListener('click',function(){c.st.hrs=0;c.st.div=0;c.r.tsl.value=0;c.r.vsl.value=0;render(n,true)});
   var cv=c.r.cv;
@@ -740,7 +760,8 @@ function render(n,force){
   if(!b.legs||!b.legs.length){if(c.r.status)c.r.status.innerHTML=status(n,b,c,axisS(n,b),{},{be:[]});return}
   var S=axisS(n,b),tau=tauOf(c),div=c.st.div,d=dec(b),wb=wiBook(c,b);
   var tgt=new Date(Date.now()+c.st.hrs*3600e3);
-  c.r.tlbl.textContent=c.st.hrs?('+'+Math.floor(c.st.hrs/24)+'d '+(c.st.hrs%24)+'h · '+tgt.toLocaleString('en-IN',{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})):'Now';
+  var tm=Math.round(c.st.hrs*60),td=Math.floor(tm/1440),th=Math.floor(tm%1440/60),tmi=tm%60;
+  c.r.tlbl.textContent=c.st.hrs?('+'+(td?td+'d ':'')+th+'h'+(tmi?' '+tmi+'m':'')+' · '+tgt.toLocaleString('en-IN',{timeZone:'Asia/Kolkata',weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})):'Now';
   c.r.vlbl.textContent=(div>=0?'+':'−')+Math.abs(div*100).toFixed(1)+' vol pts';
   var g=PF.greeks(b,S,tau,div),exT=b.nearest_t||0;
   var R=c.st.range/100,N=240,xs=[],ye=[],yt=[],wye=[],wyt=[];
@@ -757,7 +778,15 @@ function render(n,force){
     +(b.pnl_kite!=null?stat('Kite P&amp;L',PF.inr(b.pnl_kite,true),cls(b.pnl_kite)):'')
     +stat('Net δ',PF.num(g.delta,Math.abs(g.delta)<10?2:0))
     +stat('δ per 1% move',PF.num(g.gamma*S*0.01,Math.abs(g.gamma*S*0.01)<10?2:0))
-    +stat('Θ / day',PF.inr(g.theta,true),cls(g.theta))
+    +(function(){
+       // Ideal-world decay from now: price and IV frozen, only time moves. Capped at the nearest expiry.
+       var t0=tauNow(),left=Math.max(0,(b.nearest_t||0)-t0),p0=PF.pnl(b,S,t0,div),no=nextOpen(b.exchange),
+           dOpen=Math.min(left,(no-Date.now())/1000/SPY),d24=Math.min(left,DAY),
+           vOpen=PF.pnl(b,S,t0+dOpen,div)-p0,v24=PF.pnl(b,S,t0+d24,div)-p0,
+           lbl=no.toLocaleString('en-IN',{timeZone:'Asia/Kolkata',weekday:'short',hour:'2-digit',minute:'2-digit'});
+       return stat('Decay → next open <span style="text-transform:none;letter-spacing:0">('+lbl+')</span>',PF.inr(vOpen,true),cls(vOpen))
+         +stat('Decay next 24 h',PF.inr(v24,true),cls(v24))
+         +(c.st.hrs?stat('Θ / day at target',PF.inr(g.theta,true),cls(g.theta)):'')})()
     +stat('Vega / vol pt',PF.inr(g.vega,true),cls(g.vega))
     +stat('ATM IV',b.atm_iv?(b.atm_iv*100).toFixed(1)+'%':'—')
     +(function(){var t=Math.max(0,(b.nearest_t||0)-tauNow());
@@ -1055,7 +1084,7 @@ function renderEvents(){
   rows.sort(function(a,b2){return a.e.in_min-b2.e.in_min});
   rows=rows.filter(function(r){return r.e.kind!=='pattern'||r.e.in_min<=24*60});
   q(evWrap,'list').innerHTML=rows.length?rows.map(function(r){var e=r.e,at=new Date(e.at);
-    return"<div class='pf-ev'><span class='tm'>"+at.toLocaleString('en-IN',{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})+"</span>"
+    return"<div class='pf-ev'><span class='tm'>"+at.toLocaleString('en-IN',{timeZone:'Asia/Kolkata',weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})+"</span>"
       +"<span><b>"+esc(e.title)+"</b> <span class='lt-n'>· "+(r.s.length===6?'all scrips':r.s.join(', '))+" · "+dur(e.in_min)+(e.kind==='pattern'?' · pattern':e.kind==='release'?' · usual time':'')+"</span></span>"
       +(e.id?"<button type='button' data-evdel='"+e.id+"' aria-label='Remove event'>✕</button>":"")+"</div>"}).join(''):"<div class='pf-note'>Nothing in the next 72 h.</div>";
 }
@@ -1078,7 +1107,7 @@ function load(force){
    .then(function(r){if(r.status===503)throw'No Kite session — log in to see live positions';if(!r.ok)throw'Positions unavailable (HTTP '+r.status+')';return r.json()})
    .then(function(d){var old=data;data=d;document.getElementById('pf-err').innerHTML='';
      var m=document.getElementById('pf-mode');m.textContent=d.mode==='paper'?'PAPER':'LIVE';m.className='pill '+(d.mode==='paper'?'pa':'pg');
-     document.getElementById('pf-at').textContent='positions '+new Date(d.at).toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+     document.getElementById('pf-at').textContent='positions '+new Date(d.at).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit'});
      Object.keys(cards).forEach(function(n){try{
        // Rebuild a card only when the book's shape changed — a rebuild would
        // reset a slider mid-drag; otherwise swap the numbers in.

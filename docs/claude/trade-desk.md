@@ -106,6 +106,10 @@ All read-only; nothing here places an order.
   price by scanning the leg's model value), and the account's daily-loss-cap line
   (`books.json → risk`, same numbers as the Home meter). The table's "What happens" column names the first
   row where each fires; the F-move note says "sell ATM PE/CE" by δ sign, or "anchor moves" when |δ| < min.
+- **Target date**: hourly slider plus −1 day / +1 day / Next open buttons (the buttons keep the slider's
+  hourly granularity; Next open lands on 09:00 MCX / 09:15 NSE exactly — weekdays only, holidays not modelled).
+  Stats show **Decay → next open** and **Decay next 24 h** from now, price and IV frozen (ideal-world theta,
+  capped at the nearest expiry); Θ/day at target appears once the slider has moved. All times render in IST.
 - **Odds & decay**: POP and expected P&L at the nearest expiry (driftless lognormal at ATM IV), touch odds
   per breakeven (reflection rule), and a now/+1d/+3d/expiry × (−1σ day, flat, +1σ day) grid.
 - **Legs & risk**: legs sorted by worst P&L on a ±1% move; the short with the largest |Δ| (> 0.45) is TESTED;
