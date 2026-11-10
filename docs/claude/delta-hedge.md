@@ -25,6 +25,14 @@ Log prefixes: dispatcher-level lines (guards, cadence, `positions()` failures) a
 - Both due 6×/hour (`:07 :17 :27 :37 :47 :57`). **At most one underlying places orders per tick** (bounds tick duration — `_limit_then_market` blocks ~20s — and stops two hedges competing for margin); the loser sets `carryover` and is force-run the next minute.
 - `HedgeSpec` holds the **dimensional** knobs (`band_base/min/max` in contract units, `ref_lots`, cadence, `velocity_samples`, `lot_units`) plus the four live-tunable ones (`band_notional_inr`, `vol_factor`, `cooldown_min`, `max_lots_per_tick`) and its registry `slug`. Dimensionless ratios (exponent, residual, escalation, direction multipliers, freeze) stay global in `Settings` — they mean the same thing on any underlying.
 - **`_matches_underlying` is mandatory** for leg filtering — `"CRUDEOIL"` is a prefix of `"CRUDEOILM25JUL5900CE"`, so a substring test silently hedges the wrong book. It requires an expiry digit after the name.
+- **A leg whose IV won't solve is never dropped from net δ** (`hedge_core._interp_iv` / `_nearby_chain_ivs`).
+  Its δ is Black-76 at the live F with IV borrowed from the nearest strikes that did solve — the book's own
+  legs first (linear in log-moneyness, flat beyond the outermost), else one throttled quote of the 3 nearest
+  same-expiry OTM strikes — and only then ±0.95 ITM / 0 OTM. Logged as `[δ-FALLBACK]`, one Telegram per leg
+  per day when |δ| ≥ 5 units. Why: 2026-11-10 17:00 reopen after a holiday morning, CRUDEOILM gapped −174;
+  a short 9200PE ×6 had a stale print below intrinsic, its IV failed, the old code skipped it and read
+  δ −2.5 instead of ≈ +55 — no hedge until the user closed the leg by hand. (The F-move / GOLDM / SILVERM /
+  BNF engines already had a ±0.95 fallback.)
 - State file `data/ng_hedge_state.json` is keyed per underlying (`{date, naturalgas: {...}, crudeoilm: {...}}`) so NG's cooldown/escalation never gates crude. Resets on date rollover; delete to clear a cooldown. Each tick also writes `last_band` (band units, δ, F, fut, at) — display-only for /payoff; nothing in the engine reads it back.
 - ADX is cached 10 min per underlying (candles are 10-min; recomputing each tick burned the 3 req/sec bucket for an identical answer).
 

@@ -400,6 +400,80 @@ _ADX_CACHE_TTL_SEC = 600.0
 
 
 
+# ── δ for legs whose IV won't solve ─────────────────────────────────────────
+#
+# A leg whose own price can't be inverted (a stale print below intrinsic on a
+# deep-ITM strike right after a gap, a one-sided book) used to be dropped from
+# the δ sum. On 2026-11-10 that hid a short CRUDEOILM 9200PE ×6 (≈ +57 bbl)
+# at the 17:00 reopen after a 174-pt gap: the engine read δ −2.5 and held.
+# Instead, borrow IV from the nearest strikes that *did* solve and price the
+# leg's δ with Black-76 at the live F.
+
+_FALLBACK_TG_SENT: dict[str, str] = {}      # sym -> date, one Telegram per leg per day
+
+
+def _interp_iv(K: float, F: float, solved: list[tuple[float, float]]) -> float | None:
+    """IV at strike K from (strike, iv) points: linear in log-moneyness between
+    the nearest solved strike below and above; flat beyond the outermost one."""
+    import math
+    pts = sorted((math.log(k / F), iv) for k, iv in solved if k > 0 and iv and iv > 0)
+    if not pts or F <= 0 or K <= 0:
+        return None
+    k0 = math.log(K / F)
+    below = [p for p in pts if p[0] <= k0]
+    above = [p for p in pts if p[0] >= k0]
+    if below and above:
+        (x1, y1), (x2, y2) = below[-1], above[0]
+        return y1 if x2 == x1 else y1 + (y2 - y1) * (k0 - x1) / (x2 - x1)
+    return (below[-1] if below else above[0])[1]
+
+
+def _nearby_chain_ivs(session: Any, kite: Any, spec: Any, expiry: Any, K: float, F: float,
+                      T: float, r: float, exclude: set[str], n: int = 3) -> list[tuple[float, float]]:
+    """IVs of the `n` strikes nearest K on the same expiry (OTM side — the better-
+    quoted one), from one throttled quote. Used only when no book leg solved."""
+    from app.greeks import implied_volatility_b76
+    from app.orders import throttled_quote_call
+    from app.storage import Instrument
+    rows = (
+        session.query(Instrument)
+        .filter(Instrument.name == spec.name, Instrument.exchange == spec.exchange,
+                Instrument.expiry == expiry, Instrument.instrument_type.in_(["CE", "PE"]))
+        .all()
+    )
+    pick: dict[float, Any] = {}
+    for inst in rows:
+        k = float(inst.strike or 0)
+        if k <= 0 or inst.tradingsymbol in exclude:
+            continue
+        want = "CE" if k >= F else "PE"
+        if inst.instrument_type == want:
+            pick[k] = inst
+    near = sorted(pick, key=lambda k: abs(k - K))[:n]
+    if not near:
+        return []
+    keys = [f"{spec.exchange}:{pick[k].tradingsymbol}" for k in near]
+    try:
+        q = throttled_quote_call(kite.quote, keys) or {}
+    except Exception as exc:
+        log.warning("%s nearby-strike quote failed: %s", spec.prefix, exc)
+        return []
+    out = []
+    for k, key in zip(near, keys):
+        d = q.get(key) or {}
+        depth = d.get("depth") or {}
+        b = (depth.get("buy") or [{}])[0].get("price") or 0
+        a = (depth.get("sell") or [{}])[0].get("price") or 0
+        px = (b + a) / 2 if b and a and a >= b else float(d.get("last_price") or 0)
+        if px <= 0:
+            continue
+        flag = "c" if pick[k].instrument_type == "CE" else "p"
+        iv = implied_volatility_b76(px, F, k, r, T, flag)
+        if iv and 0.01 <= iv <= 3.0:
+            out.append((k, float(iv)))
+    return out
+
+
 def _telegram_notify(settings: Any, text: str) -> None:
     """Best-effort Telegram send. No-op if creds missing."""
     if not settings.TELEGRAM_BOT_TOKEN or not settings.TELEGRAM_CHAT_ID:
@@ -743,6 +817,8 @@ def process_underlying(
                     log.info("%s mini futures leg: %s qty=%+d → δ=%+.1f",
                              spec.prefix, sym_, fp["quantity"], m_delta)
 
+        solved_ivs: list[tuple[float, float]] = []      # (strike, iv) of legs that solved
+        unsolved: list[tuple[dict, Any, str]] = []        # (position, instrument, reason)
         for p in ng_legs:
             sym = p["tradingsymbol"]
             inst = session.query(Instrument).filter_by(tradingsymbol=sym).first()
@@ -755,11 +831,51 @@ def process_underlying(
                 continue
             res = compute_delta(inst, float(opt_ltp), F, T)
             if res.delta is None:
-                log.warning("%s delta failed for %s: %s", spec.prefix, sym, res.rejection_reason)
+                unsolved.append((p, inst, res.rejection_reason or "no delta"))
                 continue
+            if res.iv:
+                solved_ivs.append((float(inst.strike or 0), float(res.iv)))
             pos_delta = p["quantity"] * res.delta * lot_mult
             total_delta += pos_delta
             per_leg.append((sym, inst, p["quantity"], res.delta, pos_delta))
+
+        # Legs whose own IV didn't solve: never drop them — borrow IV from the
+        # nearest solved strikes (book legs first, else a nearby-strike quote).
+        if unsolved:
+            from app.greeks import delta_b76
+            r_ = float(settings.RISK_FREE_RATE)
+            chain_ivs: list[tuple[float, float]] | None = None
+            for p, inst, reason in unsolved:
+                sym = p["tradingsymbol"]
+                K = float(inst.strike or 0)
+                flag = "c" if inst.instrument_type == "CE" else "p"
+                iv = _interp_iv(K, F, solved_ivs)
+                src = "book legs"
+                if iv is None:
+                    if chain_ivs is None:
+                        chain_ivs = _nearby_chain_ivs(session, kite, spec, opt_expiry, K, F, T, r_,
+                                                      exclude={x[0]["tradingsymbol"] for x in unsolved})
+                    iv = _interp_iv(K, F, chain_ivs)
+                    src = "nearby strikes"
+                d_unit = delta_b76(F, K, T, r_, iv, flag) if iv else None
+                if d_unit is None:
+                    itm = (flag == "c" and F > K) or (flag == "p" and F < K)
+                    d_unit = (0.95 if flag == "c" else -0.95) if itm else 0.0
+                    src, iv = "moneyness only", None
+                pos_delta = p["quantity"] * d_unit * lot_mult
+                total_delta += pos_delta
+                per_leg.append((sym, inst, p["quantity"], d_unit, pos_delta))
+                log.warning(
+                    "%s [δ-FALLBACK] %s IV unsolvable (%s) — δ from %s%s: δ_unit=%+.3f → %+.1f",
+                    spec.prefix, sym, reason, src, f" IV {iv:.1%}" if iv else "", d_unit, pos_delta,
+                )
+                today_s = now.date().isoformat()
+                if _FALLBACK_TG_SENT.get(sym) != today_s and abs(pos_delta) >= 5:
+                    _FALLBACK_TG_SENT[sym] = today_s
+                    _telegram_notify(settings, (
+                        f"{spec.prefix} δ estimated for {sym}: its own price wouldn't give an IV "
+                        f"({reason}), so δ was taken from {src}{f' (IV {iv:.1%})' if iv else ''}: "
+                        f"{pos_delta:+.1f} units in the net δ."))
 
         if not per_leg:
             log.warning("%s no leg deltas computed — skipping", spec.prefix)
