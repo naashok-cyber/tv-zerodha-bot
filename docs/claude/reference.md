@@ -204,3 +204,14 @@ Run: `pytest tests/` from `/opt/tv-zerodha-bot`
 - App: `uvicorn app.main:app --host 0.0.0.0 --port 8000`
 - Data volume: `./data` mounted for DB + token + overrides persistence
 - Code changes on the VM need `docker compose build bot && docker compose up -d` — a plain restart runs the old image
+
+## ATM IV sampling hygiene (`commodity_agents/strikes.py`, 2026-11-11)
+
+`build_chain_snapshot` prices each option from the **mid of a tight two-sided quote** (spread ≤ 25 % of mid), else
+the last trade only if it is ≤ 30 min old (or its age is unknown); stale-only strikes are left out of IV (OI still
+counts). Strikes whose IV is outside ½×–2× the median of those within ±2 % of the underlying are dropped. The
+**0.50 bucket is the strike nearest the underlying** (both sides), not "|δ| nearest 0.5" — a stale deep-ITM print
+(NIFTY 26650PE ₹3,776.8 at spot 25,300 → IV 230 %) makes δ ≈ 0.5 and was averaged in as "ATM", spiking samples
+18 % → 124 %. 583 historical samples with an off-smile ATM leg were blanked (atm_iv = NULL);
+originals in `data/atm_iv_repair_2026-11-11.json`. Index CE/PE IVs at one strike still differ by several points
+(spot + q rather than a parity forward), so ATM IV must stay the CE/PE *average* — never a single side.

@@ -20,6 +20,14 @@ log = logging.getLogger(__name__)
 TARGET_DELTAS = (0.25, 0.50, 0.65, 0.80)   # 0.25 = wings (iron fly) + skew read
 _ATM_BAND_PCT = 0.10          # only quote strikes within ±10% of the underlying
 _SECONDS_PER_YEAR = 31_557_600
+# Price hygiene for IV. A deep-ITM index option can carry a last print from days
+# ago (NIFTY 26650PE at ₹3,776.8 with spot ~25,300): it solves to ~230% IV, and a
+# huge IV drags *any* strike's delta toward 0.5 — so the 0.50 bucket picked it as
+# "ATM" and the sample's ATM IV jumped 18% → 124% → 18% (2026-11-11).
+_MID_MAX_SPREAD = 0.25        # (ask−bid)/mid above this → the mid isn't a price
+_STALE_PRINT_MIN = 30         # a last trade older than this is not a price either
+_OUTLIER_X = 2.0              # IV beyond 2× / below ½ of the near-ATM median → dropped
+_NEAR_ATM_PCT = 0.02          # "near-ATM" for that median: strikes within ±2%
 
 
 def nearest_option_expiry(session: Any, underlying: str, today: date) -> date | None:
@@ -169,11 +177,12 @@ def build_chain_snapshot(
         if oi > 0 and r.strike:
             key = (r.instrument_type, float(r.strike))
             oi_by_strike[key] = oi_by_strike.get(key, 0.0) + oi
-        ltp = float(q.get("last_price") or 0.0)
-        if ltp <= 0:
+        px = option_price(q, now)
+        if px is None:
             continue
-        g = compute_delta(r, ltp, future_price, t_years)
-        evaluated.append((r, ltp, g))
+        g = compute_delta(r, px, future_price, t_years)
+        evaluated.append((r, px, g))
+    evaluated = drop_iv_outliers(evaluated, future_price)
 
     out: list[StrikeCandidate] = []
     for side in ("CE", "PE"):
@@ -182,7 +191,12 @@ def build_chain_snapshot(
         for td in target_deltas:
             if not side_rows:
                 continue
-            best = min(side_rows, key=lambda x: abs(abs(x[2].delta) - td))
+            if td == 0.50:
+                # ATM = the strike nearest the underlying, not "delta nearest 0.5":
+                # a mispriced strike's inflated IV can fake a 0.5 delta.
+                best = min(side_rows, key=lambda x: abs(float(x[0].strike or 0) - future_price))
+            else:
+                best = min(side_rows, key=lambda x: abs(abs(x[2].delta) - td))
             r, ltp, g = best
             out.append(StrikeCandidate(
                 tradingsymbol=r.tradingsymbol,
@@ -196,6 +210,47 @@ def build_chain_snapshot(
                 lot_units=lot_units,
             ))
     return out, _positioning(oi_by_strike)
+
+
+def option_price(q: dict, now: datetime) -> float | None:
+    """A price fit to solve IV from: the mid of a tight two-sided quote, else the
+    last trade if it's recent (or its age is unknown). A stale print with no
+    usable book returns None — the strike is left out of IV, not mispriced."""
+    depth = q.get("depth") or {}
+    buys, sells = depth.get("buy") or [], depth.get("sell") or []
+    bid = float((buys[0] or {}).get("price") or 0) if buys else 0.0
+    ask = float((sells[0] or {}).get("price") or 0) if sells else 0.0
+    if bid > 0 and ask >= bid:
+        mid = (bid + ask) / 2
+        if (ask - bid) / mid <= _MID_MAX_SPREAD:
+            return mid
+    ltp = float(q.get("last_price") or 0.0)
+    if ltp <= 0:
+        return None
+    ts = q.get("last_trade_time")
+    if isinstance(ts, datetime):
+        tsz = ts if ts.tzinfo else ts.replace(tzinfo=IST)
+        if (now - tsz).total_seconds() > _STALE_PRINT_MIN * 60:
+            return None
+    return ltp
+
+
+def drop_iv_outliers(evaluated: list, future_price: float) -> list:
+    """Drop strikes whose IV is > _OUTLIER_X × or < 1/_OUTLIER_X × the median IV of
+    the strikes within ±_NEAR_ATM_PCT of the underlying (needs ≥ 3 of them)."""
+    near = sorted(g.iv for r, _, g in evaluated
+                  if g.iv and abs(float(r.strike or 0) - future_price) <= future_price * _NEAR_ATM_PCT)
+    if len(near) < 3:
+        return evaluated
+    med = near[len(near) // 2]
+    kept = []
+    for r, px, g in evaluated:
+        if g.iv and not (med / _OUTLIER_X <= g.iv <= med * _OUTLIER_X):
+            log.info("[strikes] %s IV %.0f%% vs near-ATM median %.0f%% — dropped as mispriced",
+                     r.tradingsymbol, g.iv * 100, med * 100)
+            continue
+        kept.append((r, px, g))
+    return kept
 
 
 def _positioning(oi_by_strike: dict[tuple[str, float], float]) -> dict:
