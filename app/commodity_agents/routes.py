@@ -408,32 +408,42 @@ def iv_history(
     commodity = commodity.upper()
     if commodity not in COMMODITIES:
         raise HTTPException(status_code=404, detail=f"unknown commodity {commodity}")
+    # Three columns, not whole rows: each run carries its chain snapshot,
+    # regime and analytics JSON (~3.6 KB), so loading 1600 ORM rows per chart
+    # pulled ~6 MB through Python per scrip and six charts queued on the GIL
+    # (~4.7 s for the last one, 2026-11-12). rv is read in SQL; json_valid
+    # guards rows with malformed JSON, which would otherwise fail the query.
+    from sqlalchemy import case, func
+    rv_col = case((func.json_valid(AgentRun.regime_json) == 1,
+                   func.json_extract(AgentRun.regime_json, "$.realized_vol")), else_=None)
     with _session() as session:
-        runs = (
-            session.query(AgentRun)
+        rows = (
+            session.query(AgentRun.started_at, AgentRun.atm_iv, rv_col)
             .filter(AgentRun.commodity == commodity, AgentRun.atm_iv != None)  # noqa: E711
             .order_by(AgentRun.started_at.desc())
             .limit(min(limit, 2000))
             .all()
         )
         points = []
-        trend = None
-        for run in reversed(runs):     # oldest → newest for plotting
-            rv = None
-            if run.regime_json:
-                try:
-                    rv = json.loads(run.regime_json).get("realized_vol")
-                except (ValueError, AttributeError):
-                    pass
+        for started_at, iv, rv in reversed(rows):     # oldest → newest for plotting
+            rv = float(rv) if isinstance(rv, (int, float)) else None
             points.append({
-                "t": run.started_at.isoformat(),
-                "iv": run.atm_iv,
+                "t": started_at.isoformat(),
+                "iv": iv,
                 "rv": rv,
-                "vrp": round(run.atm_iv - rv, 4) if rv is not None else None,
+                "vrp": round(iv - rv, 4) if rv is not None else None,
             })
-        if runs and runs[0].analytics_json:
+        trend = None
+        latest = (
+            session.query(AgentRun.analytics_json)
+            .filter(AgentRun.commodity == commodity, AgentRun.atm_iv != None)  # noqa: E711
+            .order_by(AgentRun.started_at.desc())
+            .limit(1)
+            .scalar()
+        )
+        if latest:
             try:
-                trend = json.loads(runs[0].analytics_json).get("iv_trend")
+                trend = json.loads(latest).get("iv_trend")
             except ValueError:
                 pass
         return {"commodity": commodity, "points": points, "iv_trend": trend}
