@@ -552,6 +552,10 @@ def _migrate(engine: Engine) -> None:
         "ALTER TABLE positions ADD COLUMN partial_booked_at DATETIME",
         "ALTER TABLE closed_trades ADD COLUMN strategy_id VARCHAR(64)",
         "ALTER TABLE closed_trades ADD COLUMN dry_run BOOLEAN NOT NULL DEFAULT 0",
+        # IV charts read the newest N samples per scrip; without this every
+        # request sorted all ~14k rows of that scrip (2026-11-12).
+        "CREATE INDEX IF NOT EXISTS ix_commodity_agent_runs_commodity_started "
+        "ON commodity_agent_runs (commodity, started_at)",
         # Backfill legacy rows from the entry chain (position → order → alert).
         # WHERE clauses make these no-ops on every boot after the first.
         """UPDATE closed_trades SET strategy_id = (
