@@ -102,3 +102,42 @@ def test_on_ticks_stub_does_not_raise() -> None:
     watcher, ticker = _make_watcher()
     sample_ticks = [{"instrument_token": 111, "last_price": 100.5}]
     watcher.on_ticks(ticker, sample_ticks)   # must not raise
+
+
+# ── feed restart & watchdog state (2026-11-12: post-login restart never connected) ──
+
+def test_restart_connects_via_reactor_thread_when_reactor_runs(monkeypatch) -> None:
+    import types, twisted.internet as ti
+    calls = []
+    fake_reactor = types.SimpleNamespace(running=True, callFromThread=lambda fn, *a, **k: calls.append((fn, a, k)))
+    monkeypatch.setattr(ti, "reactor", fake_reactor, raising=False)
+    import sys
+    monkeypatch.setitem(sys.modules, "twisted.internet.reactor", fake_reactor)
+    tickers = [MagicMock(), MagicMock()]
+    w = OrderWatcher(ticker_factory=MagicMock(side_effect=tickers))
+    w.start(api_key="k", access_token="t1")
+    w.restart(api_key="k", access_token="t2")
+    assert [c[0] for c in calls] == [tickers[0].connect, tickers[1].connect]
+    assert all(c[2] == {"threaded": True} for c in calls)
+    tickers[0].connect.assert_not_called()          # never called from our thread
+
+
+def test_old_ticker_events_cannot_mark_new_feed_down() -> None:
+    tickers = [MagicMock(), MagicMock()]
+    w = OrderWatcher(ticker_factory=MagicMock(side_effect=tickers))
+    w.start(api_key="k", access_token="t1")
+    w.restart(api_key="k", access_token="t2")
+    w.on_connect(tickers[1], {})
+    assert tickers[0].on_close is None and tickers[0].on_ticks is None
+    assert w.connected and w.down_for() == 0.0
+
+
+def test_down_for_tracks_unconnected_start_and_drops() -> None:
+    w, ticker = _make_watcher()
+    assert not w.connected and w.down_for() >= 0.0       # started, not yet connected → down
+    w.on_connect(ticker, {})
+    assert w.down_for() == 0.0
+    w.on_close(ticker, 1006, "drop")
+    assert not w.connected and w.down_for() >= 0.0
+    w.on_noreconnect(ticker)
+    assert not w._started

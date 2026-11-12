@@ -57,6 +57,10 @@ class OrderWatcher:
         self._pending_timers: dict[str, threading.Timer] = {}
         self._lock = threading.Lock()
         self._started: bool = False
+        # Connection state for the watchdog (app.main): True between on_connect
+        # and on_close; `_down_since` = monotonic time the feed last went down.
+        self.connected: bool = False
+        self._down_since: float | None = None
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -65,6 +69,11 @@ class OrderWatcher:
             log.warning("OrderWatcher.start() called but already started; ignoring")
             return
         self._started = True
+        # Down until on_connect proves otherwise — a start that never connects
+        # (2026-11-12) must look down to the watchdog, not "never started".
+        import time as _t
+        self.connected = False
+        self._down_since = _t.monotonic()
         self._ticker = self._ticker_factory(api_key=api_key, access_token=access_token)
         self._ticker.on_connect = self.on_connect
         self._ticker.on_close = self.on_close
@@ -73,7 +82,33 @@ class OrderWatcher:
         self._ticker.on_noreconnect = self.on_noreconnect
         self._ticker.on_order_update = self.on_order_update
         self._ticker.on_ticks = self.on_ticks
-        self._ticker.connect(threaded=True)
+        self._connect()
+
+    def _connect(self) -> None:
+        """Start the ticker on Twisted's reactor thread.
+
+        KiteTicker.connect() only *runs* the reactor when it isn't running; if
+        it already is (any restart after the first start), connect() just calls
+        connectWS() — from *our* thread. Twisted isn't thread-safe: with every
+        connection dead the reactor sits idle in select() and never picks the
+        request up. That is how the 07:45 auto-login restart on 2026-11-12
+        logged nothing and left the feed dead all day. callFromThread wakes it.
+        """
+        try:
+            from twisted.internet import reactor
+        except ImportError:                      # pragma: no cover — kiteconnect pulls twisted in
+            reactor = None
+        if reactor is not None and reactor.running:
+            reactor.callFromThread(self._ticker.connect, threaded=True)
+        else:
+            self._ticker.connect(threaded=True)
+
+    def down_for(self) -> float:
+        """Seconds the feed has been disconnected (0 while connected or never started)."""
+        import time as _t
+        if self.connected or self._down_since is None:
+            return 0.0
+        return _t.monotonic() - self._down_since
 
     def restart(self, api_key: str, access_token: str) -> None:
         """Stop any existing ticker and start fresh with new credentials.
@@ -82,8 +117,17 @@ class OrderWatcher:
         new access token even if it previously gave up reconnecting.
         """
         if self._ticker is not None:
+            old = self._ticker
+            # Detach first: the old socket's close/reconnect events arrive after
+            # the new ticker is up and would mark the *new* feed as down.
+            for cb in ("on_connect", "on_close", "on_error", "on_reconnect",
+                       "on_noreconnect", "on_order_update", "on_ticks"):
+                try:
+                    setattr(old, cb, None)
+                except Exception:
+                    pass
             try:
-                self._ticker.close()
+                old.close()
             except Exception:
                 pass
             self._ticker = None
@@ -211,12 +255,15 @@ class OrderWatcher:
     # ── KiteTicker callbacks ──────────────────────────────────────────────────
 
     def on_connect(self, ws: Any, response: Any) -> None:
+        self.connected = True
+        self._down_since = None
         log.info("Ticker connected")
         if self._subscribed_tokens:
             self._ticker.subscribe(list(self._subscribed_tokens))
         self._apply_full_mode()
 
     def on_close(self, ws: Any, code: Any, reason: Any) -> None:
+        self._mark_down()
         log.info("Ticker closed: code=%s reason=%s", code, reason)
 
     def on_error(self, ws: Any, code: Any, reason: Any) -> None:
@@ -228,7 +275,14 @@ class OrderWatcher:
             self._ticker.subscribe(list(self._subscribed_tokens))
             self._apply_full_mode()
 
+    def _mark_down(self) -> None:
+        import time as _t
+        if self.connected or self._down_since is None:
+            self._down_since = _t.monotonic()
+        self.connected = False
+
     def on_noreconnect(self, ws: Any) -> None:
+        self._mark_down()
         log.error("Ticker gave up reconnecting")
         self._started = False  # allow restart() after a fresh login
 

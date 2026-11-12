@@ -1281,6 +1281,47 @@ async def lifespan(app: FastAPI):
                 _live_tape.start_background()
         except Exception as _exc:
             log.warning("Could not start OrderWatcher at startup: %s", _exc)
+    # Feed watchdog: the Kite WebSocket feeds trailing SL, live-price hedge
+    # wakes, fill events and the tape. On 2026-11-12 it died at 05:40 IST
+    # (overnight drop → 403 on an expired token → gave up) and the 07:45
+    # post-login restart never connected, so it stayed dead all session.
+    # Keys on *disconnected* (not "no ticks"), so a holiday morning with a
+    # connected but silent feed never triggers it.
+    def _feed_watchdog() -> None:
+        import time as _t
+        from app.live_tape import market_open
+        from app.commodity_agents.notify import send_telegram
+        last_restart = float("-inf")
+        alerted = False
+        while True:
+            _t.sleep(30)
+            try:
+                w = _watcher
+                now_ = datetime.now(IST)
+                if w is None or state.SESSION_INVALID or not (
+                        market_open("MCX", now_) or market_open("NFO", now_)):
+                    continue
+                down = w.down_for()
+                if down < 120:
+                    alerted = False
+                    continue
+                if _t.monotonic() - last_restart < 300:
+                    continue
+                stored = get_session_manager()._load_token()
+                if stored is None:
+                    continue
+                log.warning("[feed_watchdog] Kite feed down %.0f s in market hours — restarting", down)
+                last_restart = _t.monotonic()
+                _watcher_restart(get_settings().KITE_API_KEY, stored[0])
+                if not alerted:
+                    alerted = True
+                    send_telegram(get_settings(), (
+                        f"⚠️ Kite live feed was down {down / 60:.0f} min during market hours — "
+                        "restarted it. Trailing SL, live-price hedge wakes and the tape depend on it."))
+            except Exception:
+                log.exception("[feed_watchdog] check failed")
+
+    threading.Thread(target=_feed_watchdog, name="feed-watchdog", daemon=True).start()
     # Run instrument refresh in a background thread so the server starts
     # accepting webhooks immediately instead of blocking for 30+ seconds.
     loop = asyncio.get_event_loop()
