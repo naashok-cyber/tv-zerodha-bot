@@ -82,6 +82,8 @@ canvas.lt-sp{display:block;width:100%;height:34px;margin:6px 0 2px}
 .lt-toast{position:fixed;left:50%;transform:translateX(-50%);
   bottom:calc(84px + env(safe-area-inset-bottom,0px));z-index:200;background:var(--ink);color:var(--surface);
   padding:10px 16px;border-radius:12px;font-size:13px;font-weight:600;box-shadow:var(--shadow);max-width:90vw}
+.lt-day{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:500;color:var(--ink2);font-size:11.5px;font-variant-numeric:tabular-nums}
+.lt-day+.lt-conn{margin-left:10px}
 .lt-conn{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:500;color:var(--ink3);font-size:11px}
 
 /* ── /payoff ── */
@@ -316,6 +318,7 @@ def home_tape_card() -> str:
         + "<div class='card' id='lt-card'><div class='ct'>Live Futures"
         "<a href='/payoff' style='margin-left:10px;text-transform:none;letter-spacing:0;"
         "color:var(--accent);text-decoration:none;font-weight:600'>Payoff &rarr;</a>"
+        "<span class='lt-day' id='lt-day' hidden></span>"
         "<span class='lt-conn' id='lt-conn'>connecting&hellip;</span></div>"
         "<div class='lt-grid' id='lt-grid'>" + tiles + "</div>"
         "<div class='lt-hint'>Tap a tile for roll, IV, order flow and price alerts. "
@@ -391,15 +394,32 @@ function range(o,f,sig){
   px.style.left=P(f.ltp);px.hidden=false;
 }
 
+// Day M2M = live book P&L − (Kite pnl − Kite m2m); that bracket is fixed by the
+// entry vs previous-close reference prices, so it holds while the price moves.
+function dayM2M(n,snap){
+  var b=books&&books.books&&books.books[n];if(!b||b.day_offset==null)return null;
+  if(!b.legs||!b.legs.length||!b.S0)return b.m2m_kite;            // closed out today
+  var S=PF.liveAxis(n,b,snap)||b.S0;return PF.pnl(b,S,PF.elapsedYears(books.at),0)-b.day_offset;
+}
 function bookLine(n,snap){
-  var o=tiles[n],b=books&&books.books&&books.books[n];
-  if(!b||!b.legs||!b.legs.length||!b.S0){o.r.bk.hidden=true;return}
+  var o=tiles[n],b=books&&books.books&&books.books[n],day=dayM2M(n,snap);
+  var dayHtml=day!=null?"<span class='"+(day>=0?'lt-g':'lt-l')+"'>Day "+PF.inr(day,true)+"</span>":"";
+  if(!b||!b.legs||!b.legs.length||!b.S0){
+    if(day!=null&&Math.abs(day)>=1){o.r.bk.innerHTML=dayHtml+"<span class='lt-n'>closed today</span>";o.r.bk.hidden=false}
+    else o.r.bk.hidden=true;
+    return}
   var S=PF.liveAxis(n,b,snap)||b.S0,tau=PF.elapsedYears(books.at),g=PF.greeks(b,S,tau,0);
   var cls=g.pnl>=0?'lt-g':'lt-l',u=n==='NATURALGAS'?' mmBtu':'';
-  o.r.bk.innerHTML="<span class='"+cls+"'><b>Book "+PF.inr(g.pnl,true)+"</b></span>"
+  o.r.bk.innerHTML="<span class='"+cls+"'><b>Book "+PF.inr(g.pnl,true)+"</b></span>"+dayHtml
    +"<span class='lt-n'>δ "+PF.num(g.delta,Math.abs(g.delta)<10?1:0)+u+"</span>"
    +"<span class='lt-n'>Θ "+PF.inrK(g.theta)+"/d</span>";
   o.r.bk.hidden=false;
+}
+function dayTotal(snap){
+  var el=document.getElementById('lt-day');if(!el)return;
+  if(!books||books.others_m2m==null){el.hidden=true;return}
+  var t=books.others_m2m;Object.keys(tiles).forEach(function(n){var d=dayM2M(n,snap);if(d!=null)t+=d});
+  el.innerHTML="Today, all positions <b class='"+(t>=0?'lt-g':'lt-l')+"'>"+PF.inr(t,true)+"</b>";el.hidden=false;
 }
 
 function hedgeLine(n,F){
@@ -515,6 +535,7 @@ function toast(msg){var t=document.createElement('div');t.className='lt-toast';t
 
 Tape.on(function(snap,hist){
   Object.keys(tiles).forEach(function(n){try{renderTile(n,snap,hist)}catch(e){console.error(e)}});
+  dayTotal(snap);
   (snap.fired||[]).forEach(function(a){if(seenFired[a.id])return;seenFired[a.id]=1;
     if(!firstSnap){toast('🔔 '+a.scrip+' '+(a.direction==='above'?'▲ ':'▼ ')+a.level+' — traded '+a.price);loadMeta()}});
   firstSnap=false;
@@ -780,6 +801,7 @@ function render(n,force){
   c.r.stats.innerHTML=
      stat(c.st.hrs?'P&amp;L at target':'P&amp;L now',PF.inr(g.pnl,true),cls(g.pnl))
     +(b.pnl_kite!=null?stat('Kite P&amp;L',PF.inr(b.pnl_kite,true),cls(b.pnl_kite)):'')
+    +(b.day_offset!=null?(function(){var dm=PF.pnl(b,S,tauNow(),0)-b.day_offset;return stat('Day M2M',PF.inr(dm,true),cls(dm))})():'')
     +stat('Net δ',PF.num(g.delta,Math.abs(g.delta)<10?2:0))
     +stat('δ per 1% move',PF.num(g.gamma*S*0.01,Math.abs(g.gamma*S*0.01)<10?2:0))
     +(function(){

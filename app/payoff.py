@@ -231,6 +231,7 @@ def _raw_legs_live(kite: Any) -> list[dict]:
             "avg": float(p.get("average_price") or 0),
             "cash": float(p.get("sell_value") or 0) - float(p.get("buy_value") or 0),
             "pnl_kite": float(p.get("pnl") or 0),
+            "m2m_kite": float(p.get("m2m") or 0),
         })
     return out
 
@@ -253,7 +254,7 @@ def _raw_legs_paper(session: Any, settings: Any) -> list[dict]:
         qty = sign * int(pos.quantity)
         out.append({"sym": pos.tradingsymbol, "exchange": exch, "qty": qty,
                     "mult": float(mult), "avg": avg, "cash": -qty * mult * avg,
-                    "pnl_kite": None})
+                    "pnl_kite": None, "m2m_kite": None})
     return out
 
 
@@ -328,6 +329,11 @@ def build_books(kite: Any, session: Any, settings: Any, *, paper: bool,
             "legs": [], "skipped": [], "const": sum(x["cash"] for x in p["mine"]),
             "pnl_kite": (sum(x["pnl_kite"] for x in p["mine"])
                          if p["mine"] and not paper else None),
+            # Day M2M = P&L − (Kite pnl − Kite m2m): the bracket is fixed by the
+            # entry vs previous-close reference prices, not by the live price,
+            # so the page subtracts it from the live book P&L every tick.
+            "m2m_kite": (sum(x["m2m_kite"] for x in p["mine"])
+                         if p["mine"] and not paper else None),
             "realised": None, "S0": None, "nearest_t": None, "nearest_expiry": None,
             "tick": p["tick"],
             "stops": {x["sym"]: stops[x["sym"]] for x in p["open"] if x["sym"] in stops},
@@ -397,8 +403,16 @@ def build_books(kite: Any, session: Any, settings: Any, *, paper: bool,
         g = book_greeks(book) if book["legs"] else None
         book["greeks"] = g
         books[name] = book
+    for b in books.values():
+        b["day_offset"] = (b["pnl_kite"] - b["m2m_kite"]) if b.get("pnl_kite") is not None and b.get("m2m_kite") is not None else None
+    # Everything outside the six scrips (stock options, other underlyings): Kite's
+    # own day M2M, refreshed with the positions snapshot.
+    others_m2m = None
+    if not paper:
+        mine_ids = {id(x) for p in plan.values() for x in p["mine"]}
+        others_m2m = sum(x["m2m_kite"] for x in raw if id(x) not in mine_ids)
     return {"mode": "paper" if paper else "live", "at": now.isoformat(timespec="seconds"),
-            "step": STEP, "steps": STEPS, "books": books}
+            "step": STEP, "steps": STEPS, "books": books, "others_m2m": others_m2m}
 
 
 def _bot_stops(session: Any, paper: bool) -> dict[str, float]:
