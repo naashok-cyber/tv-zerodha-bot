@@ -6105,6 +6105,7 @@ async def control_page(
         ("/history", "History", "Closed trades, performance, scorecard"),
         ("/orderflow", "Order Flow", "Live bid&times;ask footprint from the tick stream"),
         ("/iv", "IV Screen", "F&amp;O implied vol ranked against realised"),
+        ("/iv-hourly", "IV by Hour", "ATM IV expanding or contracting, hour by hour, last 7 sessions"),
         ("/dashboard", "Alerts", "Raw TradingView webhook log"),
         ("/commodity-agents/dashboard", "Agents", "Commodity AI recommendations"),
         ("/commodity-agents/desk", "Desk", "Commodity agents trading desk"),
@@ -6369,6 +6370,37 @@ def fair_jobs(_: None = Depends(_auth_guard)) -> dict:
 @app.post("/api/fair/jobs/{job_id}/cancel")
 def fair_job_cancel(job_id: str, _: None = Depends(_auth_guard)) -> dict:
     return {"cancelled": _fair_exec_or_503().cancel(job_id)}
+
+
+@app.get("/iv-hourly")
+async def iv_hourly_page(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> Response:
+    from app import iv_hourly
+    return Response(content=_shell("more", iv_hourly.page_body(), settings, wide=True),
+                    media_type="text/html")
+
+
+@app.get("/api/iv-hourly.json")
+def iv_hourly_data(
+    scrip: str = "NATURALGAS",
+    days: int = Query(default=7, ge=1, le=15),
+    _: None = Depends(_auth_guard),
+) -> dict:
+    """Hourly ATM IV change grid (app/iv_hourly.py) — stored samples + one cached
+    60-minute candle fetch for the future's hourly move."""
+    from app import iv_hourly
+    kite = None
+    try:
+        kite = get_session_manager().get_kite()
+    except Exception:
+        pass
+    try:
+        with _SessionFactory() as session:
+            return iv_hourly.grid_for(session, scrip, days, kite=kite)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @app.post("/api/events")
