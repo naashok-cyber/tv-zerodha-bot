@@ -1285,6 +1285,16 @@ def process_underlying(
         # Primary attempt: SELL the deficit-side option (earns premium).
         action_desc = f"SELL {lots} lot {chosen_sym}"
         oid, mode = _limit_then_market(kite, chosen_inst, "SELL", qty, settings)
+        # Remember *why* the SELL failed: the futures rung must run whenever the
+        # SELL was margin-blocked and no later rung hedged, whatever made those
+        # rungs fail (2026-11-20: the BUY fallback was refused as a fresh
+        # position in an expiring contract, mode became FAILED, and the futures
+        # rung — gated on INSUFFICIENT_FUNDS — never ran; δ sat at +2.4k–4.5k
+        # against a ±1.9k band for ~47 min).
+        sell_margin_blocked = (oid is None and mode == "INSUFFICIENT_FUNDS")
+        # MCX blocks BUY-to-open on an option's expiry day ("contract will be
+        # devolved into a futures contract"), so that rung can't fill then.
+        expiry_day = opt_expiry == now.date()
         final_inst = chosen_inst
         final_side = "SELL"
         final_qty = qty
@@ -1390,7 +1400,10 @@ def process_underlying(
         # Fires when: no deep-OTM leg exists, roll close failed, or ATM sell failed.
         # Positive δ over threshold → need negative δ → BUY PE.
         # Negative δ over threshold → need positive δ → BUY CE.
-        if mode == "INSUFFICIENT_FUNDS":
+        if mode == "INSUFFICIENT_FUNDS" and expiry_day and spec.exchange == "MCX":
+            log.info("%s expiry day — skipping BUY-opposite (Kite blocks fresh option buys in "
+                     "a devolving contract); going straight to futures", spec.prefix)
+        elif mode == "INSUFFICIENT_FUNDS":
             opp_type = "PE" if total_delta > 0 else "CE"
             opp_inst = _pick_atm_strike(session, opt_expiry, opp_type, F, spec)
             if opp_inst is not None:
@@ -1438,7 +1451,7 @@ def process_underlying(
         # (still needs margin but a single lot may fit if the SELL-option call
         # was blocked due to the 2-lot size, or you've just freed margin
         # elsewhere). Using a different month would leave the basis unhedged.
-        if oid is None and mode == "INSUFFICIENT_FUNDS":
+        if oid is None and sell_margin_blocked:
             fut_inst = resolve_underlying_future(
                 session, spec.name, spec.exchange, opt_expiry
             )
@@ -1465,6 +1478,12 @@ def process_underlying(
                     final_qty = fut_qty
                     final_added = fut_added
                     projected_delta = fut_projected
+                    if expiry_day:
+                        _telegram_notify(settings, (
+                            f"{spec.name} hedged with {fut_side} {fut_lots} lot {fut_inst.tradingsymbol} "
+                            f"on option-expiry day (option SELL margin-blocked, BUY-to-open not allowed). "
+                            f"The options expire tonight but this future does not — it stays open as a "
+                            f"directional position; close it after expiry."))
 
         if oid is None:
             log.error(
