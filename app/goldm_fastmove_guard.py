@@ -341,6 +341,15 @@ def _resolve_fut_inst(session_factory: Any):
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
+    from app import guardian
+    trace: dict = {"outcome": "exception"}
+    try:
+        _run_traced(settings, session_factory, trace)
+    finally:
+        guardian.shadow("goldm_fastmove", trace, settings)
+
+
+def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
     from app import feed_health, hedge_tunables, state
     from app.config import IST
     from app.kite_session import get_session_manager
@@ -349,26 +358,34 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     if not state.is_goldm_fastmove_enabled(
         getattr(settings, "GOLDM_FASTMOVE_ENABLED", False)
     ):
+        trace["outcome"] = 'disabled'
         return
     mode = state.get_goldm_fastmove_mode(
         getattr(settings, "GOLDM_FASTMOVE_MODE", "ALERT")
     )
+    trace.update(mode=mode, estop=state.is_emergency_stop(),
+                 session_invalid=state.get_session_invalid())
     if mode == "DISABLED":
+        trace["outcome"] = 'disabled'
         return
     if state.is_emergency_stop():
+        trace["outcome"] = 'estop'
         return
     if state.get_session_invalid():
+        trace["outcome"] = 'session_invalid'
         return
 
     try:
         kite = get_session_manager().get_kite()
     except Exception as exc:
         log.warning("%s kite unavailable: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'kite_unavailable'
         return
 
     fut_inst = _resolve_fut_inst(session_factory)
     if fut_inst is None:
         log.warning("%s no front-month FUT instrument", _LOG_PREFIX)
+        trace["outcome"] = 'no_future'
         return
     fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
 
@@ -376,21 +393,27 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         fut_quote = throttled_quote_call(kite.quote, [fut_full]).get(fut_full) or {}
     except Exception as exc:
         log.debug("%s F fetch failed: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'f_fetch_failed'
         return
 
     now = datetime.now(IST)
     tun = hedge_tunables.all_effective(settings, "goldm_fastmove")
 
+    trace.update(now=now, thr={5: tun["t5min_inr"], 10: tun["t10min_inr"],
+                               15: tun["t15min_inr"]},
+                 hard=(tun["hard_inr"], tun["hard_lookback_min"]))
     hedge_state = _load_state(settings)
 
     # Stale prints repeat the previous close; a window full of them turns the
     # session gap into a phantom fast move. This guard closes every short leg
     # on breach, so a false positive is expensive.
     feed = feed_health.assess(settings, fut_quote, hedge_state, now, _LOG_PREFIX)
+    trace["feed_live"] = feed.live
     if not feed.live:
         if hedge_state.get("prices"):
             hedge_state["prices"] = []
         _save_state(settings, hedge_state)
+        trace["outcome"] = 'feed_dead'
         return
     F_now = feed.F
     if feed.should_reanchor and hedge_state.get("prices"):
@@ -416,17 +439,21 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
     # Already triggered today: keep polling (observability), save state, do not
     # act. Manual /control reset is the only way to re-arm.
+    trace.update(prices=list(prices), F_now=F_now,
+                 latched=bool(hedge_state.get("triggered")))
     if hedge_state.get("triggered"):
         _save_state(settings, hedge_state)
         # Debug-level so we don't spam INFO log every 10 sec after trigger.
         log.debug("%s post-trigger poll — F=%.0f (already triggered %s: %s)",
                   _LOG_PREFIX, F_now, hedge_state.get("triggered_at"),
                   hedge_state.get("triggered_reason"))
+        trace["outcome"] = 'latched'
         return
 
     breaches = _check_rules(prices, F_now, now, tun)
     if not breaches:
         _save_state(settings, hedge_state)
+        trace["outcome"] = 'below_trigger'
         return
 
     # First-to-fire wins for reason label; the message lists all breaches.
@@ -437,6 +464,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         log.warning("%s   also: %s — %s", _LOG_PREFIX, b["rule"], b["detail"])
 
     hedge_state["triggered"] = True
+    trace["outcome"] = f"triggered:{mode.lower()}"
     hedge_state["triggered_at"] = now.isoformat()
     hedge_state["triggered_reason"] = reason
 

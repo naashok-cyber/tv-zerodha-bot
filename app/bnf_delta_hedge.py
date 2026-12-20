@@ -125,6 +125,15 @@ def run_bnf_hedge_job(settings: Any, session_factory: Any) -> None:
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
+    from app import guardian
+    trace: dict = {"outcome": "exception"}
+    try:
+        _run_traced(settings, session_factory, trace)
+    finally:
+        guardian.shadow("bnf_band", trace, settings)
+
+
+def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
     from app import hedge_tunables, state
     from app.config import IST
     from app.greeks import compute_delta
@@ -133,24 +142,30 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     from app.storage import ClosedTrade, Instrument, Order, Position
 
     if not state.is_bnf_hedge_enabled(getattr(settings, "BNF_HEDGE_ENABLED", False)):
+        trace["outcome"] = 'disabled'
         return
+    trace.update(estop=state.is_emergency_stop(), session_invalid=state.get_session_invalid())
     if state.is_emergency_stop():
         log.debug("%s emergency stop — skipping", _LOG_PREFIX)
+        trace["outcome"] = 'estop'
         return
     if state.get_session_invalid():
         log.debug("%s session invalid — skipping", _LOG_PREFIX)
+        trace["outcome"] = 'session_invalid'
         return
 
     try:
         kite = get_session_manager().get_kite()
     except Exception as exc:
         log.warning("%s kite unavailable: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'kite_unavailable'
         return
 
     try:
         positions = kite.positions().get("net", []) or []
     except Exception as exc:
         log.warning("%s kite.positions() failed: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'positions_failed'
         return
 
     now = datetime.now(IST)
@@ -173,11 +188,14 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         and p["tradingsymbol"].endswith("FUT")
     ]
 
+    trace.update(now=now, tun=dict(tun), legs=len(bnf_opts) + len(bnf_futs), opts=len(bnf_opts))
     if not bnf_opts and not bnf_futs:
         log.debug("%s no open BNF legs — nothing to hedge", _LOG_PREFIX)
+        trace["outcome"] = 'no_legs'
         return
     if not bnf_opts:
         log.debug("%s only futures — no delta drift to chase on 1-δ book", _LOG_PREFIX)
+        trace["outcome"] = 'no_options'
         return
 
     # Spot for F. Key must be the exact string Kite exposes for the index.
@@ -185,9 +203,11 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         F = float(throttled_quote_call(kite.ltp, [_SPOT_KEY])[_SPOT_KEY]["last_price"])
     except Exception as exc:
         log.warning("%s spot fetch failed: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'f_fetch_failed'
         return
     if F <= 0:
         log.warning("%s spot invalid (%s) — skipping", _LOG_PREFIX, F)
+        trace["outcome"] = 'f_invalid'
         return
 
     with session_factory() as session:
@@ -197,6 +217,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         ).first()
         if sample is None or sample.expiry is None:
             log.warning("%s no instrument row for %s", _LOG_PREFIX, bnf_opts[0]["tradingsymbol"])
+            trace["outcome"] = 'no_instrument'
             return
         opt_expiry = sample.expiry
 
@@ -205,11 +226,13 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         expiry_dt = datetime.combine(opt_expiry, dtime(close_h, close_m), tzinfo=IST)
         T = (expiry_dt - now).total_seconds() / 31_557_600.0
         min_days = float(getattr(settings, "BNF_HEDGE_MIN_T_DAYS", 1.0))
+        trace.update(T=T, min_t=min_days / 365.0)
         if T <= (min_days / 365.0):
             log.info(
                 "%s T=%.4fy (<%.2fd min) — skipping near-expiry (gamma bomb)",
                 _LOG_PREFIX, T, min_days,
             )
+            trace["outcome"] = 'near_expiry'
             return
 
         # Batch LTP fetch for all option legs
@@ -218,6 +241,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             ltp_resp = throttled_quote_call(kite.ltp, leg_fulls)
         except Exception as exc:
             log.warning("%s ltp batch failed: %s", _LOG_PREFIX, exc)
+            trace["outcome"] = 'ltp_failed'
             return
 
         total_delta = 0.0
@@ -270,6 +294,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         if not per_leg and not bnf_futs:
             log.warning("%s no leg deltas computed — skipping", _LOG_PREFIX)
+            trace["outcome"] = 'no_priced_legs'
             return
 
         band = float(tun["band_units"])
@@ -282,6 +307,9 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         # ── Circuit breakers ────────────────────────────────────────────────
         # Freeze near NSE close — a hedge placed at 15:20 gets marked-to-close
         # 10 min later, paying spread for no benefit.
+        trace.update(total_delta=total_delta, band=band, close=settings.SESSION_CLOSE_NSE,
+                     freeze_bypass=float(getattr(settings, "BNF_HEDGE_FREEZE_BYPASS_MULT", 3.0)),
+                     cooldown_bypass=float(getattr(settings, "BNF_HEDGE_COOLDOWN_BYPASS_MULT", 2.0)))
         freeze_min = int(tun["freeze_before_min"])
         freeze_bypass = float(getattr(settings, "BNF_HEDGE_FREEZE_BYPASS_MULT", 3.0))
         if freeze_min > 0:
@@ -294,16 +322,20 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                     "%s [FREEZE] within %d min of %s close — holding (δ=%+.0f)",
                     _LOG_PREFIX, freeze_min, settings.SESSION_CLOSE_NSE, total_delta,
                 )
+                trace["outcome"] = 'freeze'
                 return
 
         hedge_state = _load_state(settings)
         # Daily hedge cap — spend guardrail against a runaway trend day
+        trace.update(hedges_today=int(hedge_state.get("hedges_today", 0)),
+                     last_hedge_at=hedge_state.get("last_hedge_at"))
         daily_cap = int(tun["max_hedges_per_day"])
         if daily_cap > 0 and int(hedge_state.get("hedges_today", 0)) >= daily_cap:
             log.info(
                 "%s daily cap reached (%d hedges today) — holding",
                 _LOG_PREFIX, daily_cap,
             )
+            trace["outcome"] = 'daily_cap'
             return
 
         # Cooldown — one hedge, then let the move develop
@@ -321,9 +353,11 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                     "%s [COOLDOWN] last hedge %.1f min ago (<%d) — holding (δ=%+.0f)",
                     _LOG_PREFIX, since, cooldown_min, total_delta,
                 )
+                trace["outcome"] = 'cooldown'
                 return
 
         if abs(total_delta) <= band:
+            trace["outcome"] = 'inside_band'
             return
 
         # ── Decide the hedge ────────────────────────────────────────────────
@@ -334,6 +368,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         if primary_inst is None:
             log.warning("%s no ATM %s strike for %s — skipping",
                         _LOG_PREFIX, primary_type, opt_expiry)
+            trace["outcome"] = 'no_atm'
             return
 
         # Estimate expected δ change from the SELL (log-only; sizing is fixed 1 lot)
@@ -370,6 +405,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"est δ after:  {est_projected:+.0f}\n"
                 f"band: ±{band:.0f}",
             )
+            trace["outcome"] = 'dry_run'
             return
 
         oid, mode, action_desc, final_inst, final_side, final_qty, final_added = _try_hedge(
@@ -389,6 +425,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"Tried SELL {primary_inst.tradingsymbol} → BUY opposite. "
                 f"All rejected. Manual attention required.",
             )
+            trace["outcome"] = 'all_failed'
             return
 
         # Bookkeeping: update matching Position if it exists so EOD squareoff
@@ -424,6 +461,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         # Persist state
         hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
+        trace["outcome"] = "hedged:sell"
         hedge_state["last_hedge_at"] = now.isoformat()
         _save_state(settings, hedge_state)
 

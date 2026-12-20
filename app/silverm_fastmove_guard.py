@@ -311,6 +311,15 @@ def _resolve_fut_inst(session_factory: Any):
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
+    from app import guardian
+    trace: dict = {"outcome": "exception"}
+    try:
+        _run_traced(settings, session_factory, trace)
+    finally:
+        guardian.shadow("silverm_fastmove", trace, settings)
+
+
+def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
     from app import feed_health, state
     from app.config import IST
     from app.kite_session import get_session_manager
@@ -319,15 +328,22 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     if not state.is_silverm_fastmove_enabled(
         getattr(settings, "SILVERM_FASTMOVE_ENABLED", False)
     ):
+        trace["outcome"] = 'disabled'
         return
     mode = state.get_silverm_fastmove_mode(
         getattr(settings, "SILVERM_FASTMOVE_MODE", "AUTO")
     )
+    trace.update(mode=mode, estop=state.is_emergency_stop(),
+                 session_invalid=state.get_session_invalid(), clock=datetime.now(IST),
+                 start_time=str(getattr(settings, "SILVERM_ENGINE_START_TIME", "09:10")))
     if mode == "DISABLED":
+        trace["outcome"] = 'disabled'
         return
     if state.is_emergency_stop():
+        trace["outcome"] = 'estop'
         return
     if state.get_session_invalid():
+        trace["outcome"] = 'session_invalid'
         return
 
     # Before the session floor the FUT LTP is just yesterday's close. Recording
@@ -342,16 +358,19 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             st["prices"] = []
             _save_state(settings, st)
             log.info("%s pre-open — cleared %d stale sample(s)", _LOG_PREFIX, stale)
+        trace["outcome"] = 'pre_open'
         return
 
     try:
         kite = get_session_manager().get_kite()
     except Exception as exc:
         log.debug("%s kite unavailable: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'kite_unavailable'
         return
 
     fut_inst = _resolve_fut_inst(session_factory)
     if fut_inst is None:
+        trace["outcome"] = 'no_future'
         return
     fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
 
@@ -359,6 +378,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         fut_quote = throttled_quote_call(kite.quote, [fut_full]).get(fut_full) or {}
     except Exception as exc:
         log.debug("%s F fetch failed: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'f_fetch_failed'
         return
 
     now = datetime.now(IST)
@@ -367,11 +387,17 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     # A dead feed repeats the previous session's close. Banking those samples
     # fills the window with one flat price, and the first real print then reads
     # as a fast move — that is the session gap, not a 5-min move.
+    trace.update(now=now, hard=None, thr={
+        5: float(settings.SILVERM_FASTMOVE_5MIN_INR),
+        10: float(settings.SILVERM_FASTMOVE_10MIN_INR),
+        15: float(settings.SILVERM_FASTMOVE_15MIN_INR)})
     feed = feed_health.assess(settings, fut_quote, st, now, _LOG_PREFIX)
+    trace["feed_live"] = feed.live
     if not feed.live:
         if st.get("prices"):
             st["prices"] = []
         _save_state(settings, st)
+        trace["outcome"] = 'feed_dead'
         return
     F_now = feed.F
     if feed.should_reanchor and st.get("prices"):
@@ -391,9 +417,14 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     prices = [p for p in prices if datetime.fromisoformat(p["ts"]) >= prune_before]
     st["prices"] = prices
 
+    trace.update(prices=list(prices), F_now=F_now, fires_today=int(st.get("fires_today", 0)),
+                 last_fire_at=st.get("last_fire_at"),
+                 max_fires=int(settings.SILVERM_FASTMOVE_MAX_FIRES_PER_DAY),
+                 cooldown_min=int(settings.SILVERM_FASTMOVE_COOLDOWN_MIN))
     breaches = _check_rules(prices, F_now, now, settings)
     if not breaches:
         _save_state(settings, st)
+        trace["outcome"] = 'below_trigger'
         return
 
     # Cap + cooldown
@@ -401,6 +432,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     if int(st.get("fires_today", 0)) >= max_fires:
         log.debug("%s daily cap %d reached — holding", _LOG_PREFIX, max_fires)
         _save_state(settings, st)
+        trace["outcome"] = 'daily_cap'
         return
 
     cooldown_min = int(settings.SILVERM_FASTMOVE_COOLDOWN_MIN)
@@ -411,6 +443,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             if since < cooldown_min:
                 log.debug("%s [COOLDOWN] last fire %.1fm ago (< %d)", _LOG_PREFIX, since, cooldown_min)
                 _save_state(settings, st)
+                trace["outcome"] = 'cooldown'
                 return
         except (ValueError, TypeError):
             pass
@@ -432,6 +465,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         lines.append("")
         lines.append("<b>ALERT mode</b> — no orders. Flip to AUTO on /control if you want auto-δ-neutralize.")
         _telegram(settings, "\n".join(lines))
+        trace["outcome"] = 'triggered:alert'
         return
 
     # AUTO mode: compute δ, pick wing, place BUY.
@@ -440,6 +474,8 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     book_delta_kg, opts, opt_expiry, F_priced, bd = _compute_book_delta(
         kite, session_factory, settings, F_now, now, fut_inst.tradingsymbol
     )
+    trace.update(book_delta=book_delta_kg, opts=len(opts or []),
+                 residual=float(settings.SILVERM_FASTMOVE_RESIDUAL_KG))
     if book_delta_kg is None:
         log.error("%s could not compute book δ — abort", _LOG_PREFIX)
         _telegram(
@@ -447,6 +483,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             f"<b>[SILVERM fast-move · FAILED]</b>\nF=₹{F_now:,.0f}/kg\n{reason}\n"
             f"Could not compute book δ. Manual attention.",
         )
+        trace["outcome"] = 'delta_failed'
         return
 
     residual_kg = float(settings.SILVERM_FASTMOVE_RESIDUAL_KG)
@@ -460,6 +497,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             f"<b>[SILVERM fast-move · SKIPPED]</b>\nF=₹{F_now:,.0f}/kg\n{reason}\n"
             f"Book δ={book_delta_kg:+.2f} kg — already within ±{residual_kg} kg. No order.",
         )
+        trace["outcome"] = 'near_neutral'
         return
 
     if not opts:
@@ -469,6 +507,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             f"<b>[SILVERM fast-move · SKIPPED]</b>\nF=₹{F_now:,.0f}/kg\n{reason}\n"
             f"Book has no open SILVERM options — can't BUY wing. Manual attention.",
         )
+        trace["outcome"] = 'no_options'
         return
 
     # Same ladder as the main hedge: SELL the deficit-side option for credit,
@@ -493,6 +532,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         _save_state(settings, st)
         if rr.ok:
             _sync_main_anchor(kite, settings, fut_inst.tradingsymbol, F_now)
+        trace["outcome"] = ("hedged:roll" if rr.ok else "roll_dry_run")
         return
     # None (nothing deep ITM / rung off) or every buy-back failed → ladder.
 
@@ -507,6 +547,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         st["fires_today"] = int(st.get("fires_today", 0)) + 1
         st["last_fire_at"] = now.isoformat()
         _save_state(settings, st)
+        trace["outcome"] = 'dry_run'
         return
 
     with session_factory() as session:
@@ -536,6 +577,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             f"Book δ={book_delta_kg:+.2f} kg | tried SELL → BUY opposite → futures "
             f"(mode={result.mode}). Manual attention.",
         )
+        trace["outcome"] = 'all_failed'
         return
 
     projected_residual_kg = book_delta_kg + result.added_delta
@@ -575,3 +617,4 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     lines.append(f"δ before: {book_delta_kg:+.2f} kg → est after: {projected_residual_kg:+.2f} kg")
     lines.append(f"fires today: {st['fires_today']}/{max_fires} · main anchor advanced")
     _telegram(settings, "\n".join(lines))
+    trace["outcome"] = "hedged:ladder"

@@ -13,6 +13,13 @@ the book's rule to decide from that same trace — so the comparison costs no
 quote, no second cron and no race on the quote bucket. Disagreements are
 written to the ledger one by one; agreements are counted.
 
+Rules today: fmove (GOLDM, SILVERM, CRUDEOILM and NG F-move), band (NG and
+CRUDEOILM δ band), fastmove (GOLDM and SILVERM fast-move guards), ladder
+(SILVERM expiry day), bnf (BANKNIFTY band). Two pieces were already written as
+pure planners and need no shadow — comparing a function with itself proves
+nothing: `itm_roll.plan` (deep-ITM roll) and `vega_guard.step` / `plan_step`
+(IV episodes). They move under app/guardian/ when their callers cut over.
+
 Cutover order (roadmap): GOLDM, SILVERM, CRUDEOILM, NG last. A book cuts over
 after five sessions with zero unexplained differences — `report()` says
 which books are there.
@@ -41,6 +48,7 @@ class Intent:
       ANCHOR   — set the reference price, place nothing
       ADVANCE  — move the reference to F without an order (book near neutral)
       HEDGE    — cancel `details["delta"]` of book δ, using `details["tiers"]`
+      TRIGGER  — a fast-move guard fires (`details["tiers"]` = [mode])
       UNKNOWN  — the observation is incomplete (a quote failed); no verdict
     """
     action: str
@@ -53,19 +61,21 @@ class Intent:
 _DATA_FAILURES = frozenset({
     "kite_unavailable", "positions_failed", "no_future", "f_fetch_failed",
     "f_invalid", "ltp_failed", "no_instrument", "no_priced_legs", "exception",
-    "quote_failed",
+    "quote_failed", "delta_failed", "no_month",
 })
 # The band engine handed the tick to vega_guard (its own rule, not yet ported).
 _DELEGATED = frozenset({"vega_hedged", "vega_deferred", "vega_rebalance"})
 _HOLDS = frozenset({
     "disabled", "estop", "session_invalid", "no_legs", "no_options", "feed_dead",
     "freeze", "daily_cap", "cooldown", "below_trigger", "near_expiry", "vega_guard",
-    "inside_band", "reversion", "deferred",
+    "inside_band", "reversion", "deferred", "latched", "pre_open",
+    "skew_cap",
 })
-_ADVANCES = frozenset({"near_neutral", "reverting"})
+_ADVANCES = frozenset({"near_neutral", "reverting", "dust"})
 # Outcomes where the engine decided to hedge but placed nothing for a reason
 # that is execution, not policy: paper mode, or a roll that only logged.
-_HEDGE_NOT_PLACED = frozenset({"dry_run", "roll_dry_run", "all_failed", "no_side_legs"})
+_HEDGE_NOT_PLACED = frozenset({"dry_run", "roll_dry_run", "all_failed", "no_side_legs",
+                               "no_atm"})
 
 
 def _old_intent(outcome: str) -> tuple[str, str, str | None]:
@@ -78,6 +88,8 @@ def _old_intent(outcome: str) -> tuple[str, str, str | None]:
         return "ANCHOR", "", None
     if outcome in _ADVANCES:
         return "ADVANCE", outcome, None
+    if outcome.startswith("triggered:"):
+        return "TRIGGER", "", outcome.split(":", 1)[1]
     if outcome.startswith("hedged:"):
         return "HEDGE", "", outcome.split(":", 1)[1]
     if outcome in _HEDGE_NOT_PLACED:
@@ -94,7 +106,7 @@ def compare(new: Intent, outcome: str) -> tuple[str, str]:
         return "differ", f"rule={new.action}:{new.reason} old={outcome}"
     if new.action in ("HOLD", "ADVANCE") and new.reason != old_reason:
         return "differ", f"{new.action.lower()} reason rule={new.reason} old={old_reason}"
-    if (new.action == "HEDGE" and tier is not None and "tiers" in new.details
+    if (new.action in ("HEDGE", "TRIGGER") and tier is not None and "tiers" in new.details
             and tier not in new.details["tiers"]):
         return "differ", f"old filled via {tier}, rule allows {new.details.get('tiers')}"
     return "agree", ""
@@ -103,16 +115,23 @@ def compare(new: Intent, outcome: str) -> tuple[str, str]:
 def _rules() -> dict[str, Callable[[dict], Intent]]:
     from functools import partial
 
-    from app.guardian import band, fmove, goldm
+    from app.guardian import band, bnf, fastmove, fmove, goldm, ladder
     rules: dict[str, Callable[[dict], Intent]] = {
         book: partial(fmove.decide, spec) for book, spec in fmove.SPECS.items()}
     rules["goldm"] = goldm.decide          # its own module, so a test can swap it
     rules["ng_band"] = band.decide
+    rules["silverm_ladder"] = ladder.decide
+    rules["bnf_band"] = bnf.decide
+    rules.update({b: partial(fastmove.decide, sp) for b, sp in fastmove.SPECS.items()})
     rules["crudeoilm_band"] = band.decide
     return rules
 
 
 RULES = _rules
+
+# Roadmap order: GOLDM first, NG last; each book's guards follow its main hedge.
+CUTOVER_ORDER = ["goldm", "goldm_fastmove", "silverm", "silverm_fastmove", "silverm_ladder",
+                 "crudeoilm_fmove", "crudeoilm_band", "ng_fmove", "ng_band", "bnf_band"]
 
 
 # ── Tallies: agreements are counted, not logged ──────────────────────────────
@@ -239,5 +258,4 @@ def report(days: int = 10) -> dict:
         streak = b["sessions"][-b["clean_streak"]:] if b["clean_streak"] else []
         b["ready"] = b["clean_streak"] >= 5 and any(s["decisions"] for s in streak)
     return {"books": books,
-            "cutover_order": ["goldm", "silverm", "crudeoilm_fmove", "crudeoilm_band",
-                              "ng_fmove", "ng_band"]}
+            "cutover_order": CUTOVER_ORDER}

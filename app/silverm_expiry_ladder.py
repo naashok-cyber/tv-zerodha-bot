@@ -105,6 +105,15 @@ def run_silverm_ladder_job(settings: Any, session_factory: Any) -> None:
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
+    from app import guardian
+    trace: dict = {"outcome": "exception"}
+    try:
+        _run_traced(settings, session_factory, trace)
+    finally:
+        guardian.shadow("silverm_ladder", trace, settings)
+
+
+def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
     from app import state
     from app.config import IST
     from app.delta_hedge import _limit_then_market
@@ -116,12 +125,16 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     if not state.is_silverm_ladder_enabled(
         getattr(settings, "SILVERM_LADDER_ENABLED", False)
     ):
+        trace["outcome"] = 'disabled'
         return
+    trace.update(estop=state.is_emergency_stop(), session_invalid=state.get_session_invalid())
     if state.is_emergency_stop():
         log.debug("%s emergency stop — skipping", _LOG_PREFIX)
+        trace["outcome"] = 'estop'
         return
     if state.get_session_invalid():
         log.debug("%s session invalid — skipping", _LOG_PREFIX)
+        trace["outcome"] = 'session_invalid'
         return
 
     # Hard date gate — critical. Must match TODAY exactly. Empty = never fires.
@@ -129,23 +142,27 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     active_date_s = getattr(settings, "SILVERM_LADDER_ACTIVE_DATE", "") or ""
     if not active_date_s:
         log.debug("%s SILVERM_LADDER_ACTIVE_DATE empty — never fires", _LOG_PREFIX)
+        trace["outcome"] = 'disabled'
         return
     today_s = now.date().isoformat()
     if active_date_s != today_s:
         log.debug("%s ACTIVE_DATE=%s ≠ today=%s — skipping",
                   _LOG_PREFIX, active_date_s, today_s)
+        trace["outcome"] = 'disabled'
         return
 
     try:
         kite = get_session_manager().get_kite()
     except Exception as exc:
         log.warning("%s kite unavailable: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'kite_unavailable'
         return
 
     try:
         positions = kite.positions().get("net", []) or []
     except Exception as exc:
         log.warning("%s kite.positions() failed: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = 'positions_failed'
         return
 
     opts = [
@@ -162,8 +179,10 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         and _matches(p.get("tradingsymbol") or "")
         and p["tradingsymbol"].endswith("FUT")
     ]
+    trace.update(now=now, opts=len(opts))
     if not opts:
         log.debug("%s no SILVERM options open — nothing to rebalance", _LOG_PREFIX)
+        trace["outcome"] = 'no_options'
         return
 
     with session_factory() as session:
@@ -173,6 +192,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         )
         if fut_inst is None:
             log.warning("%s no FUT instrument — skipping", _LOG_PREFIX)
+            trace["outcome"] = 'no_future'
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
         leg_fulls = [f"{_EXCHANGE}:{p['tradingsymbol']}" for p in opts]
@@ -180,13 +200,23 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             ltp_resp = throttled_quote_call(kite.ltp, [fut_full] + leg_fulls)
         except Exception as exc:
             log.warning("%s ltp batch failed: %s", _LOG_PREFIX, exc)
+            trace["outcome"] = 'ltp_failed'
             return
         F_now = float(ltp_resp.get(fut_full, {}).get("last_price") or 0)
         if F_now <= 0:
             log.warning("%s F invalid (%s) — skipping", _LOG_PREFIX, F_now)
+            trace["outcome"] = 'f_invalid'
             return
 
         ladder_state = _load_state(settings)
+        trace.update(state=dict(ladder_state), F_now=F_now, fut_symbol=fut_inst.tradingsymbol, p={
+            "freeze_min": int(getattr(settings, "SILVERM_LADDER_FREEZE_BEFORE_MIN", 30)),
+            "squareoff": settings.STRADDLE_SQUAREOFF_TIME,
+            "cap": getattr(settings, "SILVERM_LADDER_MAX_HEDGES_PER_DAY", 0),
+            "cooldown_min": getattr(settings, "SILVERM_LADDER_COOLDOWN_MIN", 0),
+            "trigger": getattr(settings, "SILVERM_LADDER_TRIGGER_INR", None),
+            "skew_cap": getattr(settings, "SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG", None),
+            "min_prem": getattr(settings, "SILVERM_LADDER_MIN_PREMIUM_PER_KG", 0)})
         F_anchor = ladder_state.get("F_anchor")
         # The anchor is a price on one contract. When the book rolls to a new
         # option month the resolved future rolls with it, and the basis between
@@ -213,6 +243,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"Cap: {settings.SILVERM_LADDER_MAX_HEDGES_PER_DAY} fires today, "
                 f"cooldown {settings.SILVERM_LADDER_COOLDOWN_MIN}min.",
             )
+            trace["outcome"] = 'anchor'
             return
 
         # Freeze before squareoff.
@@ -228,6 +259,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                     log.info("%s [FREEZE] within %d min of %s — holding (F=%.0f, anchor=%.0f)",
                              _LOG_PREFIX, freeze_min, settings.STRADDLE_SQUAREOFF_TIME,
                              F_now, F_anchor)
+                    trace["outcome"] = 'freeze'
                     return
             except ValueError:
                 log.warning("%s [FREEZE] bad STRADDLE_SQUAREOFF_TIME=%r",
@@ -237,6 +269,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         daily_cap = int(settings.SILVERM_LADDER_MAX_HEDGES_PER_DAY)
         if daily_cap > 0 and int(ladder_state.get("hedges_today", 0)) >= daily_cap:
             log.info("%s daily cap %d reached — holding", _LOG_PREFIX, daily_cap)
+            trace["outcome"] = 'daily_cap'
             return
 
         # Cooldown.
@@ -248,6 +281,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 if since < cooldown_min:
                     log.info("%s [COOLDOWN] last fire %.1f min ago (< %d) — holding",
                              _LOG_PREFIX, since, cooldown_min)
+                    trace["outcome"] = 'cooldown'
                     return
             except (ValueError, TypeError):
                 log.warning("%s [COOLDOWN] unparseable last_hedge_at=%r",
@@ -259,6 +293,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         log.info("%s F=%.0f anchor=%.0f move=%+.0f (trigger ±%.0f)",
                  _LOG_PREFIX, F_now, F_anchor, move, trigger)
         if abs(move) < trigger:
+            trace["outcome"] = 'below_trigger'
             return
 
         # Book |δ| safety gate — skip if already too skewed.
@@ -267,8 +302,10 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         # the strike it sold. See silverm_delta_hedge.book_delta.
         from app.silverm_delta_hedge import book_delta
         bd = book_delta(kite, session, settings, opts, futs, now, ltp_resp, _LOG_PREFIX)
+        trace.update(month=bd.hedge_expiry is not None, book_delta=bd.total_kg)
         if bd.hedge_expiry is None:
             log.warning("%s no open option month — skipping", _LOG_PREFIX)
+            trace["outcome"] = 'no_month'
             return
         opt_expiry = bd.hedge_expiry
         book_delta_kg = bd.total_kg
@@ -287,6 +324,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             )
             # Do NOT advance anchor here — leave the trigger armed for a later
             # manual close that brings |δ| back below the cap.
+            trace["outcome"] = 'skew_cap'
             return
 
         # ── Pick side + new-ATM strike ──────────────────────────────────────
@@ -310,6 +348,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         if new_inst is None:
             log.warning("%s no %s instrument at K=%d for expiry %s — skipping",
                         _LOG_PREFIX, opt_type, K_new, opt_expiry)
+            trace["outcome"] = 'no_instrument'
             return
 
         # Get its LTP + premium check
@@ -318,10 +357,13 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             new_ltp = float(kite.ltp([new_full]).get(new_full, {}).get("last_price") or 0)
         except Exception as exc:
             log.warning("%s LTP fetch for %s failed: %s", _LOG_PREFIX, new_inst.tradingsymbol, exc)
+            trace["outcome"] = 'ltp_failed'
             return
         if new_ltp <= 0:
             log.warning("%s LTP zero for %s — skipping", _LOG_PREFIX, new_inst.tradingsymbol)
+            trace["outcome"] = 'ltp_failed'
             return
+        trace["premium"] = new_ltp
         min_prem = float(settings.SILVERM_LADDER_MIN_PREMIUM_PER_KG)
         if new_ltp < min_prem:
             log.info("%s [DUST-SKIP] premium ₹%.1f < ₹%.0f — advancing anchor, no fire",
@@ -330,6 +372,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             # re-triggering on the same move.
             ladder_state["F_anchor"] = F_now
             _save_state(settings, ladder_state)
+            trace["outcome"] = 'dust'
             return
 
         log.info("%s FIRE %s: SELL 1 lot %s (ltp=₹%.1f) | book δ=%+.2f kg (safe) | move %+.0f",
@@ -343,6 +386,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f}) | book δ={book_delta_kg:+.2f}kg\n"
                 f"Credit ≈ ₹{new_ltp * lot_units:,.0f}",
             )
+            trace["outcome"] = 'dry_run'
             return
 
         qty = 1 * new_inst.lot_size  # MCX opt lot_size = 1
@@ -357,6 +401,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"Wanted: SELL 1 lot {new_inst.tradingsymbol} | mode: {mode}\n"
                 f"Manual attention required.",
             )
+            trace["outcome"] = 'all_failed'
             return
 
         # Mirror to Position table so EOD squareoff sees the new short.
@@ -401,3 +446,4 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             f"Fire #{ladder_state['hedges_today']}/{daily_cap} today | oid: {oid}\n"
             f"New anchor: {F_now:.0f}",
         )
+        trace["outcome"] = "hedged:sell"
