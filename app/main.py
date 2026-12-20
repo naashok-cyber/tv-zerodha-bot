@@ -5366,6 +5366,79 @@ async def aegis_setup(request: Request, _: None = Depends(_auth_guard),
                        paper=_dry_run(settings), live_allowed=_instance.live_allowed(settings))
 
 
+def _tunables_json(settings: Settings, slug: str) -> dict | None:
+    """One engine's thresholds for the app: value, .env default, bounds, unit."""
+    from app import hedge_tunables
+    eng = hedge_tunables.get_engine(slug)
+    if eng is None:
+        return None
+    try:
+        vals = hedge_tunables.all_effective(settings, slug)
+    except Exception:
+        log.exception("[aegis] tunables for %s failed", slug)
+        return None
+    items = []
+    for t in eng.tunables:
+        try:
+            default = t.coerce(getattr(settings, t.env_attr))
+        except Exception:
+            default = None
+        items.append({"key": t.key, "label": t.label, "unit": t.unit, "note": t.note,
+                      "kind": t.kind, "lo": t.lo, "hi": t.hi, "step": t.step,
+                      "value": vals[t.key], "default": default,
+                      "overridden": hedge_tunables.is_overridden(slug, t.key)})
+    return {"slug": slug, "title": eng.title, "items": items}
+
+
+def _apply_hedge_tunables(settings: Settings, slug: str, values: dict, reset: bool) -> list[str]:
+    """Store one engine's edited thresholds (clamped); a value equal to the .env
+    default clears its override. Shared by the /control form and the app."""
+    from app import hedge_tunables
+    engine = hedge_tunables.get_engine(slug)
+    if reset:
+        state.clear_hedge_tunables(slug)
+        log.info("[hedge_tunables] %s reset to .env defaults", slug)
+        return ["reset"]
+    applied: list[str] = []
+    for tun in engine.tunables:
+        raw = str(values.get(tun.key, "")).strip()
+        if not raw:
+            continue
+        val = hedge_tunables.coerce(slug, tun.key, raw)
+        if val is None:
+            continue
+        if val == tun.coerce(getattr(settings, tun.env_attr)):
+            state.set_hedge_tunable(slug, tun.key, None)
+        else:
+            state.set_hedge_tunable(slug, tun.key, val)
+            applied.append(f"{tun.key}={val}")
+    log.info("[hedge_tunables] %s updated: %s", slug, ", ".join(applied) or "(no changes)")
+    return applied
+
+
+@app.post("/api/tunables/{slug}")
+async def aegis_update_tunables(
+    slug: str, request: Request, _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> JSONResponse:
+    """The app's threshold editor. JSON in ({"values": {...}} or {"reset": true}),
+    the engine's resolved thresholds out. Applies from the next rebalance."""
+    from app import hedge_tunables
+    if hedge_tunables.get_engine(slug) is None:
+        return JSONResponse({"error": f"unknown hedge engine {slug!r}"}, status_code=404)
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "expected a JSON object"}, status_code=400)
+    values = body.get("values") or {}
+    if not isinstance(values, dict):
+        return JSONResponse({"error": "values must be an object"}, status_code=400)
+    applied = _apply_hedge_tunables(settings, slug, values, bool(body.get("reset")))
+    return JSONResponse({"applied": applied, "tunables": _tunables_json(settings, slug)})
+
+
 @app.get("/api/app/autopilot")
 async def aegis_autopilot(_: None = Depends(_auth_guard),
                           settings: Settings = Depends(get_current_settings)) -> JSONResponse:
@@ -5374,6 +5447,11 @@ async def aegis_autopilot(_: None = Depends(_auth_guard),
     from app import switches as _sw
     from app.guardian import authority
     rows = _sw.all_states(settings)
+    for r in rows:
+        sw = _sw.get_switch(r["key"])
+        slug = sw.tunables_slug if sw else None
+        if slug:
+            r["tunables"] = _tunables_json(settings, slug)
     try:
         guard = authority.status()
     except Exception:
@@ -5933,27 +6011,9 @@ async def update_hedge_tunables(
         return Response(status_code=404, content=f"unknown hedge engine {slug!r}")
 
     form = await request.form()
-    if str(form.get("reset", "")) == "1":
-        state.clear_hedge_tunables(slug)
-        log.info("[hedge_tunables] %s reset to .env defaults", slug)
-        return Response(status_code=302, headers={"Location": "/control#settings"})
-
-    applied: list[str] = []
-    for tun in engine.tunables:
-        raw = str(form.get(tun.key, "")).strip()
-        if not raw:
-            continue
-        val = hedge_tunables.coerce(slug, tun.key, raw)
-        if val is None:
-            continue
-        # An input matching the .env default clears the override rather than
-        # pinning it, so /control keeps showing where the value comes from.
-        if val == tun.coerce(getattr(settings, tun.env_attr)):
-            state.set_hedge_tunable(slug, tun.key, None)
-        else:
-            state.set_hedge_tunable(slug, tun.key, val)
-            applied.append(f"{tun.key}={val}")
-    log.info("[hedge_tunables] %s updated: %s", slug, ", ".join(applied) or "(no changes)")
+    # An input matching the .env default clears the override rather than
+    # pinning it, so /control keeps showing where the value comes from.
+    _apply_hedge_tunables(settings, slug, dict(form), str(form.get("reset", "")) == "1")
     return Response(status_code=302, headers={"Location": "/control#settings"})
 
 

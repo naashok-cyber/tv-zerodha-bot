@@ -118,3 +118,57 @@ def test_autopilot_flags_double_hedging(client, monkeypatch):
     assert ng["double_hedging"] is True
     cr = next(b for b in d["books"] if b["name"] == "CRUDEOILM")
     assert cr["double_hedging"] is False
+
+
+# ── Per-scrip settings sheet ─────────────────────────────────────────────────
+
+@pytest.fixture
+def overrides_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(state, "_OVERRIDES_PATH", str(tmp_path / "overrides.json"))
+    state.clear_hedge_tunables("ng")
+    yield
+    state.clear_hedge_tunables("ng")
+
+
+def test_autopilot_carries_each_engines_thresholds(client, cfg):
+    from app import hedge_tunables
+    books = {b["name"]: b for b in client.get("/api/app/autopilot").json()["books"]}
+    band = next(s for s in books["NATURALGAS"]["switches"] if s["key"] == "ng_hedge")
+    t = band["tunables"]
+    assert t["slug"] == "ng"
+    keys = [i["key"] for i in t["items"]]
+    assert keys == [x.key for x in hedge_tunables.get_engine("ng").tunables]
+    first = t["items"][0]
+    assert {"value", "default", "lo", "hi", "step", "unit", "overridden"} <= set(first)
+    assert first["value"] == hedge_tunables.effective(cfg, "ng", first["key"])
+
+
+def test_app_saves_clamps_and_resets_thresholds(client, cfg, overrides_file):
+    from app import hedge_tunables
+    eng = hedge_tunables.get_engine("ng")
+    tun = eng.tunables[0]
+    r = client.post("/api/tunables/ng", json={"values": {tun.key: tun.hi * 10}})
+    assert r.status_code == 200
+    item = next(i for i in r.json()["tunables"]["items"] if i["key"] == tun.key)
+    assert item["value"] == tun.coerce(tun.hi) and item["overridden"]      # clamped to the rail
+    assert hedge_tunables.effective(cfg, "ng", tun.key) == tun.coerce(tun.hi)
+
+    r = client.post("/api/tunables/ng", json={"reset": True})
+    item = next(i for i in r.json()["tunables"]["items"] if i["key"] == tun.key)
+    assert not item["overridden"] and item["value"] == item["default"]
+
+
+def test_app_threshold_route_refuses_bad_input(client, overrides_file):
+    assert client.post("/api/tunables/nope", json={"values": {}}).status_code == 404
+    assert client.post("/api/tunables/ng", content="x",
+                       headers={"content-type": "application/json"}).status_code == 400
+    assert client.post("/api/tunables/ng", json={"values": [1]}).status_code == 400
+
+
+def test_threshold_route_is_behind_the_login_guard():
+    r = next(r for r in app.routes if getattr(r, "path", None) == "/api/tunables/{slug}")
+    assert _auth_guard in {d.call for d in r.dependant.dependencies}
+
+
+def test_shell_has_the_scrip_sheet(client):
+    assert 'id="scrip-sheet"' in client.get("/app").text

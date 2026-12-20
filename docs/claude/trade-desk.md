@@ -340,3 +340,16 @@ action posts to an existing route (`/api/switch/{key}`,
   `display:flex` and would otherwise open both sheets on load.
 - `/app/manifest.json` is public (scope `/app`); `/app` and the feed sit behind
   `_auth_guard`. /control stays live alongside for a month after the switch.
+- **Autopilot is per scrip** (Dec 2026, user feedback: hunting through one long
+  list was the problem). A tile per `_AEGIS_BOOKS` entry plus "Programs &
+  protection" (the unbooked switches); tapping one opens `#scrip-sheet` with
+  every switch of that scrip, each with its thresholds behind a summary row
+  (−/+ steppers, Save, Reset to defaults) and the scrip's Guardian rules. A
+  search box above the tiles filters every switch and threshold label. The feed
+  carries each switch's thresholds (`_tunables_json`, from the switch's
+  `tunables_slug`); the sheet saves through `POST /api/tunables/{slug}` (JSON),
+  which shares `_apply_hedge_tunables` with the `/control/hedge/{slug}` form, so
+  clamping and "equal to .env clears the override" behave the same in both.
+  Thresholds with unit `1/0` are hidden: that is the card's own toggle.
+- Type scale is 17px base (34px titles, 48px hero) — 15px read small on the
+  phone next to the desktop page.

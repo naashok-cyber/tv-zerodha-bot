@@ -301,42 +301,178 @@
   }
 
   // ── AUTOPILOT ──────────────────────────────────────────────────────────────
+  // A tile per scrip; tapping one opens a sheet with every option that scrip
+  // has — on/off switches, their thresholds, its Guardian rules. A search box
+  // finds any option across all of them.
+  const SCRIP_COLOR = { NATURALGAS: '#38BDF8', CRUDEOILM: '#F59E0B', GOLDM: '#EAB308',
+                        SILVERM: '#A3B1C6', BANKNIFTY: '#A78BFA', OTHER: '#4F8CFF' };
+  const txt = (html) => { const t = document.createElement('textarea'); t.innerHTML = html || ''; return t.value.replace(/<[^>]*>/g, ''); };
+  const short = (s) => { const n = txt(s.label).replace(/^(NATURALGAS|CRUDEOILM|GOLDM|SILVERM|BANKNIFTY)\s+/i, ''); return n.charAt(0).toUpperCase() + n.slice(1); };
+  // An engine's "Enabled 1/0" threshold is the toggle on its own card — not shown twice.
+  const knobs = (t) => (t ? t.items.filter((x) => x.unit !== '1/0') : []);
+  S.thrOpen = S.thrOpen || {};
   async function loadAuto() {
-    try { S.auto = await getJSON('/api/app/autopilot'); } catch (err) { S.autoError = err.message; }
+    try { S.auto = await getJSON('/api/app/autopilot'); S.autoError = null; } catch (err) { S.autoError = err.message; }
     renderAuto();
+    if (S.scrip && !$('#scrip-sheet').hidden) renderScrip();
+  }
+  function scrips() {
+    if (!S.auto) return [];
+    const list = S.auto.books.map((b) => ({ ...b }));
+    if (S.auto.other.length) {
+      list.push({ name: 'OTHER', label: 'Programs & protection', switches: S.auto.other, guardian: {},
+                  armed: S.auto.other.filter((s) => s.on).length, double_hedging: false });
+    }
+    return list;
   }
   function renderAuto() {
     const el = $('#tab-autopilot');
     if (!S.auto) { el.innerHTML = `<div class="h1">Autopilot</div><div class="card empty">${S.autoError ? esc(S.autoError) : 'Loading…'}</div>`; return; }
+    const had = document.activeElement && document.activeElement.id === 'auto-q';
     el.innerHTML = `<div class="h1">Autopilot</div>
-      <div class="muted small">Guardian watches every open leg. Each book has one policy; each rule below says what it will do.</div>
-      ${S.auto.books.map((b) => `
-        <div class="h2">${esc(b.label)} · ${b.armed} armed</div>
-        <div class="card">
-          ${b.double_hedging ? '<div class="small warn" style="padding-bottom:6px"><b>Double hedging.</b> The δ band and F-move both act on this book — allowed on purpose.</div>' : ''}
-          ${b.switches.map(swRow).join('')}
-          ${Object.entries(b.guardian).map(([gb, s]) => `<div class="gline">Guardian <b>${esc(gb)}</b>: ${
-            s.authority ? '<span class="pos">rule gates orders</span>' : 'shadow'} · ${s.clean_streak || 0}/5 clean sessions${
-            s.ready && !s.authority ? ` · <button class="btn" data-cut="${esc(gb)}" style="min-height:32px">Cut over</button>` : ''}${
-            s.authority ? ` · <button class="btn" data-uncut="${esc(gb)}" style="min-height:32px">Roll back</button>` : ''}</div>`).join('')}
-        </div>`).join('')}
-      ${S.auto.other.length ? `<div class="h2">Programs &amp; recording</div><div class="card">${S.auto.other.map(swRow).join('')}</div>` : ''}
-      <a class="btn wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/control#settings">Edit thresholds →</a>`;
-    $$('.toggle', el).forEach((t) => t.addEventListener('click', () => flip(t)));
-    $$('[data-cut]', el).forEach((b) => b.addEventListener('click', () => cut(b.dataset.cut, true)));
-    $$('[data-uncut]', el).forEach((b) => b.addEventListener('click', () => cut(b.dataset.uncut, false)));
+      <div class="muted">Tap a scrip to see and change everything it runs.</div>
+      <input class="search" id="auto-q" type="search" placeholder="Find a setting — e.g. trigger, roll, wake" value="${esc(S.autoQ || '')}" autocomplete="off">
+      <div id="auto-body"></div><div style="height:64px"></div>`;
+    const q = $('#auto-q', el);
+    q.addEventListener('input', () => { S.autoQ = q.value; renderAutoBody(); });
+    if (had) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
+    renderAutoBody();
   }
-  function swRow(s) {
-    const tmp = document.createElement('div'); tmp.innerHTML = s.label; const label = tmp.textContent;
-    tmp.innerHTML = s.subtitle || ''; const sub = tmp.textContent;
-    return `<div class="sw"><div><div class="t">${esc(label)}</div><div class="s">${esc(sub)}</div></div>
-      <button class="toggle${s.danger ? ' danger' : ''}" role="switch" aria-checked="${!!s.on}" aria-label="${esc(label)}"
-        data-key="${esc(s.key)}" data-danger="${s.danger ? 1 : 0}"></button></div>`;
+  function renderAutoBody() {
+    const body = $('#auto-body');
+    const q = (S.autoQ || '').trim().toLowerCase();
+    if (q) {
+      const hits = [];
+      for (const sc of scrips()) {
+        for (const s of sc.switches) {
+          const hay = [txt(s.label), txt(s.subtitle), ...knobs(s.tunables).map((t) => txt(t.label) + ' ' + txt(t.note))].join(' ').toLowerCase();
+          if (q.split(/\s+/).every((w) => hay.includes(w))) hits.push([sc, s]);
+        }
+      }
+      body.innerHTML = hits.length
+        ? `<div class="card">${hits.map(([sc, s]) => `<div class="hit"><button class="hit-go" data-scrip="${esc(sc.name)}" data-focus="${esc(s.key)}">
+            <span class="dot" style="--c:${SCRIP_COLOR[sc.name] || SCRIP_COLOR.OTHER}"></span>
+            <span><b>${esc(short(s))}</b><span class="s">${esc(sc.label)}${knobs(s.tunables).length ? ' · ' + knobs(s.tunables).length + ' thresholds' : ''}</span></span></button>
+            ${toggle(s)}</div>`).join('')}</div>`
+        : '<div class="card empty">No setting matches.</div>';
+    } else {
+      body.innerHTML = `<div class="scrip-grid">${scrips().map(tile).join('')}</div>`;
+    }
+    $$('[data-scrip]', body).forEach((b) => b.addEventListener('click', () => openScrip(b.dataset.scrip, b.dataset.focus)));
+    $$('.toggle', body).forEach((t) => t.addEventListener('click', () => flip(t)));
+  }
+  function guardSummary(sc) {
+    const g = Object.values(sc.guardian || {});
+    if (!g.length) return '';
+    const gating = g.filter((x) => x.authority).length;
+    const best = Math.max(0, ...g.map((x) => x.clean_streak || 0));
+    return gating ? `<span class="pos">Guardian gates ${gating}/${g.length}</span>` : `Guardian shadow · ${best}/5`;
+  }
+  function tile(sc) {
+    const on = sc.switches.filter((s) => s.on);
+    const names = on.slice(0, 3).map((s) => `<span class="tag on">${esc(short(s))}</span>`).join('') + (on.length > 3 ? `<span class="tag">+${on.length - 3}</span>` : '');
+    return `<button class="scrip" data-scrip="${esc(sc.name)}" style="--c:${SCRIP_COLOR[sc.name] || SCRIP_COLOR.OTHER}">
+      <span class="nm">${esc(sc.label)}</span>
+      <span class="ct num">${on.length}<small>/${sc.switches.length} on</small></span>
+      <span class="tags">${names || '<span class="tag">all off</span>'}</span>
+      ${sc.double_hedging ? '<span class="badge">Double hedging</span>' : ''}
+      <span class="gs">${guardSummary(sc)}</span>
+      <span class="chev">›</span></button>`;
+  }
+  function toggle(s) {
+    return `<button class="toggle${s.danger ? ' danger' : ''}" role="switch" aria-checked="${!!s.on}" aria-label="${esc(txt(s.label))}"
+      data-key="${esc(s.key)}" data-danger="${s.danger ? 1 : 0}"></button>`;
+  }
+  // threshold values read the way the desk writes them: ₹ prefixes, units suffix
+  function fmtVal(t, v) {
+    const u = txt(t.unit);
+    const n = Number(v).toLocaleString('en-IN', { maximumFractionDigits: 4 });
+    if (u.startsWith('₹')) return '₹' + n + u.slice(1);
+    if (u === '×') return n + '×';
+    return u ? n + ' ' + u : n;
+  }
+  function openScrip(name, focus) {
+    S.scrip = name;
+    if (focus) S.thrOpen[focus] = true;
+    renderScrip();
+    $('#scrip-sheet').hidden = false;
+    if (focus) setTimeout(() => { const n = $(`#eng-${CSS.escape(focus)}`); if (n) n.scrollIntoView({ block: 'center' }); }, 60);
+  }
+  function renderScrip() {
+    const sc = scrips().find((x) => x.name === S.scrip);
+    const body = $('#scrip-body');
+    if (!sc) { body.innerHTML = '<div class="empty">Gone.</div>'; return; }
+    const on = sc.switches.filter((s) => s.on).length;
+    body.innerHTML = `<div class="sheet-head scrip-head" style="--c:${SCRIP_COLOR[sc.name] || SCRIP_COLOR.OTHER}">
+        <div><div class="nm">${esc(sc.label)}</div><div class="muted small">${on} of ${sc.switches.length} on · changes apply from the next tick</div></div>
+        <button class="icon-btn" data-close aria-label="Close">&times;</button></div>
+      ${sc.double_hedging ? '<div class="note warn"><b>Double hedging.</b> The δ band and F-move both act on this book — allowed on purpose.</div>' : ''}
+      ${sc.switches.map(engCard).join('')}
+      ${Object.keys(sc.guardian || {}).length ? `<div class="h2">Guardian</div><div class="card">${Object.entries(sc.guardian).map(([gb, s]) => `
+        <div class="sw"><div><div class="t">${esc(gb)}</div><div class="s">${s.authority ? 'Rule gates this book\'s orders' : 'Shadow — watching, not gating'} · ${s.clean_streak || 0}/5 clean sessions</div></div>
+        ${s.authority ? `<button class="btn" data-uncut="${esc(gb)}">Roll back</button>` : s.ready ? `<button class="btn primary" data-cut="${esc(gb)}">Cut over</button>` : ''}</div>`).join('')}</div>` : ''}`;
+    $$('.toggle', body).forEach((t) => t.addEventListener('click', () => flip(t)));
+    $$('[data-cut]', body).forEach((b) => b.addEventListener('click', () => cut(b.dataset.cut, true)));
+    $$('[data-uncut]', body).forEach((b) => b.addEventListener('click', () => cut(b.dataset.uncut, false)));
+    $$('[data-thr]', body).forEach((b) => b.addEventListener('click', () => { S.thrOpen[b.dataset.thr] = !S.thrOpen[b.dataset.thr]; renderScrip(); }));
+    $$('.stepper', body).forEach(wireStepper);
+    $$('[data-save]', body).forEach((b) => b.addEventListener('click', () => saveThr(b.dataset.save, b.closest('.eng'))));
+    $$('[data-reset]', body).forEach((b) => b.addEventListener('click', () => resetThr(b.dataset.reset)));
+  }
+  function engCard(s) {
+    const items = knobs(s.tunables);
+    const t = items.length ? s.tunables : null;
+    const open = !!S.thrOpen[s.key];
+    const nOvr = items.filter((x) => x.overridden).length;
+    return `<div class="eng${s.on ? ' is-on' : ''}" id="eng-${esc(s.key)}">
+      <div class="eng-head"><div><div class="t">${esc(short(s))}</div><div class="s">${esc(txt(s.subtitle))}</div></div>${toggle(s)}</div>
+      ${s.conflicts && s.conflicts.length ? `<div class="note warn small">Runs alongside ${esc(s.conflicts.join(', '))}.</div>` : ''}
+      ${t ? `<button class="thr" data-thr="${esc(s.key)}" aria-expanded="${open}">
+          <span>${items.slice(0, 2).map((x) => `${esc(txt(x.label))} <b>${esc(fmtVal(x, x.value))}</b>`).join(' · ')}${nOvr ? ` <span class="warn small">· ${nOvr} changed</span>` : ''}</span>
+          <span class="chev">${open ? '⌃' : '⌄'}</span></button>
+        ${open ? `<div class="thr-body" data-slug="${esc(t.slug)}">${items.map((x) => `
+          <div class="stepper" data-step="${x.step}" data-lo="${x.lo}" data-hi="${x.hi}" data-kind="${esc(x.kind)}">
+            <div class="lbl">${esc(txt(x.label))}${x.overridden ? ' <span class="warn small">changed</span>' : ''}
+              ${x.note ? `<div class="s">${esc(txt(x.note))}</div>` : ''}
+              ${x.default != null && x.overridden ? `<div class="s">Default ${esc(fmtVal(x, x.default))}</div>` : ''}</div>
+            <div class="ctl"><button class="step-btn" data-d="-1" aria-label="Less">−</button>
+              <input type="number" inputmode="decimal" name="${esc(x.key)}" value="${x.value}" min="${x.lo}" max="${x.hi}" step="${x.step}">
+              <button class="step-btn" data-d="1" aria-label="More">+</button></div>
+            <div class="unit">${esc(txt(x.unit))}</div></div>`).join('')}
+          <div class="thr-actions"><button class="btn primary" data-save="${esc(t.slug)}" disabled>Save</button>
+            ${nOvr ? `<button class="btn" data-reset="${esc(t.slug)}">Reset to defaults</button>` : ''}</div></div>` : ''}` : ''}
+    </div>`;
+  }
+  function wireStepper(st) {
+    const inp = $('input', st);
+    const step = Number(st.dataset.step) || 1, lo = Number(st.dataset.lo), hi = Number(st.dataset.hi);
+    const dirty = () => { const save = $('[data-save]', st.closest('.eng')); if (save) save.disabled = false; st.classList.add('dirty'); };
+    $$('.step-btn', st).forEach((b) => b.addEventListener('click', () => {
+      let v = (Number(inp.value) || 0) + Number(b.dataset.d) * step;
+      v = Math.min(hi, Math.max(lo, v));
+      inp.value = st.dataset.kind === 'int' ? Math.round(v) : Number(v.toFixed(6));
+      dirty();
+    }));
+    inp.addEventListener('input', dirty);
+  }
+  async function saveThr(slug, card) {
+    const values = {};
+    $$('.stepper.dirty input', card).forEach((i) => { values[i.name] = i.value; });
+    try { await post('/api/tunables/' + encodeURIComponent(slug), { values }, true); toast('Saved — applies from the next tick'); }
+    catch (err) { toast('Not saved: ' + err.message); }
+    await loadAuto();
+  }
+  async function resetThr(slug) {
+    if (!confirm('Put every threshold of this engine back to its .env default?')) return;
+    try { await post('/api/tunables/' + encodeURIComponent(slug), { reset: true }, true); toast('Back to defaults'); }
+    catch (err) { toast('Not reset: ' + err.message); }
+    await loadAuto();
   }
   async function flip(t) {
     const on = t.getAttribute('aria-checked') !== 'true';
     if (t.dataset.danger === '1' && !confirm((on ? 'Turn ON ' : 'Turn OFF ') + t.getAttribute('aria-label') + '? This moves money.')) return;
     t.disabled = true;
+    t.setAttribute('aria-checked', String(on));                       // feel it at once
     try { await post('/api/switch/' + encodeURIComponent(t.dataset.key), { on: on ? 'true' : 'false' }); toast(t.getAttribute('aria-label') + (on ? ' on' : ' off')); }
     catch (err) { toast('Not changed: ' + err.message); }
     await loadAuto();
