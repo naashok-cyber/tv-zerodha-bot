@@ -704,10 +704,15 @@ def process_underlying(
     """
     from app import guardian
     trace: dict = {"outcome": "exception"}
+    _tok = guardian.begin(band_book(spec), trace)
     try:
         return _process_traced(spec, settings, session_factory, kite, positions, now,
                                all_state, allow_orders, trace)
+    except guardian.GuardianVeto:
+        trace["outcome"] = "vetoed"
+        return "IDLE"
     finally:
+        guardian.end(_tok)
         guardian.shadow(band_book(spec), trace, settings)
 
 

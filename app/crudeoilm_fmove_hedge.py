@@ -115,11 +115,16 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     `guardian.shadow` decides from it and logs any difference. No Kite call.
     """
     trace: dict = {"outcome": "exception"}      # overwritten at every exit
+    from app import guardian
+    _tok = guardian.begin("crudeoilm_fmove", trace)
     try:
         _run_traced(settings, session_factory, trace)
+    except guardian.GuardianVeto:
+        trace["outcome"] = "vetoed"
     finally:
         try:
             from app import guardian
+            guardian.end(_tok)
             guardian.shadow("crudeoilm_fmove", trace, settings)
         except Exception:
             log.exception("%s guardian shadow failed", _LOG_PREFIX)

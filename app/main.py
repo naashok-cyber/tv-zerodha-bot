@@ -5249,6 +5249,26 @@ async def guardian_shadow(days: int = 10, _: None = Depends(_auth_guard)) -> JSO
     return JSONResponse(guardian.report(max(1, min(days, 60))))
 
 
+@app.get("/api/guardian/authority")
+async def guardian_authority(_: None = Depends(_auth_guard)) -> JSONResponse:
+    """Per book: does its Guardian rule gate orders, and is it ready to."""
+    from app.guardian import authority
+    return JSONResponse(authority.status())
+
+
+@app.post("/api/guardian/authority/{book}")
+async def guardian_authority_set(book: str, on: bool = Form(...),
+                                 _: None = Depends(_auth_guard)) -> JSONResponse:
+    """Cut a book over (on) or roll it back (off). On is refused until the
+    shadow report marks the book ready; off is always allowed. Deliberately not
+    a switches.py row: a registry toggle can't refuse, and this one must."""
+    from app.guardian import authority
+    try:
+        return JSONResponse(authority.set_authority(book, on))
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
+
+
 @app.post("/api/ledger/reconcile")
 async def ledger_reconcile(_: None = Depends(_auth_guard)) -> JSONResponse:
     """Run the replay check now: backfill, snapshot (once a day), compare."""

@@ -68,6 +68,10 @@ _SCHEDULED_STRADDLE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env S
 # module only stores. Absent key = use the .env default.
 _HEDGE_TUNABLE_OVERRIDES: dict = {}
 
+# Aegis cutover: Guardian book -> True when its rule gates that book's orders
+# (app/guardian/authority.py). Absent = the old engine decides alone.
+_GUARDIAN_AUTHORITY: dict = {}
+
 
 # ── Persistence ───────────────────────────────────────────────────────────────
 
@@ -119,6 +123,7 @@ def _save_overrides() -> None:
         "bnf_stop_loss_enabled": _BNF_STOP_LOSS_ENABLED_OVERRIDE,
         "scheduled_straddle_enabled": _SCHEDULED_STRADDLE_ENABLED_OVERRIDE,
         "hedge_tunables": dict(_HEDGE_TUNABLE_OVERRIDES),
+        "guardian_authority": dict(_GUARDIAN_AUTHORITY),
         # SESSION_INVALID and _EMERGENCY_STOP intentionally omitted — always reset on restart
     }
     # Write a sibling temp file and rename over the target. Writing in place
@@ -156,6 +161,7 @@ def load_overrides_from_disk() -> None:
     global _CRUDEOILM_FMOVE_HEDGE_ENABLED_OVERRIDE, _NG_FMOVE_HEDGE_ENABLED_OVERRIDE
     global _SILVERM_HEDGE_ENABLED_OVERRIDE
     global _SILVERM_LADDER_ENABLED_OVERRIDE
+    global _SILVERM_FASTMOVE_ENABLED_OVERRIDE, _SILVERM_FASTMOVE_MODE_OVERRIDE
     global _GOLDM_HEDGE_ENABLED_OVERRIDE
     global _GOLDM_HEDGE_FALLBACK_FUT_OVERRIDE, _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE
     global _GOLDM_FASTMOVE_ENABLED_OVERRIDE, _GOLDM_FASTMOVE_MODE_OVERRIDE
@@ -166,7 +172,7 @@ def load_overrides_from_disk() -> None:
     global _IV_SCANNER_ENABLED_OVERRIDE
     global _BNF_HEDGE_ENABLED_OVERRIDE, _BNF_STOP_LOSS_ENABLED_OVERRIDE
     global _SCHEDULED_STRADDLE_ENABLED_OVERRIDE
-    global _HEDGE_TUNABLE_OVERRIDES
+    global _HEDGE_TUNABLE_OVERRIDES, _GUARDIAN_AUTHORITY
 
     if not os.path.exists(_OVERRIDES_PATH):
         return
@@ -273,6 +279,9 @@ def load_overrides_from_disk() -> None:
                 str(k): v for k, v in data["hedge_tunables"].items()
                 if isinstance(v, (int, float)) and not isinstance(v, bool)
             }
+        if isinstance(data.get("guardian_authority"), dict):
+            _GUARDIAN_AUTHORITY = {str(k): True for k, v in data["guardian_authority"].items()
+                                   if v is True}
 
     log.info("state: restored overrides from %s", _OVERRIDES_PATH)
 
@@ -1271,8 +1280,6 @@ def get_all_overrides() -> dict:
             "silverm_ladder_enabled": _SILVERM_LADDER_ENABLED_OVERRIDE,
             "silverm_fastmove_enabled": _SILVERM_FASTMOVE_ENABLED_OVERRIDE,
             "silverm_fastmove_mode": _SILVERM_FASTMOVE_MODE_OVERRIDE,
-        "silverm_fastmove_enabled": _SILVERM_FASTMOVE_ENABLED_OVERRIDE,
-        "silverm_fastmove_mode": _SILVERM_FASTMOVE_MODE_OVERRIDE,
             "goldm_hedge_enabled": _GOLDM_HEDGE_ENABLED_OVERRIDE,
             "straddle_defense_enabled": _STRADDLE_DEFENSE_ENABLED_OVERRIDE,
             "straddle_defense_mode": _STRADDLE_DEFENSE_MODE_OVERRIDE,
@@ -1290,4 +1297,22 @@ def get_all_overrides() -> dict:
             "goldm_hedge_enabled": _GOLDM_HEDGE_ENABLED_OVERRIDE,
             "scheduled_straddle_enabled": _SCHEDULED_STRADDLE_ENABLED_OVERRIDE,
             "hedge_tunables": dict(_HEDGE_TUNABLE_OVERRIDES),
+            "guardian_authority": dict(_GUARDIAN_AUTHORITY),
         }
+
+
+# ── Guardian authority (Aegis cutover; app/guardian/authority.py) ────────────
+
+def get_guardian_authority() -> dict:
+    with _lock:
+        return dict(_GUARDIAN_AUTHORITY)
+
+
+def set_guardian_authority(book: str, on: bool) -> None:
+    """Store only. The readiness gate lives in guardian.authority.set_authority."""
+    with _lock:
+        if on:
+            _GUARDIAN_AUTHORITY[book] = True
+        else:
+            _GUARDIAN_AUTHORITY.pop(book, None)
+        _save_overrides()

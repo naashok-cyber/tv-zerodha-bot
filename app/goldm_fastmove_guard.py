@@ -343,9 +343,13 @@ def _resolve_fut_inst(session_factory: Any):
 def _run_impl(settings: Any, session_factory: Any) -> None:
     from app import guardian
     trace: dict = {"outcome": "exception"}
+    _tok = guardian.begin("goldm_fastmove", trace)
     try:
         _run_traced(settings, session_factory, trace)
+    except guardian.GuardianVeto:
+        trace["outcome"] = "vetoed"
     finally:
+        guardian.end(_tok)
         guardian.shadow("goldm_fastmove", trace, settings)
 
 

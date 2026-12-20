@@ -44,6 +44,7 @@ def reset_app_state():
         state._BNF_STOP_LOSS_ENABLED_OVERRIDE = None
         state._GOLDM_HEDGE_ENABLED_OVERRIDE = None
         state._SCHEDULED_STRADDLE_ENABLED_OVERRIDE = None
+        state._GUARDIAN_AUTHORITY.clear()
 
     _clear()
     yield

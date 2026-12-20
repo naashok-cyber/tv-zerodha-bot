@@ -127,9 +127,13 @@ def run_bnf_hedge_job(settings: Any, session_factory: Any) -> None:
 def _run_impl(settings: Any, session_factory: Any) -> None:
     from app import guardian
     trace: dict = {"outcome": "exception"}
+    _tok = guardian.begin("bnf_band", trace)
     try:
         _run_traced(settings, session_factory, trace)
+    except guardian.GuardianVeto:
+        trace["outcome"] = "vetoed"
     finally:
+        guardian.end(_tok)
         guardian.shadow("bnf_band", trace, settings)
 
 

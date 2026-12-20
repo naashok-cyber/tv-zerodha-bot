@@ -36,7 +36,7 @@ from app.config import IST
 
 log = logging.getLogger(__name__)
 
-__all__ = ["Intent", "RULES", "shadow", "compare", "report"]
+__all__ = ["Intent", "RULES", "shadow", "compare", "report", "begin", "end", "GuardianVeto"]
 
 
 @dataclass(frozen=True)
@@ -74,7 +74,9 @@ _HOLDS = frozenset({
 _ADVANCES = frozenset({"near_neutral", "reverting", "dust"})
 # Outcomes where the engine decided to hedge but placed nothing for a reason
 # that is execution, not policy: paper mode, or a roll that only logged.
-_HEDGE_NOT_PLACED = frozenset({"dry_run", "roll_dry_run", "all_failed", "no_side_legs",
+# "vetoed": under cutover authority the old engine went to trade and the rule
+# blocked it — an old-HEDGE / rule-HOLD difference, recorded as one.
+_HEDGE_NOT_PLACED = frozenset({"dry_run", "roll_dry_run", "all_failed", "no_side_legs", "vetoed",
                                "no_atm"})
 
 
@@ -259,3 +261,16 @@ def report(days: int = 10) -> dict:
         b["ready"] = b["clean_streak"] >= 5 and any(s["decisions"] for s in streak)
     return {"books": books,
             "cutover_order": CUTOVER_ORDER}
+
+
+def begin(book: str, trace: dict):
+    from app.guardian import authority
+    return authority.begin(book, trace)
+
+
+def end(token) -> None:
+    from app.guardian import authority
+    authority.end(token)
+
+
+from app.guardian.authority import GuardianVeto  # noqa: E402  (re-export)

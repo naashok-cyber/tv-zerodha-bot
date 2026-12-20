@@ -107,9 +107,13 @@ def run_silverm_ladder_job(settings: Any, session_factory: Any) -> None:
 def _run_impl(settings: Any, session_factory: Any) -> None:
     from app import guardian
     trace: dict = {"outcome": "exception"}
+    _tok = guardian.begin("silverm_ladder", trace)
     try:
         _run_traced(settings, session_factory, trace)
+    except guardian.GuardianVeto:
+        trace["outcome"] = "vetoed"
     finally:
+        guardian.end(_tok)
         guardian.shadow("silverm_ladder", trace, settings)
 
 

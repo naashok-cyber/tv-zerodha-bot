@@ -91,6 +91,14 @@ def submit(kite: Any, params: dict, *, source: str | None = None) -> str:
     payload = {"chain": chain, "order_type": params.get("order_type"),
                "variety": params.get("variety"), "tag": params.get("tag"),
                "trigger_price": params.get("trigger_price"), "would_block": notes}
+    from app.guardian import authority as _authority
+    veto = _authority.check(src)
+    if veto:
+        log.error("[gateway] %s %s %s x%s VETOED by Guardian: %s", src,
+                  params.get("transaction_type"), params.get("tradingsymbol"),
+                  params.get("quantity"), veto)
+        ledger.append("GUARDIAN_VETO", payload={**payload, "why": veto}, **common)
+        raise _authority.GuardianVeto(veto)
     try:
         order_id = orders.backoff_call(kite.place_order, **params)
     except Exception as exc:
