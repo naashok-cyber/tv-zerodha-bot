@@ -266,14 +266,89 @@
   }
 
   // ── VOL ────────────────────────────────────────────────────────────────────
+  // Top: a sparkline tile per scrip (current IV, 24 h change) that doubles as
+  // the selector. Then the selected scrip's IV over time, drawn the way the
+  // desk's IV charts draw it, then its hour-by-hour heatmap.
+  // Series: /commodity-agents/{scrip}/iv-history (IV as a fraction, oldest
+  // first; the 5-min IV_SAMPLE runs). Colour = the desk's EMA-slope hysteresis:
+  // red while IV expands (hurts short premium), green while it contracts.
   const VOL = [['NATURALGAS', 'Natural Gas'], ['CRUDEOILM', 'Crude Oil M'], ['GOLDM', 'Gold M'],
                ['SILVERM', 'Silver M'], ['NIFTY', 'Nifty'], ['BANKNIFTY', 'Bank Nifty']];
+  const VOL_SHORT = { NATURALGAS: 'NG', CRUDEOILM: 'Crude', GOLDM: 'Gold', SILVERM: 'Silver', NIFTY: 'Nifty', BANKNIFTY: 'BNF' };
+  const MO = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  S.ivCache = S.ivCache || {};
+  S.ivRange = Number(localStorage.getItem('aegis-iv-range') || 3);
+  const ivLimit = (d) => d <= 1 ? 300 : d <= 3 ? 800 : d <= 7 ? 1600 : 2000;
+  async function ivSeries(scrip) {
+    const need = ivLimit(S.ivRange), c = S.ivCache[scrip];
+    if (c && c.limit >= need && Date.now() - c.at < 240000) return c.pts;
+    const d = await getJSON(`/commodity-agents/${scrip}/iv-history?limit=${need}`);
+    const pts = (d.points || []).map((p) => ({ t: new Date(p.t), iv: p.iv * 100,
+      rv: p.rv == null ? null : p.rv * 100, vrp: p.vrp == null ? null : p.vrp * 100 }))
+      .filter((p) => isFinite(p.iv) && !isNaN(p.t.getTime()));
+    S.ivCache[scrip] = { pts, at: Date.now(), limit: need };
+    return pts;
+  }
+  const inRange = (all) => {
+    if (S.ivRange >= 99 || !all.length) return all;
+    const cut = all[all.length - 1].t.getTime() - S.ivRange * 86400000;
+    return all.filter((p) => p.t.getTime() >= cut);
+  };
+  function trendStates(pts) {
+    const st = new Array(pts.length).fill(0);
+    if (pts.length < 3) return st;
+    let m = 0; for (let i = 1; i < pts.length; i++) m += (pts[i].iv - pts[i - 1].iv) ** 2;
+    const thr = Math.min(0.5, Math.max(0.015, 0.45 * Math.sqrt(m / (pts.length - 1))));
+    let ema = 0, cur = 0;
+    for (let j = 1; j < pts.length; j++) {
+      ema = 0.25 * (pts[j].iv - pts[j - 1].iv) + 0.75 * ema;
+      if (ema > thr) cur = 1; else if (ema < -thr) cur = -1;
+      st[j] = cur;
+    }
+    return st;
+  }
+  // newest sample at least 24 h older than the last (MCX sessions cross midnight)
+  function dayAgo(pts) {
+    if (!pts.length) return null;
+    const ref = pts[pts.length - 1].t.getTime() - 86400000;
+    for (let i = pts.length - 1; i >= 0; i--) if (pts[i].t.getTime() <= ref) return pts[i];
+    return pts[0];
+  }
+  const TREND_COL = (s) => s === 1 ? 'var(--neg)' : s === -1 ? 'var(--pos)' : 'var(--muted)';
+  // trend-coloured polyline runs over an index-based x axis (no overnight gaps)
+  function ivPath(pts, X, Y) {
+    const st = trendStates(pts);
+    let out = '', i0 = 0;
+    for (let k = 1; k <= pts.length; k++) {
+      if (k === pts.length || st[k] !== st[i0]) {
+        const end = Math.min(k, pts.length - 1);
+        let d = `M${X(i0).toFixed(1)},${Y(pts[i0].iv).toFixed(1)}`;
+        for (let q = i0 + 1; q <= end; q++) d += `L${X(q).toFixed(1)},${Y(pts[q].iv).toFixed(1)}`;
+        out += `<path d="${d}" stroke="${TREND_COL(st[i0])}"/>`;
+        i0 = k;
+      }
+    }
+    return { svg: out, last: st[st.length - 1] || 0 };
+  }
+  function spark(pts) {
+    if (pts.length < 2) return '<svg class="spark" viewBox="0 0 100 34"></svg>';
+    let lo = Infinity, hi = -Infinity; pts.forEach((p) => { lo = Math.min(lo, p.iv); hi = Math.max(hi, p.iv); });
+    const span = Math.max(0.6, hi - lo); lo -= span * 0.1; hi += span * 0.1;
+    const X = (i) => 1 + (i / (pts.length - 1)) * 98, Y = (v) => 2 + (1 - (v - lo) / (hi - lo)) * 30;
+    return `<svg class="spark" viewBox="0 0 100 34" preserveAspectRatio="none">${ivPath(pts, X, Y).svg}</svg>`;
+  }
   async function loadVol() {
     const el = $('#tab-vol');
-    const chips = VOL.map(([k, l]) => `<button data-v="${k}" aria-pressed="${k === S.volScrip}">${l}</button>`).join('');
-    el.innerHTML = `<div class="h1">Volatility</div><div class="muted small">sampled every 5 min · no quote cost</div>
-      <div class="chips" style="margin-top:10px">${chips}</div><div id="vol-body"><div class="card empty">Loading…</div></div>`;
+    const tiles = VOL.map(([k]) => `<button class="vt" data-v="${k}" aria-pressed="${k === S.volScrip}">
+        <span class="vt-n">${VOL_SHORT[k]}</span><span class="vt-iv num" id="vt-iv-${k}">—</span>
+        <span class="vt-d num" id="vt-d-${k}">&nbsp;</span><span id="vt-s-${k}">${spark([])}</span></button>`).join('');
+    el.innerHTML = `<div class="h1">Volatility</div><div class="muted small">ATM implied vol · sampled every 5 min · no quote cost</div>
+      <div class="vt-grid">${tiles}</div>
+      <div id="vol-chart"><div class="card empty">Loading…</div></div>
+      <div id="vol-body"></div>`;
     $$('[data-v]', el).forEach((b) => b.addEventListener('click', () => { S.volScrip = b.dataset.v; loadVol(); }));
+    VOL.forEach(([k]) => ivSeries(k).then((all) => paintTile(k, all)).catch(() => {}));
+    renderIvChart();
     try {
       const g = await getJSON('/api/iv-hourly.json?scrip=' + S.volScrip + '&days=8');
       S.volGrid = g;
@@ -282,12 +357,116 @@
         $$('[data-u]', $('#vol-body')).forEach((b) => b.addEventListener('click', () => { S.volUnit = b.dataset.u; paint(); }));
       };
       paint();
-    } catch (err) { $('#vol-body').innerHTML = `<div class="card empty">IV unavailable (${esc(err.message)})</div>`; }
+    } catch (err) { $('#vol-body').innerHTML = `<div class="card empty">Hourly IV unavailable (${esc(err.message)})</div>`; }
+  }
+  function paintTile(k, all) {
+    const pts = inRange(all), iv = $('#vt-iv-' + k);
+    if (!iv) return;
+    if (!pts.length) { iv.textContent = '—'; return; }
+    const last = pts[pts.length - 1], ref = dayAgo(pts);
+    const d = ref ? last.iv - ref.iv : 0;
+    iv.innerHTML = `${last.iv.toFixed(1)}<small>%</small>`;
+    const de = $('#vt-d-' + k); de.textContent = `${d > 0 ? '+' : d < 0 ? '−' : ''}${Math.abs(d).toFixed(1)} 24h`;
+    de.className = 'vt-d num ' + (d > 0.05 ? 'neg' : d < -0.05 ? 'pos' : 'muted');
+    $('#vt-s-' + k).innerHTML = spark(pts);
+  }
+  async function renderIvChart() {
+    const box = $('#vol-chart'), scrip = S.volScrip;
+    const name = (VOL.find(([k]) => k === scrip) || [scrip, scrip])[1];
+    let all;
+    try { all = await ivSeries(scrip); } catch (err) { box.innerHTML = `<div class="card empty">IV history unavailable (${esc(err.message)})</div>`; return; }
+    if (scrip !== S.volScrip || !$('#vol-chart')) return;
+    const pts = inRange(all);
+    const ranges = [[1, '1D'], [3, '3D'], [7, '7D'], [99, 'All']].map(([d, l]) =>
+      `<button data-r="${d}" aria-pressed="${d === S.ivRange}">${l}</button>`).join('');
+    if (pts.length < 2) {
+      box.innerHTML = `<div class="card"><div class="ivc-head"><b>${esc(name)}</b><div class="seg">${ranges}</div></div><div class="empty">Not enough IV samples yet.</div></div>`;
+      wireRange(box); return;
+    }
+    const last = pts[pts.length - 1], ref = dayAgo(pts), d24 = ref ? last.iv - ref.iv : 0;
+    let lo = Infinity, hi = -Infinity; pts.forEach((p) => { lo = Math.min(lo, p.iv); hi = Math.max(hi, p.iv); });
+    const rlo = lo, rhi = hi;
+    const W = Math.max(280, box.clientWidth - 36), H = 230, pad = { l: 40, r: 10, t: 12, b: 24 };
+    const span = Math.max(0.6, hi - lo); lo -= span * 0.1; hi += span * 0.1;
+    const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
+    const X = (i) => pad.l + (i / (pts.length - 1)) * iw, Y = (v) => pad.t + (1 - (v - lo) / (hi - lo)) * ih;
+    // y grid
+    const stp = (hi - lo) >= 8 ? 2 : (hi - lo) >= 3 ? 1 : 0.5;
+    let grid = '';
+    for (let v = Math.ceil(lo / stp) * stp; v <= hi; v += stp) {
+      grid += `<line class="g" x1="${pad.l}" x2="${W - pad.r}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}"/>
+        <text class="yl" x="${pad.l - 6}" y="${(Y(v) + 4).toFixed(1)}">${v.toFixed(stp < 1 ? 1 : 0)}%</text>`;
+    }
+    // x labels: hours on 1D, day starts otherwise (with a divider)
+    let xl = '';
+    const dk = (t) => `${t.getFullYear()}-${t.getMonth()}-${t.getDate()}`;
+    const hm = (t) => `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+    if (S.ivRange <= 1) {
+      const step = Math.max(1, Math.floor(pts.length / 4));
+      const clampX = (x) => Math.max(pad.l + 16, Math.min(W - pad.r - 16, x));
+      for (let i = 0; i < pts.length; i += step) xl += `<text class="xl" x="${clampX(X(i)).toFixed(1)}" y="${H - 6}">${hm(pts[i].t)}</text>`;
+      // a 24 h window can straddle two sessions: mark where the day changes
+      for (let i = 1; i < pts.length; i++) {
+        if (dk(pts[i].t) !== dk(pts[i - 1].t)) xl += `<line class="g brk" x1="${X(i).toFixed(1)}" x2="${X(i).toFixed(1)}" y1="${pad.t}" y2="${H - pad.b}"/>`;
+      }
+    } else {
+      let prev = null, n = 0;
+      const days = new Set(pts.map((p) => dk(p.t))).size, every = Math.ceil(days / 5);
+      pts.forEach((p, i) => {
+        const k = dk(p.t);
+        if (k === prev) return;
+        prev = k;
+        if (i > 0) xl += `<line class="g" x1="${X(i).toFixed(1)}" x2="${X(i).toFixed(1)}" y1="${pad.t}" y2="${H - pad.b}"/>`;
+        if (n++ % every === 0) xl += `<text class="xl" x="${Math.min(W - 24, X(i) + 2).toFixed(1)}" y="${H - 6}" text-anchor="start">${p.t.getDate()} ${MO[p.t.getMonth()]}</text>`;
+      });
+    }
+    let area = `M${X(0)},${H - pad.b}`; pts.forEach((p, i) => { area += `L${X(i).toFixed(1)},${Y(p.iv).toFixed(1)}`; }); area += `L${X(pts.length - 1)},${H - pad.b}Z`;
+    const line = ivPath(pts, X, Y);
+    const lc = TREND_COL(line.last);
+    const state = line.last === 1 ? '<span class="neg">Expanding</span>' : line.last === -1 ? '<span class="pos">Contracting</span>' : '<span class="muted">Steady</span>';
+    const sg = (v, u) => v == null ? '—' : `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(1)}${u}`;
+    box.innerHTML = `<div class="card ivc">
+      <div class="ivc-head"><div><b>${esc(name)}</b> · ${state}</div><div class="seg">${ranges}</div></div>
+      <div class="ivc-now"><span class="big num">${last.iv.toFixed(1)}<small>%</small></span>
+        <span class="num ${d24 > 0.05 ? 'neg' : d24 < -0.05 ? 'pos' : 'muted'}">${sg(d24, ' pts')} vs 24h ago</span></div>
+      <div class="ivc-read muted small" id="ivc-read">Touch the chart to read a point · ${hm(last.t)} latest</div>
+      <svg class="ivc-svg" id="ivc-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}">
+        ${grid}${xl}<path class="area" d="${area}"/>${line.svg}
+        <circle cx="${X(pts.length - 1).toFixed(1)}" cy="${Y(last.iv).toFixed(1)}" r="8" fill="${lc}" opacity=".22"/>
+        <circle cx="${X(pts.length - 1).toFixed(1)}" cy="${Y(last.iv).toFixed(1)}" r="3.5" fill="${lc}"/>
+        <line id="ivc-x" class="cross" x1="0" x2="0" y1="${pad.t}" y2="${H - pad.b}" visibility="hidden"/>
+        <circle id="ivc-dot" r="4.5" class="cdot" visibility="hidden"/>
+      </svg>
+      <div class="grid3 ivc-stats">
+        <div class="stat"><span>Range</span><b class="num">${rlo.toFixed(1)}–${rhi.toFixed(1)}%</b></div>
+        <div class="stat"><span>Realised vol</span><b class="num">${last.rv == null ? '—' : last.rv.toFixed(1) + '%'}</b></div>
+        <div class="stat"><span>IV − RV</span><b class="num">${sg(last.vrp, ' pts')}</b></div>
+      </div></div>`;
+    wireRange(box);
+    // scrub: nearest sample under the finger
+    const svg = $('#ivc-svg'), read = $('#ivc-read'), cx = $('#ivc-x'), dot = $('#ivc-dot');
+    const at = (ev) => {
+      const r = svg.getBoundingClientRect();
+      const x = ((ev.touches ? ev.touches[0].clientX : ev.clientX) - r.left) * (W / r.width);
+      const i = Math.max(0, Math.min(pts.length - 1, Math.round(((x - pad.l) / iw) * (pts.length - 1))));
+      const p = pts[i];
+      cx.setAttribute('x1', X(i)); cx.setAttribute('x2', X(i)); cx.setAttribute('visibility', 'visible');
+      dot.setAttribute('cx', X(i)); dot.setAttribute('cy', Y(p.iv)); dot.setAttribute('visibility', 'visible');
+      read.innerHTML = `<b class="num">${p.iv.toFixed(2)}%</b> · ${p.t.getDate()} ${MO[p.t.getMonth()]} ${hm(p.t)}${p.rv != null ? ` · RV ${p.rv.toFixed(1)}%` : ''}`;
+    };
+    svg.addEventListener('pointerdown', (e) => { svg.setPointerCapture(e.pointerId); at(e); });
+    svg.addEventListener('pointermove', (e) => { if (e.buttons || e.pointerType === 'touch') at(e); });
+  }
+  function wireRange(box) {
+    $$('[data-r]', box).forEach((b) => b.addEventListener('click', () => {
+      S.ivRange = Number(b.dataset.r);
+      try { localStorage.setItem('aegis-iv-range', String(S.ivRange)); } catch (_) { /* private mode */ }
+      renderIvChart();
+      VOL.forEach(([k]) => ivSeries(k).then((all) => paintTile(k, all)).catch(() => {}));
+    }));
   }
   function volBody(g) {
     const hours = g.hours || [], rows = g.rows || [];
-    const latest = g.latest ? `<div class="big num" style="font-size:40px;font-weight:800">${g.latest.iv.toFixed(1)}<span class="muted" style="font-size:18px">%</span></div>
-      <div class="muted small">ATM implied vol · ${esc((g.latest.at || '').slice(11, 16))}</div>` : '<div class="muted">No recent sample.</div>';
     // iv_hourly already works in IV percent: a cell's `chg` is vol points
     // (31.2% → 32.0% = +0.8) and `rel` is that change as a % of the IV level.
     // `bin` (−3…+3) is the desktop page's colour step, from `rel`.
@@ -315,8 +494,7 @@
         </div></div>
       </div><div class="muted small" style="margin-top:8px"><span class="pos">■</span> IV fell · <span class="neg">■</span> IV rose · ${unit === 'rel' ? 'change as % of the IV level' : 'vol points (31.2% → 32.0% = +0.8)'}</div>`
       : '<div class="muted small">Not enough sessions yet.</div>';
-    return `<div class="card">${latest}</div>
-      <div class="h2">IV change by hour · last 8 sessions</div>
+    return `<div class="h2">IV change by hour · last 8 sessions</div>
       <div class="chips"><button data-u="chg" aria-pressed="${unit === 'chg'}">Vol points</button><button data-u="rel" aria-pressed="${unit === 'rel'}">% of IV</button></div>
       <div class="card">${grid}</div>
       <a class="btn wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/iv">F&amp;O IV scanner →</a>`;
