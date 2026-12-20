@@ -1,0 +1,446 @@
+/* Aegis — the five-tab app. Vanilla JS over the bot's existing JSON routes:
+ *   /api/control/summary  /api/payoff/books.json  /api/inbox  /api/tape/stream
+ *   /api/iv-hourly.json   /api/app/autopilot      /api/switch/{key}
+ *   /api/guardian/*       /api/ledger/events      /control/voice/proxy/*
+ * Nothing here decides anything; every action posts to a route /control uses.
+ */
+(function () {
+  'use strict';
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const inr = (v, d) => v == null || isNaN(v) ? '—'
+    : (v < 0 ? '−₹' : '₹') + Math.abs(v).toLocaleString('en-IN', { maximumFractionDigits: d || 0 });
+  const signed = (v, d) => v == null || isNaN(v) ? '—'
+    : (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toLocaleString('en-IN', { maximumFractionDigits: d || 0 });
+  const cls = (v) => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
+  const kfmt = (v) => v == null ? '—' : (Math.abs(v) >= 1000 ? signed(v / 1000, 1) + 'K' : signed(v));
+
+  const S = { tab: 'now', summary: null, books: null, inbox: null, tape: {}, auto: null,
+              book: null, volScrip: 'NATURALGAS', what: null, horizon: 'today' };
+
+  // ── fetch ──────────────────────────────────────────────────────────────────
+  async function getJSON(url) {
+    const r = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    if (r.redirected && /\/login/.test(r.url)) { location.href = '/login'; throw new Error('login'); }
+    if (!r.ok) throw new Error(url + ' → ' + r.status);
+    return r.json();
+  }
+  async function post(url, body, json) {
+    const opt = { method: 'POST', credentials: 'same-origin' };
+    if (json) { opt.headers = { 'Content-Type': 'application/json' }; opt.body = JSON.stringify(body); }
+    else if (body) { opt.body = new URLSearchParams(body); }
+    const r = await fetch(url, opt);
+    let data = null;
+    try { data = await r.json(); } catch (_) { /* redirects and empty bodies */ }
+    if (!r.ok) throw new Error((data && (data.error || data.detail)) || ('HTTP ' + r.status));
+    return data;
+  }
+  function toast(msg) {
+    const t = $('#toast'); t.textContent = msg; t.hidden = false;
+    clearTimeout(toast._t); toast._t = setTimeout(() => { t.hidden = true; }, 2600);
+  }
+
+  // ── tabs ───────────────────────────────────────────────────────────────────
+  function go(tab) {
+    S.tab = tab;
+    $$('.tab').forEach((s) => { s.hidden = s.dataset.tab !== tab; });
+    $$('.tabbar button').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.go === tab)));
+    history.replaceState(null, '', '#' + tab);
+    window.scrollTo(0, 0);
+    render();
+    if (tab === 'vol') loadVol();
+    if (tab === 'autopilot') loadAuto();
+    if (tab === 'books' && S.book) loadTimeline(S.book);
+  }
+  $$('.tabbar button').forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
+
+  function render() {
+    if (S.tab === 'now') renderNow();
+    if (S.tab === 'books') renderBooks();
+    if (S.tab === 'autopilot') renderAuto();
+  }
+
+  // ── data loops ─────────────────────────────────────────────────────────────
+  async function refresh() {
+    const [sum, books, inbox] = await Promise.allSettled([
+      getJSON('/api/control/summary'), getJSON('/api/payoff/books.json'), getJSON('/api/inbox')]);
+    if (sum.status === 'fulfilled') S.summary = sum.value;
+    if (books.status === 'fulfilled') S.books = books.value; else S.booksError = String(books.reason);
+    if (inbox.status === 'fulfilled') S.inbox = inbox.value;
+    const stop = S.summary && S.summary.emergency_stop;
+    $('#stop-banner').hidden = !stop;
+    if (S.summary) {
+      document.body.dataset.paper = String(!!S.summary.paper);
+      $('#mode-pill').textContent = S.summary.paper ? 'PAPER' : 'LIVE';
+    }
+    if (!S.book) S.book = openBooks()[0] ? openBooks()[0][0] : null;
+    if (S.tab === 'now' || S.tab === 'books') render();
+  }
+  function openBooks() {
+    const b = (S.books && S.books.books) || {};
+    return Object.entries(b).filter(([, x]) => (x.legs && x.legs.length) || x.realised != null);
+  }
+  function tapeF(name) {
+    const r = S.tape[name];
+    if (!r) return null;
+    const q = r.fut || r.spot;
+    return q && q.ltp ? q.ltp : null;
+  }
+  function startTape() {
+    if (!window.EventSource) return;
+    const es = new EventSource('/api/tape/stream');
+    es.onmessage = (e) => {
+      try { S.tape = JSON.parse(e.data).scrips || {}; } catch (_) { return; }
+      $$('[data-live-f]').forEach((el) => {
+        const f = tapeF(el.dataset.liveF);
+        if (f) el.textContent = f.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+      });
+    };
+  }
+
+  // ── payoff math (mirrors app/payoff.py: b76, leg_value, book_pnl) ─────────
+  const ncdf = (x) => 0.5 * (1 + erf(x / Math.SQRT2));
+  function erf(x) {                      // Abramowitz–Stegun 7.1.26, |err| < 1.5e-7
+    const s = Math.sign(x); x = Math.abs(x);
+    const t = 1 / (1 + 0.3275911 * x);
+    const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+    return s * y;
+  }
+  function b76(flag, F, K, t, r, sig) {
+    if (t <= 0 || sig <= 0 || F <= 0 || K <= 0) return flag === 'c' ? Math.max(F - K, 0) : Math.max(K - F, 0);
+    const sd = sig * Math.sqrt(t), d1 = (Math.log(F / K) + 0.5 * sd * sd) / sd, d2 = d1 - sd, df = Math.exp(-r * t);
+    return flag === 'c' ? df * (F * ncdf(d1) - K * ncdf(d2)) : df * (K * ncdf(-d2) - F * ncdf(-d1));
+  }
+  function legValue(leg, Sx, S0, tau, r) {
+    const scale = S0 ? Sx / S0 : 1;
+    if (leg.kind === 'FUT') return leg.mark * scale;
+    const t = Math.max(leg.t - tau, 0);
+    return b76(leg.kind === 'CE' ? 'c' : 'p', leg.F0 * scale, leg.K, t, r || 0, Math.max(leg.iv || 0, 0.001));
+  }
+  function bookPnl(book, Sx, tau) {
+    return book.const + book.legs.reduce((a, l) => a + l.units * legValue(l, Sx, book.S0, tau, book.r), 0);
+  }
+  function horizonTau(book) {
+    return S.horizon === 'expiry' ? (book.nearest_t || 0) + 1e-9 : 0;
+  }
+
+  // ── NOW ────────────────────────────────────────────────────────────────────
+  function renderNow() {
+    const el = $('#tab-now');
+    const sm = S.summary || {};
+    const books = openBooks();
+    let openPnl = 0, vega = 0, theta = 0;
+    books.forEach(([, b]) => { if (b.greeks) { openPnl += b.greeks.pnl || 0; vega += b.greeks.vega || 0; theta += b.greeks.theta || 0; } });
+    const realised = sm.realized || 0;
+    const total = realised + openPnl;
+    const lossUsed = sm.max_loss ? Math.min(100, 100 * (sm.today_loss || 0) / sm.max_loss) : 0;
+    const items = (S.inbox && S.inbox.items) || [];
+    el.innerHTML = `
+      <div class="card hero">
+        <div class="muted small">Day P&amp;L · all books</div>
+        <div class="big num ${cls(total)}">${signed(total)}</div>
+        <div class="muted small num">Realised ${signed(realised)} · open ${signed(openPnl)}</div>
+        <div class="grid3">
+          <div class="stat"><span>Net vega</span><b class="num">${kfmt(vega)}</b></div>
+          <div class="stat"><span>Theta/day</span><b class="num">${kfmt(theta)}</b></div>
+          <div class="stat"><span>Loss cap</span><b class="num">${Math.round(lossUsed)}%</b></div>
+        </div>
+      </div>
+      ${items.map((d) => `
+        <div class="card needs">
+          <div class="kicker">NEEDS YOU · ${esc(d.source).toUpperCase()}${d.expires_in_sec ? ' · ' + Math.ceil(d.expires_in_sec / 60) + ' min' : ''}</div>
+          <div style="margin:6px 0 10px">${esc(d.title)}</div>
+          <a class="btn primary" href="/control#inbox" style="display:inline-flex;align-items:center;text-decoration:none">Review</a>
+        </div>`).join('')}
+      <div class="h2">Books</div>
+      ${books.length ? books.map(([name, b]) => bookRow(name, b)).join('')
+        : `<div class="card empty">${S.booksError ? 'Positions unavailable — ' + esc(S.booksError) : 'No open books.'}</div>`}
+      <div class="h2">Today</div>
+      <div class="card">
+        <div class="row"><span>Trades</span><b class="num">${sm.trades_today ?? '—'} / ${sm.max_trades ?? '—'}</b></div>
+        <div class="row"><span>Open positions</span><b class="num">${sm.open_positions ?? '—'} / ${sm.max_positions ?? '—'}</b></div>
+        <div class="row"><span>Consecutive SLs</span><b class="num">${sm.consec_losses ?? '—'} / ${sm.consec_limit ?? '—'}</b></div>
+      </div>`;
+    $$('.book', el).forEach((b) => b.addEventListener('click', () => { S.book = b.dataset.book; S.what = null; go('books'); }));
+  }
+  function bookRow(name, b) {
+    const g = b.greeks || {};
+    const legs = (b.legs || []).length;
+    const pnl = g.pnl != null ? g.pnl : b.realised;
+    const f = tapeF(name) || b.S0;
+    return `<div class="card book" data-book="${esc(name)}">
+      <div class="row">
+        <div><div class="name">${esc(b.label || name)}</div>
+          <div class="sub num"><span data-live-f="${esc(name)}">${f ? f.toLocaleString('en-IN', { maximumFractionDigits: 2 }) : '—'}</span> · ${legs} leg${legs === 1 ? '' : 's'}${b.atm_iv ? ' · IV ' + (b.atm_iv * 100).toFixed(1) + '%' : ''}</div></div>
+        <div class="right"><div class="num ${cls(pnl)}" style="font-weight:700">${signed(pnl)}</div>
+          <div class="sub num">δ ${g.delta != null ? signed(g.delta, 1) : '—'}</div></div>
+      </div>${b.error ? `<div class="small warn">${esc(b.error)}</div>` : ''}</div>`;
+  }
+
+  // ── BOOKS ──────────────────────────────────────────────────────────────────
+  function renderBooks() {
+    const el = $('#tab-books');
+    const books = openBooks();
+    if (!books.length) { el.innerHTML = '<div class="h1">Books</div><div class="card empty">No open books.</div>'; return; }
+    if (!S.book || !books.find(([n]) => n === S.book)) S.book = books[0][0];
+    const b = S.books.books[S.book];
+    const chips = books.map(([n, x]) => `<button data-book="${esc(n)}" aria-pressed="${n === S.book}">${esc(x.label || n)}</button>`).join('');
+    if (!b.legs || !b.legs.length || !b.S0) {
+      el.innerHTML = `<div class="chips">${chips}</div><div class="card empty">${esc(b.error || 'Closed today')} ${b.realised != null ? '· realised ' + signed(b.realised) : ''}</div>`;
+      bindChips(el); return;
+    }
+    const S0 = b.S0, lo = S0 * 0.94, hi = S0 * 1.06;
+    if (S.what == null) S.what = S0;
+    const tau = horizonTau(b);
+    const now = bookPnl(b, S0, 0), what = bookPnl(b, S.what, 0), exp = bookPnl(b, S.what, (b.nearest_t || 0) + 1e-9);
+    const g = b.greeks || {};
+    el.innerHTML = `
+      <div class="chips">${chips}</div>
+      <div class="card">
+        <div class="row"><div><div class="h1" style="margin:0;font-size:22px">${esc(b.label || S.book)}</div>
+          <div class="muted small num">F <span data-live-f="${esc(S.book)}">${S0.toLocaleString('en-IN')}</span>${b.atm_iv ? ' · IV ' + (b.atm_iv * 100).toFixed(1) + '%' : ''}${b.nearest_expiry ? ' · exp ' + esc(b.nearest_expiry) : ''}</div></div>
+          <div class="right"><div class="num ${cls(now)}" style="font-size:22px;font-weight:700">${signed(now)}</div><div class="muted small">open P&amp;L</div></div></div>
+        <div class="chips" style="margin-top:8px">
+          <button data-h="today" aria-pressed="${S.horizon === 'today'}">Today</button>
+          <button data-h="expiry" aria-pressed="${S.horizon === 'expiry'}">Expiry</button></div>
+        ${chart(b, lo, hi, tau)}
+        <div class="muted small">What if futures go to <b class="num">${S.what.toLocaleString('en-IN', { maximumFractionDigits: 2 })}</b> (${signed(100 * (S.what / S0 - 1), 2)}%)</div>
+        <input type="range" id="what" min="${lo}" max="${hi}" step="${(hi - lo) / 240}" value="${S.what}" aria-label="Move the futures price">
+        <div class="grid3">
+          <div class="stat"><span>P&amp;L now</span><b class="num ${cls(what)}">${signed(what)}</b></div>
+          <div class="stat"><span>At expiry</span><b class="num ${cls(exp)}">${signed(exp)}</b></div>
+          <div class="stat"><span>δ units</span><b class="num">${g.delta != null ? signed(g.delta, 1) : '—'}</b></div>
+          <div class="stat"><span>θ / day</span><b class="num">${kfmt(g.theta)}</b></div>
+          <div class="stat"><span>Vega / pt</span><b class="num">${kfmt(g.vega)}</b></div>
+          <div class="stat"><span>Γ</span><b class="num">${g.gamma != null ? signed(g.gamma, 3) : '—'}</b></div>
+        </div>
+      </div>
+      <div class="h2">Legs</div>
+      <div class="card">${b.legs.map((l) => `<div class="leg">
+          <span class="${l.qty < 0 ? 'side-s' : 'side-b'}">${l.qty < 0 ? 'SELL' : 'BUY'} ${Math.abs(l.qty)}</span>
+          <span>${esc(l.sym)}<div class="muted small num">avg ${l.avg != null ? l.avg.toFixed(2) : '—'} · mark ${l.mark != null ? l.mark.toFixed(2) : '—'}${l.iv ? ' · IV ' + (l.iv * 100).toFixed(1) + '%' : ''}</div></span>
+          <b class="num ${cls(l.units * (l.mark - (l.avg || 0)))}">${signed(l.units * (l.mark - (l.avg || 0)))}</b></div>`).join('')}
+        <a class="btn wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/payoff">Adjust at fair price →</a></div>
+      <div class="h2">Timeline</div>
+      <div class="card" id="timeline"><div class="muted small">Loading…</div></div>`;
+    bindChips(el);
+    $$('[data-h]', el).forEach((x) => x.addEventListener('click', () => { S.horizon = x.dataset.h; renderBooks(); loadTimeline(S.book); }));
+    $('#what', el).addEventListener('input', (e) => { S.what = +e.target.value; renderBooks(); loadTimeline(S.book, true); });
+    loadTimeline(S.book, true);
+  }
+  function bindChips(el) {
+    $$('.chips [data-book]', el).forEach((x) => x.addEventListener('click', () => { S.book = x.dataset.book; S.what = null; renderBooks(); }));
+  }
+  function chart(b, lo, hi, tau) {
+    const W = 340, H = 200, N = 80;
+    const xs = Array.from({ length: N + 1 }, (_, i) => lo + (hi - lo) * i / N);
+    const ys = xs.map((x) => bookPnl(b, x, tau));
+    const ye = S.horizon === 'today' ? xs.map((x) => bookPnl(b, x, (b.nearest_t || 0) + 1e-9)) : null;
+    const all = ys.concat(ye || []).concat([0]);
+    const mn = Math.min(...all), mx = Math.max(...all), pad = (mx - mn) * 0.08 || 1;
+    const X = (x) => (x - lo) / (hi - lo) * W, Y = (y) => H - (y - mn + pad) / (mx - mn + 2 * pad) * H;
+    const path = (arr) => arr.map((y, i) => (i ? 'L' : 'M') + X(xs[i]).toFixed(1) + ' ' + Y(y).toFixed(1)).join(' ');
+    return `<svg class="chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Payoff">
+      <line class="zero" x1="0" x2="${W}" y1="${Y(0)}" y2="${Y(0)}"/>
+      ${ye ? `<path class="expiry" d="${path(ye)}"/>` : ''}
+      <path class="today" d="${path(ys)}"/>
+      <line class="now" x1="${X(b.S0)}" x2="${X(b.S0)}" y1="0" y2="${H}"/>
+      <line class="what" x1="${X(S.what)}" x2="${X(S.what)}" y1="0" y2="${H}"/></svg>`;
+  }
+  const _tl = {};
+  async function loadTimeline(book, cached) {
+    const box = $('#timeline');
+    if (!box) return;
+    if (cached && _tl[book]) { box.innerHTML = _tl[book]; return; }
+    try {
+      const d = await getJSON('/api/ledger/events?limit=300');
+      const mine = (d.events || []).filter((e) => (e.symbol || '').startsWith(book)
+        || ((e.payload || {}).book || '').toUpperCase().startsWith(book.slice(0, 4))).slice(0, 25);
+      _tl[book] = mine.length ? mine.map((e) => `<div class="event"><b>${esc(e.kind.replace(/_/g, ' ').toLowerCase())}${e.symbol ? ' · ' + esc(e.symbol) : ''}</b>
+        <span class="muted small num">${esc(e.ts.slice(5, 16).replace('T', ' '))}${e.side ? ' · ' + esc(e.side) + ' ' + esc(e.qty) : ''}${e.price ? ' @ ' + esc(e.price) : ''}${e.source ? ' · ' + esc(e.source) : ''}</span></div>`).join('')
+        : '<div class="muted small">Nothing recorded for this book yet.</div>';
+    } catch (err) { _tl[book] = `<div class="muted small">Timeline unavailable (${esc(err.message)})</div>`; }
+    if ($('#timeline')) $('#timeline').innerHTML = _tl[book];
+  }
+
+  // ── VOL ────────────────────────────────────────────────────────────────────
+  const VOL = [['NATURALGAS', 'Natural Gas'], ['CRUDEOILM', 'Crude Oil M'], ['GOLDM', 'Gold M'],
+               ['SILVERM', 'Silver M'], ['NIFTY', 'Nifty'], ['BANKNIFTY', 'Bank Nifty']];
+  async function loadVol() {
+    const el = $('#tab-vol');
+    const chips = VOL.map(([k, l]) => `<button data-v="${k}" aria-pressed="${k === S.volScrip}">${l}</button>`).join('');
+    el.innerHTML = `<div class="h1">Volatility</div><div class="muted small">sampled every 5 min · no quote cost</div>
+      <div class="chips" style="margin-top:10px">${chips}</div><div id="vol-body"><div class="card empty">Loading…</div></div>`;
+    $$('[data-v]', el).forEach((b) => b.addEventListener('click', () => { S.volScrip = b.dataset.v; loadVol(); }));
+    try {
+      const g = await getJSON('/api/iv-hourly.json?scrip=' + S.volScrip + '&days=8');
+      $('#vol-body').innerHTML = volBody(g);
+    } catch (err) { $('#vol-body').innerHTML = `<div class="card empty">IV unavailable (${esc(err.message)})</div>`; }
+  }
+  function volBody(g) {
+    const hours = g.hours || [], rows = g.rows || [];
+    const latest = g.latest ? `<div class="big num" style="font-size:34px;font-weight:700">${g.latest.iv.toFixed(1)}<span class="muted" style="font-size:16px">%</span></div>
+      <div class="muted small">ATM implied vol · ${esc((g.latest.at || '').slice(11, 16))}</div>` : '<div class="muted">No recent sample.</div>';
+    const cell = (v) => {
+      if (v == null) return '<div style="background:var(--card2)"></div>';
+      const a = Math.min(1, Math.abs(v) / 2.5);
+      const col = v >= 0 ? `rgba(255,90,95,${0.15 + 0.6 * a})` : `rgba(47,191,113,${0.15 + 0.6 * a})`;
+      return `<div style="background:${col}">${v > 0 ? '+' : ''}${v.toFixed(1)}</div>`;
+    };
+    // atm_iv is stored as a fraction; a cell's chg is in the same units → ×100 = vol points
+    const val = (r, h) => { const c = (r.cells || {})[h]; return c && c.chg != null ? c.chg * 100 : null; };
+    const grid = rows.length ? `<div class="heat" style="grid-template-columns:52px repeat(${hours.length},1fr)">
+        <div class="hd"></div>${hours.map((h) => `<div class="hd">${esc(String(h).padStart(2, '0'))}</div>`).join('')}
+        ${rows.map((r) => `<div class="hd">${esc(String(r.label || r.date || '').slice(0, 6))}</div>${hours.map((h) => cell(val(r, h))).join('')}`).join('')}
+      </div><div class="muted small" style="margin-top:8px"><span class="pos">■</span> IV fell · <span class="neg">■</span> IV rose (pts per hour)</div>`
+      : '<div class="muted small">Not enough sessions yet.</div>';
+    return `<div class="card">${latest}</div><div class="h2">IV change by hour · last 8 sessions</div><div class="card">${grid}</div>
+      <a class="btn wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/iv">F&amp;O IV scanner →</a>`;
+  }
+
+  // ── AUTOPILOT ──────────────────────────────────────────────────────────────
+  async function loadAuto() {
+    try { S.auto = await getJSON('/api/app/autopilot'); } catch (err) { S.autoError = err.message; }
+    renderAuto();
+  }
+  function renderAuto() {
+    const el = $('#tab-autopilot');
+    if (!S.auto) { el.innerHTML = `<div class="h1">Autopilot</div><div class="card empty">${S.autoError ? esc(S.autoError) : 'Loading…'}</div>`; return; }
+    el.innerHTML = `<div class="h1">Autopilot</div>
+      <div class="muted small">Guardian watches every open leg. Each book has one policy; each rule below says what it will do.</div>
+      ${S.auto.books.map((b) => `
+        <div class="h2">${esc(b.label)} · ${b.armed} armed</div>
+        <div class="card">
+          ${b.double_hedging ? '<div class="small warn" style="padding-bottom:6px"><b>Double hedging.</b> The δ band and F-move both act on this book — allowed on purpose.</div>' : ''}
+          ${b.switches.map(swRow).join('')}
+          ${Object.entries(b.guardian).map(([gb, s]) => `<div class="gline">Guardian <b>${esc(gb)}</b>: ${
+            s.authority ? '<span class="pos">rule gates orders</span>' : 'shadow'} · ${s.clean_streak || 0}/5 clean sessions${
+            s.ready && !s.authority ? ` · <button class="btn" data-cut="${esc(gb)}" style="min-height:32px">Cut over</button>` : ''}${
+            s.authority ? ` · <button class="btn" data-uncut="${esc(gb)}" style="min-height:32px">Roll back</button>` : ''}</div>`).join('')}
+        </div>`).join('')}
+      ${S.auto.other.length ? `<div class="h2">Programs &amp; recording</div><div class="card">${S.auto.other.map(swRow).join('')}</div>` : ''}
+      <a class="btn wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/control#settings">Edit thresholds →</a>`;
+    $$('.toggle', el).forEach((t) => t.addEventListener('click', () => flip(t)));
+    $$('[data-cut]', el).forEach((b) => b.addEventListener('click', () => cut(b.dataset.cut, true)));
+    $$('[data-uncut]', el).forEach((b) => b.addEventListener('click', () => cut(b.dataset.uncut, false)));
+  }
+  function swRow(s) {
+    const tmp = document.createElement('div'); tmp.innerHTML = s.label; const label = tmp.textContent;
+    tmp.innerHTML = s.subtitle || ''; const sub = tmp.textContent;
+    return `<div class="sw"><div><div class="t">${esc(label)}</div><div class="s">${esc(sub)}</div></div>
+      <button class="toggle${s.danger ? ' danger' : ''}" role="switch" aria-checked="${!!s.on}" aria-label="${esc(label)}"
+        data-key="${esc(s.key)}" data-danger="${s.danger ? 1 : 0}"></button></div>`;
+  }
+  async function flip(t) {
+    const on = t.getAttribute('aria-checked') !== 'true';
+    if (t.dataset.danger === '1' && !confirm((on ? 'Turn ON ' : 'Turn OFF ') + t.getAttribute('aria-label') + '? This moves money.')) return;
+    t.disabled = true;
+    try { await post('/api/switch/' + encodeURIComponent(t.dataset.key), { on: on ? 'true' : 'false' }); toast(t.getAttribute('aria-label') + (on ? ' on' : ' off')); }
+    catch (err) { toast('Not changed: ' + err.message); }
+    await loadAuto();
+  }
+  async function cut(book, on) {
+    if (!confirm(on ? `Let the Guardian rule gate ${book}'s orders?` : `Roll ${book} back to shadow?`)) return;
+    try { await post('/api/guardian/authority/' + encodeURIComponent(book), { on: on ? 'true' : 'false' }); toast(book + (on ? ' cut over' : ' rolled back')); }
+    catch (err) { toast(err.message); }
+    loadAuto();
+  }
+
+  // ── ASK ────────────────────────────────────────────────────────────────────
+  const askLog = $('#ask-log');
+  function say(html, me) { const d = document.createElement('div'); d.className = 'bubble' + (me ? ' me' : ''); d.innerHTML = html; askLog.appendChild(d); d.scrollIntoView({ block: 'end' }); return d; }
+  const ALIAS = { NG: 'NATURALGAS', GAS: 'NATURALGAS', CRUDE: 'CRUDEOILM', GOLD: 'GOLDM', SILVER: 'SILVERM', BNF: 'BANKNIFTY', BANKNIFTY: 'BANKNIFTY' };
+  function bookIn(q) {
+    const u = q.toUpperCase();
+    for (const k of Object.keys(ALIAS)) if (new RegExp('\\b' + k + '\\b').test(u)) return ALIAS[k];
+    for (const [n] of openBooks()) if (u.includes(n)) return n;
+    return null;
+  }
+  async function ask(q) {
+    say(esc(q), true);
+    const book = bookIn(q);
+    if (/\bdelta\b|δ/i.test(q) && book) {
+      const b = S.books && S.books.books[book];
+      const g = b && b.greeks;
+      return say(g ? `<b class="num">${signed(g.delta, 1)}</b> units of ${esc(book)} δ — open P&amp;L ${signed(g.pnl)}.` : `No open ${esc(book)} book.`);
+    }
+    if (/why.*hedge|hedge.*why|last hedge/i.test(q)) {
+      try {
+        const d = await getJSON('/api/ledger/events?limit=300&kind=ORDER_PLACED');
+        const e = (d.events || []).find((x) => (!book || (x.symbol || '').startsWith(book)) && /hedge|fmove|guard|ladder|roll/i.test(x.source || ''));
+        return say(e ? `${esc(e.source)} ${esc(e.side)} ${esc(e.qty)} ${esc(e.symbol)} at ${esc(e.ts.slice(11, 16))}. The engine's trace is on the book's timeline.` : 'No hedge order recorded yet.');
+      } catch (err) { return say('Ledger unavailable: ' + esc(err.message)); }
+    }
+    if (/hedge cost/i.test(q)) {
+      return say('Hedge cost per week needs the hedge-tagging decision (hedge fills are not yet split from exits). Until then: Books → Timeline lists every hedge order.');
+    }
+    // Anything else is a trade instruction for the voice parser: preview, then confirm.
+    const wait = say('<span class="muted">Parsing…</span>');
+    try {
+      const d = await post('/control/voice/proxy/transcribe', { text: q }, true);
+      wait.remove();
+      preview(d);
+    } catch (err) { wait.innerHTML = 'Could not parse: ' + esc(err.message); }
+  }
+  function preview(d) {
+    if (!d || !d.confirmation_token) return say(esc((d && (d.message || d.summary)) || 'Nothing to do.'));
+    const p = d.parsed_order || {};
+    const b = say(`<div><b>Order preview</b></div><div class="preview small">${esc(d.summary || '')}
+        <div class="muted">${Object.entries(p).filter(([, v]) => v != null && v !== '').slice(0, 8).map(([k, v]) => esc(k) + ': ' + esc(v)).join(' · ')}</div>
+        ${d.low_confidence ? '<div class="warn">Low confidence — read it carefully.</div>' : ''}
+        ${d.double_confirm_required ? '<div class="warn">This closes positions.</div>' : ''}</div>
+      <div style="display:flex;gap:8px;margin-top:8px"><button class="btn primary" data-ok>Confirm</button><button class="btn" data-no>Cancel</button></div>`);
+    $('[data-ok]', b).addEventListener('click', async () => {
+      if (d.double_confirm_required && !confirm('Confirm: this closes positions.')) return;
+      try { const r = await post('/control/voice/proxy/confirm', { confirmation_token: d.confirmation_token, approved: true }, true); say(esc(r.message || r.status || 'Sent.')); }
+      catch (err) { say('Not sent: ' + esc(err.message)); }
+      b.querySelectorAll('button').forEach((x) => { x.disabled = true; });
+    });
+    $('[data-no]', b).addEventListener('click', async () => {
+      try { await post('/control/voice/proxy/cancel', { confirmation_token: d.confirmation_token }, true); } catch (_) { /* expires anyway */ }
+      say('Cancelled — nothing sent to the broker.');
+      b.querySelectorAll('button').forEach((x) => { x.disabled = true; });
+    });
+  }
+  $('#ask-form').addEventListener('submit', (e) => { e.preventDefault(); const v = $('#ask-input').value.trim(); if (v) { $('#ask-input').value = ''; ask(v); } });
+  $$('#ask-chips [data-q]').forEach((c) => c.addEventListener('click', () => ask(c.dataset.q)));
+
+  // ── sheets + safety ────────────────────────────────────────────────────────
+  function openSheet(id) { $(id).hidden = false; }
+  $$('.sheet').forEach((s) => s.addEventListener('click', (e) => { if (e.target === s || e.target.hasAttribute('data-close')) s.hidden = true; }));
+  $('#ask-open').addEventListener('click', () => { openSheet('#ask-sheet'); setTimeout(() => $('#ask-input').focus(), 50); });
+  $('#safety-open').addEventListener('click', () => { renderSafety(); openSheet('#safety-sheet'); });
+  function renderSafety() {
+    const sm = S.summary || {};
+    const used = sm.max_loss ? Math.min(100, 100 * (sm.today_loss || 0) / sm.max_loss) : 0;
+    $('#safety-body').innerHTML = `
+      <div class="row"><span>Mode</span><b>${sm.paper ? 'PAPER' : 'LIVE'}</b></div>
+      <div class="muted small">Mode changes on the classic desk, and only while the broker book is flat.</div>
+      <div class="row" style="margin-top:8px"><span>Daily loss cap</span><b class="num">${inr(sm.today_loss)} of ${inr(sm.max_loss)}</b></div>
+      <div class="meter"><i style="width:${used}%;background:${used > 75 ? 'var(--neg)' : 'var(--pos)'}"></i></div>`;
+    $('#estop-btn').textContent = sm.emergency_stop ? 'Resume new entries' : 'Stop all new entries';
+  }
+  $('#estop-btn').addEventListener('click', async () => {
+    const on = !(S.summary && S.summary.emergency_stop);
+    if (!confirm(on ? 'Stop all new entries?' : 'Resume new entries?')) return;
+    try { await post('/control/emergency-stop/toggle'); } catch (_) { /* 302 to /control */ }
+    await refresh(); renderSafety(); toast(on ? 'Emergency stop ON' : 'Entries resumed');
+  });
+  $('#flatten-confirm').addEventListener('input', (e) => { $('#flatten-btn').disabled = e.target.value.trim() !== 'FLATTEN'; });
+  $('#flatten-btn').addEventListener('click', async () => {
+    try { const r = await post('/api/flatten', { confirm: 'FLATTEN' }); toast(`Flattened: ${r.closed} closed${r.errors && r.errors.length ? ', ' + r.errors.length + ' errors' : ''}`); }
+    catch (err) { toast('Flatten failed: ' + err.message); }
+    $('#safety-sheet').hidden = true; refresh();
+  });
+
+  // ── boot ───────────────────────────────────────────────────────────────────
+  const start = (location.hash || '#now').slice(1);
+  go(['now', 'books', 'vol', 'autopilot'].includes(start) ? start : 'now');
+  refresh().catch(() => {});
+  setInterval(() => { if (!document.hidden) refresh().catch(() => {}); }, 20000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh().catch(() => {}); });
+  startTape();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+}());

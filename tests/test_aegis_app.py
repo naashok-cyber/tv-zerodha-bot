@@ -1,0 +1,117 @@
+"""/app — the Aegis phone shell, its manifest and the Autopilot feed.
+
+The shell is static: every number comes from routes /control already uses, so
+these tests pin what the shell itself owns — that it renders, points at its
+own hashed assets, never caches, and that the Autopilot feed groups each
+switch under exactly one book.
+"""
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import state
+from app.config import Settings, get_settings
+from app.main import _auth_guard, app, get_current_settings
+
+
+@pytest.fixture
+def cfg() -> Settings:
+    return get_settings()
+
+
+@pytest.fixture
+def client(cfg, monkeypatch):
+    mgr = MagicMock()
+    mgr.get_token_info.return_value = {"is_valid": True, "age_hours": 1.0, "reason": ""}
+    monkeypatch.setattr("app.main.get_session_manager", lambda: mgr)
+    app.dependency_overrides[get_current_settings] = lambda: cfg
+    app.dependency_overrides[_auth_guard] = lambda: None
+    with TestClient(app) as c:
+        yield c
+    app.dependency_overrides.clear()
+
+
+def test_shell_renders_with_hashed_assets_and_no_cache(client):
+    r = client.get("/app")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert r.headers["cache-control"] == "no-cache"
+    html = r.text
+    assert '/static/aegis.css?v=' in html and '/static/aegis.js?v=' in html
+    assert 'href="/app/manifest.json"' in html
+    for tab in ("now", "books", "vol", "autopilot"):
+        assert f'data-go="{tab}"' in html
+    assert 'id="ask-sheet"' in html and 'id="safety-sheet"' in html
+
+
+def test_shell_shows_the_mode(client, cfg):
+    from app.main import _dry_run
+    html = client.get("/app").text
+    assert ('PAPER' if _dry_run(cfg) else 'LIVE') in html
+
+
+def test_every_aegis_route_is_behind_the_login_guard():
+    # The manifest stays public: browsers fetch it without cookies.
+    paths = {"/app", "/api/app/autopilot"}
+    seen = set()
+    for r in app.routes:
+        if getattr(r, "path", None) in paths:
+            deps = {d.call for d in r.dependant.dependencies}
+            assert _auth_guard in deps, r.path
+            seen.add(r.path)
+    assert seen == paths
+
+
+def test_assets_served(client):
+    for name in ("aegis.css", "aegis.js"):
+        assert client.get(f"/static/{name}").status_code == 200
+
+
+def test_manifest_scoped_to_app(client):
+    m = client.get("/app/manifest.json").json()
+    assert m["start_url"] == "/app" and m["scope"] == "/app"
+    assert m["display"] == "standalone"
+    assert m["icons"]
+
+
+def test_autopilot_groups_every_switch_once(client, cfg):
+    d = client.get("/api/app/autopilot").json()
+    names = [b["name"] for b in d["books"]]
+    assert names == ["NATURALGAS", "CRUDEOILM", "GOLDM", "SILVERM", "BANKNIFTY"]
+    keys = [s["key"] for b in d["books"] for s in b["switches"]] + [s["key"] for s in d["other"]]
+    assert len(keys) == len(set(keys))
+    from app import switches
+    assert set(keys) == {s["key"] for s in switches.all_states(cfg)}
+    for b in d["books"]:
+        assert b["armed"] == sum(1 for s in b["switches"] if s["on"])
+
+
+def test_autopilot_carries_guardian_status(client):
+    d = client.get("/api/app/autopilot").json()
+    ng = next(b for b in d["books"] if b["name"] == "NATURALGAS")
+    assert set(ng["guardian"]) == {"ng_band", "ng_fmove"}
+    for s in ng["guardian"].values():
+        assert s["authority"] is False
+
+
+def test_autopilot_flags_double_hedging(client, monkeypatch):
+    from app import switches
+    real = switches.all_states
+
+    def fake(settings):
+        out = []
+        for s in real(settings):
+            s = dict(s)
+            if s["key"] in ("ng_hedge", "ng_fmove_hedge"):
+                s["on"] = True
+            out.append(s)
+        return out
+    monkeypatch.setattr(switches, "all_states", fake)
+    d = client.get("/api/app/autopilot").json()
+    ng = next(b for b in d["books"] if b["name"] == "NATURALGAS")
+    assert ng["double_hedging"] is True
+    cr = next(b for b in d["books"] if b["name"] == "CRUDEOILM")
+    assert cr["double_hedging"] is False

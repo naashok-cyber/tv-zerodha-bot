@@ -1,0 +1,82 @@
+{#
+  Aegis — the five-tab phone app (Phase 3). A shell only: every number comes
+  from the JSON routes /control already uses, fetched by aegis.js. /control
+  stays reachable alongside this for a month after the switch.
+#}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Aegis</title>
+<link rel="manifest" href="/app/manifest.json">
+<meta name="theme-color" content="#0B0D10">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Aegis">
+<link rel="apple-touch-icon" href="/icon-192.png">
+{{ css }}
+</head>
+<body data-paper="{{ 'true' if paper else 'false' }}" data-instance="{{ instance }}">
+
+<header class="top">
+  <div class="brand"><span class="mark"></span>Aegis</div>
+  <div class="top-right">
+    <span class="pill" id="mode-pill">{{ 'PAPER' if paper else 'LIVE' }}</span>
+    <button class="icon-btn" id="safety-open" aria-label="Safety">&#9888;</button>
+  </div>
+</header>
+<div class="banner" id="stop-banner" hidden>Emergency stop is ON &mdash; no new entries.</div>
+
+<main>
+  <section class="tab" id="tab-now" data-tab="now"></section>
+  <section class="tab" id="tab-books" data-tab="books" hidden></section>
+  <section class="tab" id="tab-vol" data-tab="vol" hidden></section>
+  <section class="tab" id="tab-autopilot" data-tab="autopilot" hidden></section>
+</main>
+
+<button class="ask-fab" id="ask-open" aria-label="Ask Aegis">Ask</button>
+
+<nav class="tabbar" role="tablist">
+  <button role="tab" data-go="now" aria-selected="true"><i>&#9673;</i>Now</button>
+  <button role="tab" data-go="books"><i>&#9636;</i>Books</button>
+  <button role="tab" data-go="vol"><i>&#8767;</i>Vol</button>
+  <button role="tab" data-go="autopilot"><i>&#10022;</i>Autopilot</button>
+</nav>
+
+<div class="sheet" id="ask-sheet" hidden>
+  <div class="sheet-card">
+    <div class="sheet-head"><b>Ask Aegis</b><button class="icon-btn" data-close>&times;</button></div>
+    <div class="chat" id="ask-log"></div>
+    <div class="chips" id="ask-chips">
+      <button data-q="What's my NG delta?">NG delta?</button>
+      <button data-q="Hedge cost this week">Hedge cost this week</button>
+      <button data-q="Why did NG hedge?">Why did NG hedge?</button>
+    </div>
+    <form class="ask-form" id="ask-form" autocomplete="off">
+      <input id="ask-input" name="q" placeholder="Ask, or say a trade…" enterkeyhint="send">
+      <button class="btn primary" type="submit">Send</button>
+    </form>
+  </div>
+</div>
+
+<div class="sheet" id="safety-sheet" hidden>
+  <div class="sheet-card">
+    <div class="sheet-head"><b>Safety</b><button class="icon-btn" data-close>&times;</button></div>
+    <div id="safety-body"></div>
+    <button class="btn danger wide" id="estop-btn">Stop all new entries</button>
+    <details class="flatten">
+      <summary>Flatten everything&hellip;</summary>
+      <p class="muted">Cancels every GTT and market-exits every live leg, shorts first, and
+        turns on the emergency stop. Paper legs are not touched.</p>
+      <input id="flatten-confirm" placeholder="Type FLATTEN" autocapitalize="characters">
+      <button class="btn danger wide" id="flatten-btn" disabled>Flatten now</button>
+    </details>
+    <a class="muted small" href="/control">Open the classic desk &rarr;</a>
+  </div>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+{{ js }}
+</body>
+</html>

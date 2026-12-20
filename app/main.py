@@ -5269,6 +5269,74 @@ async def guardian_authority_set(book: str, on: bool = Form(...),
         return JSONResponse({"error": str(exc)}, status_code=409)
 
 
+# ── Aegis app (Phase 3): five tabs over the JSON endpoints above ─────────────
+# Book → (switch-key prefixes, Guardian books). A switch belongs to the first
+# book whose prefix it starts with; "crude_" is the CRUDEOILM band toggle.
+_AEGIS_BOOKS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("NATURALGAS", "Natural Gas", ("ng_",), ("ng_band", "ng_fmove")),
+    ("CRUDEOILM", "Crude Oil M", ("crudeoilm_", "crude_"), ("crudeoilm_band", "crudeoilm_fmove")),
+    ("GOLDM", "Gold M", ("goldm_",), ("goldm", "goldm_fastmove")),
+    ("SILVERM", "Silver M", ("silverm_",), ("silverm", "silverm_fastmove", "silverm_ladder")),
+    ("BANKNIFTY", "Bank Nifty", ("bnf_",), ("bnf_band",)),
+)
+
+
+@app.get("/app")
+async def aegis_app_page(_: None = Depends(_auth_guard),
+                         settings: Settings = Depends(get_current_settings)) -> Response:
+    """The Aegis phone app. Data comes from the existing JSON routes; this only
+    serves the shell. /control stays reachable alongside it (roadmap: a month)."""
+    html = render.render("aegis.html", css=render.safe(assets.stylesheet("aegis.css")),
+                         js=render.safe(assets.script("aegis.js")),
+                         paper=_dry_run(settings), instance=settings.INSTANCE_ID)
+    return Response(html, media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/app/manifest.json")
+async def aegis_manifest() -> Response:
+    manifest = {
+        "name": "Aegis", "short_name": "Aegis", "description": "Hedged options desk",
+        "start_url": "/app", "scope": "/app", "display": "standalone",
+        "background_color": "#0B0D10", "theme_color": "#0B0D10",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+    return Response(content=json.dumps(manifest), media_type="application/manifest+json")
+
+
+@app.get("/api/app/autopilot")
+async def aegis_autopilot(_: None = Depends(_auth_guard),
+                          settings: Settings = Depends(get_current_settings)) -> JSONResponse:
+    """Per book: its switches (registry rows), Guardian shadow/authority, and
+    whether two engines hedge it at once."""
+    from app import switches as _sw
+    from app.guardian import authority
+    rows = _sw.all_states(settings)
+    try:
+        guard = authority.status()
+    except Exception:
+        log.exception("[aegis] guardian status failed")
+        guard = {}
+    taken: set[str] = set()
+    books = []
+    for name, label, prefixes, gbooks in _AEGIS_BOOKS:
+        mine = [r for r in rows if r["key"] not in taken and r["key"].startswith(prefixes)]
+        taken.update(r["key"] for r in mine)
+        on = {r["key"] for r in mine if r["on"]}
+        band_keys = {k for k in on if k in ("ng_hedge", "crude_hedge")}
+        fmove_keys = {k for k in on if "_fmove" in k}
+        books.append({
+            "name": name, "label": label, "switches": mine,
+            "armed": len(on), "double_hedging": bool(band_keys and fmove_keys),
+            "guardian": {b: guard.get(b, {}) for b in gbooks},
+        })
+    other = [r for r in rows if r["key"] not in taken]
+    return JSONResponse({"books": books, "other": other,
+                         "groups": [{"key": k, "title": t} for k, t in _sw.GROUPS]})
+
+
 @app.post("/api/ledger/reconcile")
 async def ledger_reconcile(_: None = Depends(_auth_guard)) -> JSONResponse:
     """Run the replay check now: backfill, snapshot (once a day), compare."""

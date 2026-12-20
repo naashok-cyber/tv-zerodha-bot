@@ -319,3 +319,24 @@ All read-only; nothing here places an order.
   live bid/ask; refused under emergency stop, invalid session, or closed market. Options only (no futures).
 - Jobs are in memory (lost on restart — a restart mid-job leaves any open LIMIT working at Kite; check the
   order book). Telegram summary at the end of each job.
+
+## /app — Aegis phone shell (Phase 3)
+
+`GET /app` renders `templates/aegis.html` + `static/aegis.{css,js}`: four tabs
+(Now, Books, Vol, Autopilot) plus an Ask sheet and the Safety sheet. It owns **no
+decisions and no new data routes** except `GET /api/app/autopilot` (switch
+registry rows grouped per book via `_AEGIS_BOOKS` + Guardian shadow/authority +
+the double-hedging flag). Everything else it reads from routes /control already
+uses (`/api/control/summary`, `/api/payoff/books.json`, `/api/inbox`,
+`/api/iv-hourly.json`, `/api/tape/stream`, `/api/ledger/events`) and every
+action posts to an existing route (`/api/switch/{key}`,
+`/api/guardian/authority/{book}`, `/control/voice/proxy/*`, `/api/flatten`,
+`/control/emergency-stop/toggle`).
+
+- The what-if payoff is computed in the browser by a JS port of `payoff.b76` /
+  `leg_value` / `book_pnl` — keep the two in step; at spot it must equal the
+  server's `greeks.pnl`.
+- `[hidden] { display:none !important }` is load-bearing: `.sheet` sets
+  `display:flex` and would otherwise open both sheets on load.
+- `/app/manifest.json` is public (scope `/app`); `/app` and the feed sit behind
+  `_auth_guard`. /control stays live alongside for a month after the switch.
