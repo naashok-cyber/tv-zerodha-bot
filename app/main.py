@@ -3915,8 +3915,9 @@ def _engine_extras(settings: Settings) -> dict[str, str]:
     are not switches of their own: each refines the engine whose row they sit
     on, so they ride along as extras instead of becoming rows.
     """
-    t2 = state.is_goldm_hedge_fallback_fut_enabled(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
-    t3 = state.is_goldm_hedge_fallback_buyopt_enabled(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
+    # T2 = BUY-option rung, T3 = FUT rung — the engine's ladder order.
+    t2 = state.is_goldm_hedge_fallback_buyopt_enabled(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
+    t3 = state.is_goldm_hedge_fallback_fut_enabled(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
 
     def _post(action: str, label: str, cls: str = "bn") -> str:
         return (f"<form method='post' action='{action}' style='margin:0'>"
@@ -3924,9 +3925,9 @@ def _engine_extras(settings: Settings) -> dict[str, str]:
 
     return {
         "goldm_hedge": (
-            _post("/control/goldm-hedge/fallback-fut/toggle",
+            _post("/control/goldm-hedge/fallback-buyopt/toggle",
                   "T2 off" if t2 else "T2 on", "bg2" if t2 else "ba")
-            + _post("/control/goldm-hedge/fallback-buyopt/toggle",
+            + _post("/control/goldm-hedge/fallback-fut/toggle",
                     "T3 off" if t3 else "T3 on", "bg2" if t3 else "ba")
         ),
         "silverm_fastmove": (_post("/control/silverm-fastmove/mode", "Mode")
@@ -5239,6 +5240,13 @@ async def ledger_events(
     from app import ledger
     kinds = tuple(k.strip().upper() for k in kind.split(",")) if kind else None
     return JSONResponse({"events": ledger.recent(max(1, min(limit, 1000)), kinds)})
+
+
+@app.get("/api/guardian/shadow")
+async def guardian_shadow(days: int = 10, _: None = Depends(_auth_guard)) -> JSONResponse:
+    """Aegis Phase 2: how each Guardian rule has tracked its live engine."""
+    from app import guardian
+    return JSONResponse(guardian.report(max(1, min(days, 60))))
 
 
 @app.post("/api/ledger/reconcile")

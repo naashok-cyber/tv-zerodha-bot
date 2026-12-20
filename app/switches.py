@@ -243,12 +243,15 @@ def _sub_silverm(settings: Any) -> str:
 def _sub_goldm(settings: Any) -> str:
     t = _tun(settings, "goldm")
     state = _lazy_state()
-    t2 = state.is_goldm_hedge_fallback_fut_enabled(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
-    t3 = state.is_goldm_hedge_fallback_buyopt_enabled(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
+    # Ladder order is the engine's (goldm_delta_hedge._run_traced): T2 is the
+    # BUY-option rung, T3 the FUT rung. The VM's hand-written row had them
+    # the other way round, so its "T2" button armed the FUT tier.
+    t2 = state.is_goldm_hedge_fallback_buyopt_enabled(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
+    t3 = state.is_goldm_hedge_fallback_fut_enabled(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
     return (
         f"{_slot('goldm_delta_hedge')} &middot; T1 SELL ATM option on &plusmn;&#8377;{t['trigger_inr']:.0f}/10g "
         f"F move &middot; min |&delta;| {t['min_delta_units']:g} &middot; "
-        f"T2 FUT {'on' if t2 else 'off'} &middot; T3 BUY option {'on' if t3 else 'off'}"
+        f"T2 BUY option {'on' if t2 else 'off'} &middot; T3 FUT {'on' if t3 else 'off'}"
     )
 
 
