@@ -36,6 +36,7 @@ EXPECTED_TABLES = {
     "instruments",
     "webauthn_credentials",
     "web_sessions",
+    "app_users",
     "commodity_agent_runs",
     "commodity_recommendations",
     "commodity_recommendation_decisions",

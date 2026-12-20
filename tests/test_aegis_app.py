@@ -29,9 +29,12 @@ def client(cfg, monkeypatch):
     monkeypatch.setattr("app.main.get_session_manager", lambda: mgr)
     app.dependency_overrides[get_current_settings] = lambda: cfg
     app.dependency_overrides[_auth_guard] = lambda: None
+    from app import storage as _storage
+    saved = _storage._factory          # the lifespan sets it; later files read it
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
+    _storage._factory = saved
 
 
 def test_shell_renders_with_hashed_assets_and_no_cache(client):

@@ -40,9 +40,12 @@ def client(cfg, factory, monkeypatch):
     app.dependency_overrides[get_current_settings] = lambda: cfg
     app.dependency_overrides[get_db_session] = _db          # login routes
     app.dependency_overrides[main_db_session] = _db         # _auth_guard
+    from app import storage as _storage
+    saved = _storage._factory          # the lifespan sets it; later files read it
     with TestClient(app, base_url="https://testserver") as c:
         yield c
     app.dependency_overrides.clear()
+    _storage._factory = saved
     users._FAILS.clear()
 
 
