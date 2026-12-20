@@ -105,6 +105,12 @@ class Settings(BaseSettings):
     # The gateway notes (never blocks, in Phase 1) a second identical order from
     # the same engine inside this window.
     GATEWAY_DUPLICATE_WINDOW_SEC: float = 20.0
+    # Every hedge order (hedge_core._limit_then_market: band, F-move, fast-move,
+    # ladder, BNF, vega guard, ITM roll) goes to Kite tagged orders.HEDGE_TAG, so
+    # the watcher never books a hedge fill as a straddle leg's GTT exit (which
+    # also squared off the paired leg). Their P&L reaches the daily-loss cap via
+    # the ledger instead (ledger.hedge_realized_pnl). false = old untagged flow.
+    HEDGE_ORDER_TAGGING: bool = True
 
     # ── Risk ──────────────────────────────────────────────────────────────────
     DAILY_PROFIT_TARGET: float = 0.0   # ₹ daily profit cap; 0 = disabled; new entries blocked once hit
@@ -540,6 +546,9 @@ class Settings(BaseSettings):
     SILVERM_LADDER_COOLDOWN_MIN: int = 15
     SILVERM_LADDER_MAX_HEDGES_PER_DAY: int = 3
     SILVERM_LADDER_FREEZE_BEFORE_MIN: int = 30   # no fires in last N min before squareoff
+    # SILVERM fast-move hedge: no new hedges this close to STRADDLE_SQUAREOFF_TIME.
+    # Used to read NG_HEDGE_FREEZE_BEFORE_MIN, so changing NG's moved SILVERM too.
+    SILVERM_HEDGE_FREEZE_BEFORE_MIN: int = 20
     SILVERM_LADDER_STATE_PATH: str = "data/silverm_ladder_state.json"
 
     # Both SILVERM depth/price engines ignore ticks before this IST time. MCX

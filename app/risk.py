@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
 from app.config import get_settings
 from app.storage import ClosedTrade, Order, Position
+
+log = logging.getLogger(__name__)
 
 
 class RiskHaltError(Exception):
@@ -82,6 +85,9 @@ def daily_loss_remaining(db: Any, today_ist: Any, dry_run: bool = False) -> Deci
         .all()
     )
     losses_abs = sum(abs(Decimal(str(r[0]))) for r in rows)
+    if not dry_run:
+        losses_abs += sum((abs(v) for v in _hedge_pnl(db, today_start).values() if v < 0),
+                          Decimal("0"))
     remaining = cap - losses_abs
     return remaining if remaining > Decimal("0") else Decimal("0")
 
@@ -94,7 +100,23 @@ def daily_realized_pnl(db: Any, today_ist: Any, dry_run: bool = False) -> Decima
         .filter(ClosedTrade.closed_at >= today_start, ClosedTrade.dry_run == dry_run)
         .all()
     )
-    return sum((Decimal(str(r[0])) for r in rows), Decimal("0"))
+    total = sum((Decimal(str(r[0])) for r in rows), Decimal("0"))
+    if not dry_run:
+        total += sum(_hedge_pnl(db, today_start).values(), Decimal("0"))
+    return total
+
+
+def _hedge_pnl(db: Any, today_start: Any) -> dict[str, Decimal]:
+    """Today's realized hedge P&L by symbol (live only — hedges are tagged, so
+    they never become ClosedTrade rows). An unreadable ledger counts as no
+    hedge P&L and says so: it must not take the whole risk gate down."""
+    from app import ledger
+    try:
+        return {k: Decimal(str(v)) for k, v in
+                ledger.hedge_realized_pnl(db, ledger._aware(today_start)).items()}
+    except Exception as exc:
+        log.warning("hedge P&L unavailable for the daily-loss check: %s", exc)
+        return {}
 
 
 def check_risk_gates(db: Any, today_ist: Any, consecutive_limit: int = 5, dry_run: bool = False) -> None:

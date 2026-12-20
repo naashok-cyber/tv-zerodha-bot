@@ -26,8 +26,10 @@ class GttFilledEvent:
     data: dict = field(default_factory=dict)
 
 
-# Kite order tags whose fills are handled by their own placer (app/fair_exec.py).
-IGNORED_TAGS: frozenset[str] = frozenset({"fairexec"})
+# Kite order tags whose fills are not GTT exits: fair_exec handles its own, and
+# "hedge" (orders.HEDGE_TAG) marks a hedge order — booking one as a straddle
+# leg's exit also squared off the paired leg at the broker.
+IGNORED_TAGS: frozenset[str] = frozenset({"fairexec", "hedge"})
 
 
 class OrderWatcher:

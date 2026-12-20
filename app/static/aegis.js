@@ -374,7 +374,13 @@
       } catch (err) { return say('Ledger unavailable: ' + esc(err.message)); }
     }
     if (/hedge cost/i.test(q)) {
-      return say('Hedge cost per week needs the hedge-tagging decision (hedge fills are not yet split from exits). Until then: Books → Timeline lists every hedge order.');
+      try {
+        const d = await getJSON('/api/app/hedges?days=7');
+        if (!d.orders && !d.fills) return say('No tagged hedge orders in the last 7 days. Tagging started with this build, so older hedges are not counted.');
+        const days = (d.days || []).filter((x) => x.orders || x.fills)
+          .map((x) => `${esc(x.date.slice(5))}: ${x.orders} sent · ${signed(x.realized)}`).join('<br>');
+        return say(`Last 7 days: <b class="num">${signed(d.realized)}</b> realized on ${d.fills} hedge fills (${d.orders} orders).<div class="small muted">${days}</div><div class="small muted">A hedge still open counts once it is closed.</div>`);
+      } catch (err) { return say('Ledger unavailable: ' + esc(err.message)); }
     }
     // Anything else is a trade instruction for the voice parser: preview, then confirm.
     const wait = say('<span class="muted">Parsing…</span>');

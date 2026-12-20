@@ -28,6 +28,22 @@ _squareoff_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
 _recent_squareoffs: dict[str, float] = {}
 _RECENT_SQUAREOFF_TTL_SEC = 30.0
 
+# Kite order tag on every hedge order. The watcher ignores fills carrying it
+# (watcher.IGNORED_TAGS) and ledger.hedge_realized_pnl adds them up instead.
+HEDGE_TAG = "hedge"
+
+
+def hedge_tag(settings: Any = None) -> str | None:
+    """HEDGE_TAG, or None when HEDGE_ORDER_TAGGING is switched off in .env."""
+    try:
+        if settings is None:
+            from app.config import get_settings
+            settings = get_settings()
+        on = getattr(settings, "HEDGE_ORDER_TAGGING", True)
+    except Exception:
+        on = True
+    return HEDGE_TAG if on is not False else None
+
 
 # ── Quote-bucket throttle ────────────────────────────────────────────────────
 # Kite allows 1 req/sec across quote / ohlc / ltp (kite.trade/docs/connect/v3).
@@ -111,8 +127,12 @@ def place_entry(
     price: Decimal | None = None,
     trigger_price: Decimal | None = None,
     variety: str = "regular",
+    tag: str | None = None,
 ) -> str | None:
     """Place an entry order and return the kite_order_id.
+
+    tag: Kite order tag (alphanumeric, ≤20). HEDGE_TAG marks a hedge, which the
+    watcher must not book as a position's GTT exit.
 
     Raises ValueError if qty is not a multiple of instrument.lot_size.
     """
@@ -142,6 +162,9 @@ def place_entry(
 
     if order_type in ("SL-M", "SL") and trigger_price is not None:
         params["trigger_price"] = float(round_to_tick(trigger_price, tick))
+
+    if tag:
+        params["tag"] = tag
 
     order_id: str = _gateway.submit(kite_client, params)
     log.info(
@@ -381,6 +404,26 @@ def square_off(
             )
             _recent_squareoffs[symbol] = now_mono
             return None
+
+        # The DB quantity can exceed the broker's: a tagged hedge may have bought
+        # back part of the leg, or it was trimmed by hand. Close what Kite holds,
+        # never more — the surplus would open a position the other way. kite_qty
+        # is 0 only when positions() failed; then send qty as before.
+        if kite_qty:
+            holds_entry_side = (kite_qty > 0) == (exit_side == "SELL")
+            if not holds_entry_side:
+                log.warning(
+                    "Square-off skipped: %s net qty=%d is already on the %s side — "
+                    "an exit would add to it", symbol, kite_qty, exit_side,
+                )
+                _recent_squareoffs[symbol] = now_mono
+                return None
+            if abs(kite_qty) < qty:
+                log.warning(
+                    "Square-off %s: capping qty %d → %d (broker net qty=%d)",
+                    symbol, qty, abs(kite_qty), kite_qty,
+                )
+                qty = abs(kite_qty)
 
         if limit_price is not None:
             params: dict[str, Any] = {

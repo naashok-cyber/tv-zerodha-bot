@@ -23,8 +23,10 @@ Rules this module keeps:
 
 * **It never raises into a caller.** A ledger write sits on the order path;
   a locked database or a bad payload must cost a log line, not an order.
-* **Nothing that trades reads it.** Phase 1 is shadow: turning
-  ``LEDGER_ENABLED`` off changes no order the bot places.
+* **Nothing that places orders reads it.** Turning ``LEDGER_ENABLED`` off
+  changes no order the bot places. One guard does read it: hedge orders carry
+  Kite tag ``orders.HEDGE_TAG`` and are no longer booked as ``ClosedTrade``
+  rows, so ``hedge_realized_pnl`` is how their losses reach the daily-loss cap.
 * **Rows are never updated or deleted.** Re-recording the same broker fact is
   made a no-op by ``dedupe_key`` + a unique index, not by checking first.
 """
@@ -45,7 +47,8 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "configure", "append", "record_order_update", "origin_of", "backfill_from_kite",
-    "snapshot_positions", "replay", "reconcile", "recent",
+    "snapshot_positions", "replay", "reconcile", "recent", "hedge_realized_pnl",
+    "hedge_days",
 ]
 
 _factory: Callable[[], Any] | None = None
@@ -295,3 +298,117 @@ def recent(limit: int = 100, kinds: tuple[str, ...] | None = None) -> list[dict]
             "qty": r.qty, "price": r.price,
             "payload": json.loads(r.payload) if r.payload else None,
         } for r in rows]
+
+
+# ── Hedge P&L ────────────────────────────────────────────────────────────────
+
+def _payload(row: Any) -> dict:
+    try:
+        return json.loads(row.payload) if row.payload else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _hedge_rows(session: Any, kind: str, since: datetime,
+                until: datetime | None) -> list[Any]:
+    from app.orders import HEDGE_TAG
+    rows = [r for r in _rows(session, since, (kind,))
+            if _payload(r).get("tag") == HEDGE_TAG]
+    if until is not None:
+        rows = [r for r in rows if _aware(r.ts) < until]
+    return rows
+
+
+def hedge_realized_pnl(session: Any, since: datetime,
+                       until: datetime | None = None) -> dict[str, float]:
+    """Realized ₹ P&L of tagged hedge fills in [since, until), by tradingsymbol.
+
+    Each symbol's fills are matched first-in-first-out against what was open
+    before them: the bot's live ``Position`` on that symbol (at its entry
+    premium) and earlier hedge fills. A hedge buying back part of a short
+    straddle leg therefore realizes (entry premium − buyback price) × qty, the
+    same figure the watcher used to book as that leg's ``ClosedTrade``. A hedge
+    still open realizes nothing yet. MCX prices are per unit, so MCX symbols
+    are scaled by ``MCX_LOT_UNITS``. Live fills only: paper hedges never reach
+    Kite, so they never produce a fill.
+    """
+    from app.storage import ClosedTrade, Instrument, Order, Position
+
+    fills = _hedge_rows(session, "FILL", since, until)
+    if not fills:
+        return {}
+    syms = sorted({f.tradingsymbol for f in fills if f.tradingsymbol})
+    units = get_settings().MCX_LOT_UNITS
+
+    seeds: dict[str, list[tuple[datetime, int, float]]] = defaultdict(list)
+    underlying: dict[str, str] = {}
+    pos_rows = (
+        session.query(Position, Order.transaction_type)
+        .join(Order, Order.id == Position.order_id)
+        .outerjoin(ClosedTrade, ClosedTrade.position_id == Position.id)
+        .filter(Position.tradingsymbol.in_(syms), Order.dry_run == False,  # noqa: E712
+                (ClosedTrade.id == None) | (ClosedTrade.closed_at >= since))  # noqa: E711
+        .all()
+    )
+    for pos, side in pos_rows:
+        sign = 1 if str(side).upper() == "BUY" else -1
+        seeds[pos.tradingsymbol].append(
+            (_aware(pos.opened_at), sign * int(pos.quantity), float(pos.entry_premium)))
+        underlying[pos.tradingsymbol] = pos.underlying
+    for s in seeds.values():
+        s.sort(key=lambda t: t[0])
+
+    def _mult(f: Any) -> int:
+        if (f.exchange or "").upper() != "MCX":
+            return 1
+        name = underlying.get(f.tradingsymbol)
+        if name is None:
+            inst = (session.query(Instrument.name)
+                    .filter(Instrument.tradingsymbol == f.tradingsymbol).first())
+            name = inst[0] if inst else ""
+            underlying[f.tradingsymbol] = name
+        return int(units.get(name, 1))
+
+    out: dict[str, float] = {}
+    lots: dict[str, list[list[float]]] = defaultdict(list)   # [signed qty, price]
+    for f in fills:
+        sym = f.tradingsymbol
+        ts = _aware(f.ts)
+        pending = seeds.get(sym, [])
+        while pending and pending[0][0] <= ts:
+            _, q, px = pending.pop(0)
+            lots[sym].append([float(q), px])
+        qty = float(f.qty or 0) * (1 if (f.side or "").upper() == "BUY" else -1)
+        price = float(f.price or 0.0)
+        realized = 0.0
+        book = lots[sym]
+        while qty and book and (book[0][0] > 0) != (qty > 0):
+            take = min(abs(qty), abs(book[0][0]))
+            lot_sign = 1 if book[0][0] > 0 else -1
+            realized += lot_sign * (price - book[0][1]) * take
+            book[0][0] -= lot_sign * take
+            qty += lot_sign * take
+            if not book[0][0]:
+                book.pop(0)
+        if qty:
+            book.append([qty, price])
+        if realized:
+            out[sym] = out.get(sym, 0.0) + realized * _mult(f)
+    return {k: round(v, 2) for k, v in out.items()}
+
+
+def hedge_days(session: Any, days: int = 7, now: datetime | None = None) -> list[dict]:
+    """Per-day hedge activity, newest first: orders sent, fills, realized ₹."""
+    now = _aware(now or datetime.now(IST))
+    out = []
+    for back in range(max(1, min(int(days), 31))):
+        start = (now - timedelta(days=back)).replace(hour=0, minute=0, second=0,
+                                                     microsecond=0)
+        end = start + timedelta(days=1)
+        placed = _hedge_rows(session, "ORDER_PLACED", start, end)
+        fills = _hedge_rows(session, "FILL", start, end)
+        pnl = hedge_realized_pnl(session, start, end) if fills else {}
+        out.append({"date": start.date().isoformat(), "orders": len(placed),
+                    "fills": len(fills), "realized": round(sum(pnl.values()), 2),
+                    "by_symbol": pnl})
+    return out

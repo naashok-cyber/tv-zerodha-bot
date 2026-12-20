@@ -159,6 +159,19 @@ Two knobs exist because the ladder is not free everywhere:
 
 **The cost of SELL-first on silver.** An ATM SILVERM short is ≈2.5 kg of δ per lot and a futures lot is 5 kg, against a residual tolerance that was 1.0 kg when the hedger bought long OTM wings (≈1.0–1.4 kg/lot). Uniform ladder ordering was chosen over that finer granularity; `SILVERM_HEDGE_MAX_RESIDUAL_KG` and `SILVERM_FASTMOVE_RESIDUAL_KG` widen to **2.6** so one ATM short lands inside the band instead of outside it with δ sign-flipped.
 
+## Hedge orders are tagged (Dec 2026)
+
+`_limit_then_market` sends every order with Kite tag `hedge` (`orders.HEDGE_TAG`; off with `HEDGE_ORDER_TAGGING=false`). Before this, the watcher booked any untagged fill on a symbol with an open bot `Position` as that position's GTT exit: a hedge buying back a short straddle leg wrote a `ClosedTrade` for the whole leg **and** squared off the paired leg at the broker (the ledger's `BOT_ORDER_AS_EXIT` events were the evidence).
+
+Now:
+- `watcher.IGNORED_TAGS` contains `hedge`, so tagged fills reach the ledger but never `_on_gtt_filled`.
+- Hedge P&L comes from `ledger.hedge_realized_pnl(session, since)`: each symbol's tagged fills are matched FIFO against the live `Position` on that symbol (at its entry premium) and earlier hedge fills; MCX scaled by `MCX_LOT_UNITS`. Open hedges realize nothing yet. `risk.daily_loss_remaining` adds each symbol's realized loss, `daily_realized_pnl` the total — live mode only.
+- The leg's `Position.quantity` no longer shrinks when a hedge buys part of it back, so `orders.square_off` caps at Kite's net quantity and skips when Kite holds the other side.
+- `GET /api/app/hedges?days=7` (and Ask → "Hedge cost this week" in `/app`) reads `ledger.hedge_days`.
+- Known gap: the leg's GTT still carries its original quantity after a partial buyback. That was true before tagging as well.
+
+SILVERM's fast-move freeze reads `SILVERM_HEDGE_FREEZE_BEFORE_MIN` (default 20); it used to borrow `NG_HEDGE_FREEZE_BEFORE_MIN`.
+
 ## Deep-ITM roll — optional rung 0 (`app/itm_roll.py`, /control `ng_roll`, **off by default**)
 
 Runs at the top of the breach path in **both** NG engines (band in `hedge_core`, after the LIVE-episode branch; F-move after `sells_blocked`), before rung 1. Built after 2026-10-16, when the SELL-first ladder added shorts into a crash and was margin-rejected twice.

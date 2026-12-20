@@ -544,8 +544,9 @@ def _limit_then_market(
       mode ∈ {"LIMIT", "MARKET", "INSUFFICIENT_FUNDS", "FAILED"}.
     The INSUFFICIENT_FUNDS mode lets the caller try a margin-cheaper fallback.
     """
-    from app.orders import backoff_call, place_entry
+    from app.orders import backoff_call, hedge_tag, place_entry
 
+    tag = hedge_tag(settings)   # keeps the watcher from booking the fill as a GTT exit
     sym = instrument.tradingsymbol
     full = f"{instrument.exchange}:{sym}"
     book_side = "buy" if side == "SELL" else "sell"  # we hit the opposite book
@@ -564,7 +565,7 @@ def _limit_then_market(
     if price is None or price <= 0:
         log.info("%s no %s book for %s — placing MARKET", _LOG_PREFIX, book_side, sym)
         try:
-            oid = place_entry(kite, instrument, side, qty, "MARKET", "NRML")
+            oid = place_entry(kite, instrument, side, qty, "MARKET", "NRML", tag=tag)
             return (oid, "MARKET") if oid else (None, "FAILED")
         except Exception as exc:
             log.error("%s %s MARKET failed for %s: %s", _LOG_PREFIX, side, sym, exc)
@@ -575,7 +576,7 @@ def _limit_then_market(
     try:
         oid = place_entry(
             kite, instrument, side, qty, "LIMIT", "NRML",
-            price=Decimal(str(price)),
+            price=Decimal(str(price)), tag=tag,
         )
     except Exception as exc:
         log.error("%s %s LIMIT failed for %s: %s", _LOG_PREFIX, side, sym, exc)
@@ -610,7 +611,7 @@ def _limit_then_market(
         log.warning("%s cancel %s failed (proceeding to MARKET anyway): %s", _LOG_PREFIX, oid, exc)
 
     try:
-        m_oid = place_entry(kite, instrument, side, qty, "MARKET", "NRML")
+        m_oid = place_entry(kite, instrument, side, qty, "MARKET", "NRML", tag=tag)
         if m_oid:
             log.info("%s %s MARKET escalation %s for %s", _LOG_PREFIX, side, m_oid, sym)
             return (m_oid, "MARKET")

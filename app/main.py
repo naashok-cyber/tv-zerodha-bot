@@ -1171,7 +1171,7 @@ async def lifespan(app: FastAPI):
         _register_trade_review(_SessionFactory, get_settings())
     from app.commodity_agents.notify import token_problem as _tg_problem
     if (_tg := _tg_problem(get_settings())):
-        log.error("[startup] telegram alerts will NOT be delivered: %s", _tg)
+        log.info("[startup] telegram alerts off: %s", _tg)   # not used; no strip pill
     from app.trailing import TrailingSlManager
     _trailing_manager = TrailingSlManager(
         session_factory=_SessionFactory,
@@ -2520,8 +2520,6 @@ def _status_strip(settings: Settings) -> tuple[str, str]:
                 f"{label} {'ON' if on else 'OFF'}</span>")
 
     n_ovr = _override_count(overrides)
-    from app.commodity_agents.notify import token_problem
-    tg_problem = token_problem(settings)
 
     strip_html = (
         "<div class='strip'>"
@@ -2534,8 +2532,6 @@ def _status_strip(settings: Settings) -> tuple[str, str]:
         + "".join(spill(_sw.strip_label(s["key"]), s["on"], s["key"])
                   for s in _sw.strip_states(settings))
         + spill("Voice", is_voice_enabled())
-        + (f"<span class='pill pr' title='{_hesc(tg_problem)}'><span class='sdot'></span>"
-           "Telegram BROKEN</span>" if tg_problem else "")
         + (f"<span class='pill pa'><span class='sdot'></span>{n_ovr} overrides</span>" if n_ovr else "")
         + "</div>"
     )
@@ -5399,6 +5395,26 @@ async def aegis_autopilot(_: None = Depends(_auth_guard),
     other = [r for r in rows if r["key"] not in taken]
     return JSONResponse({"books": books, "other": other,
                          "groups": [{"key": k, "title": t} for k, t in _sw.GROUPS]})
+
+
+@app.get("/api/app/hedges")
+async def aegis_hedges(days: int = 7, _: None = Depends(_auth_guard)) -> JSONResponse:
+    """Hedge activity per day from the ledger: tagged orders, fills, realized ₹."""
+    from app import ledger
+    if _SessionFactory is None:
+        return JSONResponse({"days": []})
+    def _read() -> list[dict]:
+        with _SessionFactory() as s:
+            return ledger.hedge_days(s, days)
+    try:
+        rows = await asyncio.to_thread(_read)
+    except Exception as exc:
+        log.exception("[aegis] hedge summary failed")
+        return JSONResponse({"error": str(exc)[:200]}, status_code=503)
+    return JSONResponse({"days": rows,
+                         "orders": sum(r["orders"] for r in rows),
+                         "fills": sum(r["fills"] for r in rows),
+                         "realized": round(sum(r["realized"] for r in rows), 2)})
 
 
 @app.post("/api/ledger/reconcile")

@@ -31,8 +31,9 @@ Ladder order, and the granularity trade-off it accepts:
   5 kg/lot it is the rung most likely to leave the book worse than unhedged.
 
 Guards: emergency stop, session invalid, freeze in the last
-`SILVERM_HEDGE_FREEZE_BEFORE_MIN` before STRADDLE_SQUAREOFF_TIME (falls back
-to NG_HEDGE_FREEZE_BEFORE_MIN), cooldown between hedges, per-day cap.
+`SILVERM_HEDGE_FREEZE_BEFORE_MIN` before STRADDLE_SQUAREOFF_TIME (its own
+setting; it used to borrow NG_HEDGE_FREEZE_BEFORE_MIN), cooldown between
+hedges, per-day cap.
 
 State: `data/silverm_hedge_state.json` — resets on date rollover.
 """
@@ -58,6 +59,14 @@ def _matches(tradingsymbol: str) -> bool:
         return False
     rest = tradingsymbol[len(_UNDERLYING):]
     return bool(rest) and rest[0].isdigit()
+
+
+def _freeze_min(settings: Any) -> int:
+    """Minutes before STRADDLE_SQUAREOFF_TIME with no new SILVERM hedges."""
+    v = getattr(settings, "SILVERM_HEDGE_FREEZE_BEFORE_MIN", None)
+    if v is None:                      # settings stand-ins built before the key existed
+        v = getattr(settings, "NG_HEDGE_FREEZE_BEFORE_MIN", 20)
+    return int(v)
 
 
 def _state_path(settings: Any) -> str:
@@ -407,7 +416,7 @@ def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
         hedge_state = _load_state(settings)
         trace.update(state=dict(hedge_state), F_now=F_now, fut_symbol=fut_inst.tradingsymbol,
                      freeze_at=settings.STRADDLE_SQUAREOFF_TIME,
-                     freeze_min=int(getattr(settings, "NG_HEDGE_FREEZE_BEFORE_MIN", 20)),)
+                     freeze_min=_freeze_min(settings),)
         F_anchor = hedge_state.get("F_anchor")
         # The anchor is a price on one contract. When the book rolls to a new
         # option month the resolved future rolls with it, and the basis between
@@ -436,7 +445,7 @@ def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
             return
 
         # Freeze near the 23:20 squareoff.
-        freeze_min = int(getattr(settings, "NG_HEDGE_FREEZE_BEFORE_MIN", 20))
+        freeze_min = _freeze_min(settings)
         if freeze_min > 0 and settings.STRADDLE_SQUAREOFF_TIME:
             try:
                 sq_h, sq_m = (int(x) for x in settings.STRADDLE_SQUAREOFF_TIME.split(":"))
