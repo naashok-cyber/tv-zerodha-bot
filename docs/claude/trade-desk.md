@@ -351,5 +351,11 @@ action posts to an existing route (`/api/switch/{key}`,
   which shares `_apply_hedge_tunables` with the `/control/hedge/{slug}` form, so
   clamping and "equal to .env clears the override" behave the same in both.
   Thresholds with unit `1/0` are hidden: that is the card's own toggle.
+- **Vol tab units:** `iv_hourly.build` already scales the stored fraction to
+  IV percent, so a cell's `chg` is vol points and `rel` is % of the IV level —
+  show them as they come (an extra ×100 shipped once and read +80 for +0.8).
+  Colour is the desktop page's `bin`. Date + day total sit in a fixed block;
+  the 15 MCX hours scroll beside it (two grids, fixed 30px rows — `position:
+  sticky` inside an overflowing grid mis-rendered).
 - Type scale is 17px base (34px titles, 48px hero) — 15px read small on the
   phone next to the desktop page.

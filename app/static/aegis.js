@@ -276,27 +276,49 @@
     $$('[data-v]', el).forEach((b) => b.addEventListener('click', () => { S.volScrip = b.dataset.v; loadVol(); }));
     try {
       const g = await getJSON('/api/iv-hourly.json?scrip=' + S.volScrip + '&days=8');
-      $('#vol-body').innerHTML = volBody(g);
+      S.volGrid = g;
+      const paint = () => {
+        $('#vol-body').innerHTML = volBody(S.volGrid);
+        $$('[data-u]', $('#vol-body')).forEach((b) => b.addEventListener('click', () => { S.volUnit = b.dataset.u; paint(); }));
+      };
+      paint();
     } catch (err) { $('#vol-body').innerHTML = `<div class="card empty">IV unavailable (${esc(err.message)})</div>`; }
   }
   function volBody(g) {
     const hours = g.hours || [], rows = g.rows || [];
-    const latest = g.latest ? `<div class="big num" style="font-size:34px;font-weight:700">${g.latest.iv.toFixed(1)}<span class="muted" style="font-size:16px">%</span></div>
+    const latest = g.latest ? `<div class="big num" style="font-size:40px;font-weight:800">${g.latest.iv.toFixed(1)}<span class="muted" style="font-size:18px">%</span></div>
       <div class="muted small">ATM implied vol · ${esc((g.latest.at || '').slice(11, 16))}</div>` : '<div class="muted">No recent sample.</div>';
-    const cell = (v) => {
-      if (v == null) return '<div style="background:var(--card2)"></div>';
-      const a = Math.min(1, Math.abs(v) / 2.5);
-      const col = v >= 0 ? `rgba(255,90,95,${0.15 + 0.6 * a})` : `rgba(47,191,113,${0.15 + 0.6 * a})`;
-      return `<div style="background:${col}">${v > 0 ? '+' : ''}${v.toFixed(1)}</div>`;
+    // iv_hourly already works in IV percent: a cell's `chg` is vol points
+    // (31.2% → 32.0% = +0.8) and `rel` is that change as a % of the IV level.
+    // `bin` (−3…+3) is the desktop page's colour step, from `rel`.
+    const unit = S.volUnit === 'rel' ? 'rel' : 'chg';
+    const SH = [22, 42, 64];
+    const cell = (c, cls) => {
+      if (!c || c[unit] == null) return `<div class="${cls || ''}" style="background:var(--card2)"></div>`;
+      const v = c[unit], b = c.bin || 0;
+      const mix = b ? `color-mix(in srgb, ${b > 0 ? 'var(--neg)' : 'var(--pos)'} ${SH[Math.abs(b) - 1]}%, transparent)` : null;
+      const bg = mix ? `background:linear-gradient(${mix},${mix}),var(--card)` : 'background:var(--card2)';   // opaque: the Day column is sticky
+      const tip = `IV ${(c.from != null ? c.from : c.open).toFixed(1)} → ${(c.to != null ? c.to : c.close).toFixed(1)}% · ${c.chg > 0 ? '+' : ''}${c.chg.toFixed(2)} pts · ${c.rel > 0 ? '+' : ''}${(c.rel || 0).toFixed(1)}% of IV`;
+      return `<div class="${cls || ''}" style="${bg}" title="${esc(tip)}">${v > 0 ? '+' : ''}${v.toFixed(1)}${unit === 'rel' ? '%' : ''}</div>`;
     };
-    // atm_iv is stored as a fraction; a cell's chg is in the same units → ×100 = vol points
-    const val = (r, h) => { const c = (r.cells || {})[h]; return c && c.chg != null ? c.chg * 100 : null; };
-    const grid = rows.length ? `<div class="heat" style="grid-template-columns:52px repeat(${hours.length},1fr)">
-        <div class="hd"></div>${hours.map((h) => `<div class="hd">${esc(String(h).padStart(2, '0'))}</div>`).join('')}
-        ${rows.map((r) => `<div class="hd">${esc(String(r.label || r.date || '').slice(0, 6))}</div>${hours.map((h) => cell(val(r, h))).join('')}`).join('')}
-      </div><div class="muted small" style="margin-top:8px"><span class="pos">■</span> IV fell · <span class="neg">■</span> IV rose (pts per hour)</div>`
+    // Date and the day's total sit in a fixed block on the left; the hours
+    // scroll sideways beside it (MCX trades 09–23, fifteen columns — more than
+    // a phone is wide). Every cell is the same height, so the rows line up.
+    const grid = rows.length ? `<div class="heat-wrap">
+        <div class="heat heat-fixed" style="grid-template-columns:48px 50px">
+          <div class="hd"></div><div class="hd">Day</div>
+          ${rows.map((r) => `<div class="hd lbl">${esc(String(r.label || r.date || '').slice(0, 6))}</div>${cell(r, 'tot')}`).join('')}
+        </div>
+        <div class="heat-scroll"><div class="heat" style="grid-template-columns:repeat(${hours.length},44px)">
+          ${hours.map((h) => `<div class="hd">${esc(String(h).padStart(2, '0'))}</div>`).join('')}
+          ${rows.map((r) => hours.map((h) => cell((r.cells || {})[h])).join('')).join('')}
+        </div></div>
+      </div><div class="muted small" style="margin-top:8px"><span class="pos">■</span> IV fell · <span class="neg">■</span> IV rose · ${unit === 'rel' ? 'change as % of the IV level' : 'vol points (31.2% → 32.0% = +0.8)'}</div>`
       : '<div class="muted small">Not enough sessions yet.</div>';
-    return `<div class="card">${latest}</div><div class="h2">IV change by hour · last 8 sessions</div><div class="card">${grid}</div>
+    return `<div class="card">${latest}</div>
+      <div class="h2">IV change by hour · last 8 sessions</div>
+      <div class="chips"><button data-u="chg" aria-pressed="${unit === 'chg'}">Vol points</button><button data-u="rel" aria-pressed="${unit === 'rel'}">% of IV</button></div>
+      <div class="card">${grid}</div>
       <a class="btn wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/iv">F&amp;O IV scanner →</a>`;
   }
 
