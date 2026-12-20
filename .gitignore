@@ -26,3 +26,5 @@ tools/vol_desk/.cache/
 terraform/.terraform/
 terraform/*.tfstate
 terraform/*.tfstate.backup
+.env.b
+data-b/

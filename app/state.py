@@ -347,7 +347,13 @@ def toggle_stock_mode() -> str:
 # ── Paper / live mode (DRY_RUN override) ─────────────────────────────────────
 
 def is_paper_mode(env_default: bool) -> bool:
-    """Return effective dry-run flag; state override takes priority over .env."""
+    """Return effective dry-run flag; state override takes priority over .env.
+
+    A paper-only instance (INSTANCE_LIVE_ALLOWED=false) is always paper,
+    whatever the override file or .env DRY_RUN says."""
+    from app import instance
+    if not instance.live_allowed():
+        return True
     with _lock:
         return _PAPER_MODE if _PAPER_MODE is not None else env_default
 

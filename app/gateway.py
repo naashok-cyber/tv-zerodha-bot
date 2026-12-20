@@ -91,6 +91,11 @@ def submit(kite: Any, params: dict, *, source: str | None = None) -> str:
     payload = {"chain": chain, "order_type": params.get("order_type"),
                "variety": params.get("variety"), "tag": params.get("tag"),
                "trigger_price": params.get("trigger_price"), "would_block": notes}
+    from app import instance as _instance
+    if not _instance.live_allowed():
+        ledger.append("PAPER_LOCK_BLOCK", payload=payload, **common)
+        _instance.assert_live_allowed(f"order {params.get('transaction_type')} "
+                                      f"{params.get('tradingsymbol')} from {src}")
     from app.guardian import authority as _authority
     veto = _authority.check(src)
     if veto:

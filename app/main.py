@@ -1414,10 +1414,13 @@ def _auth_guard(
             .first()
         )
         if ws:
+            request.state.user = ws.username or ""
             return
 
-    # 2. Dev mode — no password configured
-    if not settings.DASHBOARD_PASSWORD:
+    # 2. Dev mode — no env password AND no person added (app/users.py). Once
+    #    anyone is added the instance needs a login even without an env password.
+    from app import users as _users
+    if not _users.login_required(db, settings):
         _stamp_session(db, response)
         return
 
@@ -5025,6 +5028,14 @@ async def toggle_paper_mode(
     flip is refused while any leg is open, and confirmed even when flat.
     """
     current = _dry_run(settings)
+    from app import instance as _instance
+    if current and not _instance.live_allowed(settings):
+        return JSONResponse(
+            {"ok": False, "reason": "paper_only_instance",
+             "detail": "This instance is paper-only. Set INSTANCE_LIVE_ALLOWED=true in its "
+                       ".env and rebuild to allow LIVE."},
+            status_code=409,
+        )
     try:
         legs = open_legs(get_session_manager().get_kite())
     except Exception as exc:
@@ -5304,6 +5315,59 @@ async def aegis_manifest() -> Response:
         ],
     }
     return Response(content=json.dumps(manifest), media_type="application/manifest+json")
+
+
+@app.get("/api/me")
+async def aegis_me(request: Request, _: None = Depends(_auth_guard),
+                   settings: Settings = Depends(get_current_settings)) -> JSONResponse:
+    """Who is signed in, which instance this is, and which others the picker offers."""
+    from app import instance as _instance
+    d = _instance.describe(settings, getattr(request.state, "user", None))
+    d["paper"] = _dry_run(settings)
+    return JSONResponse(d)
+
+
+def _aegis_page(request: Request, settings: Settings, page: str, title: str, **ctx: Any) -> Response:
+    from app import instance as _instance
+    html = render.render(
+        "aegis_page.html", css=render.safe(assets.stylesheet("aegis.css")), page=page,
+        title=title, me=_instance.current(settings), who=getattr(request.state, "user", None),
+        **ctx)
+    return Response(html, media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/instances")
+async def aegis_instances(request: Request, _: None = Depends(_auth_guard),
+                          settings: Settings = Depends(get_current_settings)) -> Response:
+    from app import instance as _instance
+    return _aegis_page(request, settings, "instances", "Instances",
+                       instances=_instance.describe(settings)["instances"])
+
+
+@app.get("/setup")
+async def aegis_setup(request: Request, _: None = Depends(_auth_guard),
+                      settings: Settings = Depends(get_current_settings)) -> Response:
+    """Broker setup checklist. Shows only whether each secret is set — never a value."""
+    from app import instance as _instance
+    try:
+        token = get_session_manager().get_token_info()
+    except Exception as exc:
+        token = {"is_valid": False, "reason": str(exc)[:80]}
+    auto = bool(settings.PYOTP_AUTO_LOGIN and settings.KITE_USER_ID and settings.KITE_PASSWORD
+                and settings.KITE_TOTP_SECRET)
+    checks = [("API key set", bool(settings.KITE_API_KEY)),
+              ("API secret set", bool(settings.KITE_API_SECRET)),
+              ("Daily auto-login set", auto)]
+    missing = [k for k in ("KITE_API_KEY", "KITE_API_SECRET") if not getattr(settings, k)]
+    if not auto:
+        missing += [k for k in ("KITE_USER_ID", "KITE_PASSWORD", "KITE_TOTP_SECRET")
+                    if not getattr(settings, k)]
+    base = str(request.base_url).rstrip("/")
+    if request.headers.get("x-forwarded-proto") == "https":
+        base = base.replace("http://", "https://", 1)
+    return _aegis_page(request, settings, "setup", "Broker setup", checks=checks,
+                       token=token, missing=missing, callback=base + "/kite/callback",
+                       paper=_dry_run(settings), live_allowed=_instance.live_allowed(settings))
 
 
 @app.get("/api/app/autopilot")

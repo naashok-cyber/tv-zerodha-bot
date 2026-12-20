@@ -222,6 +222,8 @@ def place_gtt_oco(
         trigger_values = [target_trigger_r, sl_trigger_r]
         orders = [tgt_leg, sl_leg]
 
+    from app import instance as _instance
+    _instance.assert_live_allowed(f"GTT on {instrument.tradingsymbol}")
     raw = backoff_call(
         kite_client.place_gtt,
         trigger_type=kite_client.GTT_TYPE_OCO,

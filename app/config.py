@@ -86,6 +86,19 @@ class Settings(BaseSettings):
     # second instance (the spouse's account) can share the database later
     # without its rows mixing with this one's.
     INSTANCE_ID: str = "A"
+    # ── Aegis item 12: people and instances ──────────────────────────────────
+    # Shown on the sign-in page and the app header ("Main", "Second", …).
+    INSTANCE_LABEL: str = ""
+    # Env-only and deliberately not a UI toggle: False makes this process
+    # paper-only. Paper mode is forced on, the PAPER→LIVE flip is refused, and the
+    # order gateway and GTT placement refuse any real broker write. A new
+    # instance starts with this False and stays so until its owner edits .env.
+    INSTANCE_LIVE_ALLOWED: bool = True
+    # Every instance the sign-in picker offers, as ID|label|base-url entries
+    # separated by ';' e.g. "A|Main|https://x.example;B|Second|https://b.x.example".
+    # Each instance keeps its own users, database and broker token; the picker
+    # only links between them.
+    AEGIS_INSTANCES: str = ""
     # Append-only event ledger (app/ledger.py). Shadow only: nothing reads it to
     # trade, so turning it off changes no order the bot places.
     LEDGER_ENABLED: bool = True

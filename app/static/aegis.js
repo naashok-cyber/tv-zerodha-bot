@@ -73,7 +73,7 @@
     $('#stop-banner').hidden = !stop;
     if (S.summary) {
       document.body.dataset.paper = String(!!S.summary.paper);
-      $('#mode-pill').textContent = S.summary.paper ? 'PAPER' : 'LIVE';
+      $('#mode-pill').textContent = S.me && !S.me.live_allowed ? 'PAPER ONLY' : (S.summary.paper ? 'PAPER' : 'LIVE');
     }
     if (!S.book) S.book = openBooks()[0] ? openBooks()[0][0] : null;
     if (S.tab === 'now' || S.tab === 'books') render();
@@ -417,7 +417,7 @@
     const used = sm.max_loss ? Math.min(100, 100 * (sm.today_loss || 0) / sm.max_loss) : 0;
     $('#safety-body').innerHTML = `
       <div class="row"><span>Mode</span><b>${sm.paper ? 'PAPER' : 'LIVE'}</b></div>
-      <div class="muted small">Mode changes on the classic desk, and only while the broker book is flat.</div>
+      <div class="muted small">${S.me && !S.me.live_allowed ? 'This instance is paper-only — set in its .env, not here.' : 'Mode changes on the classic desk, and only while the broker book is flat.'}</div>
       <div class="row" style="margin-top:8px"><span>Daily loss cap</span><b class="num">${inr(sm.today_loss)} of ${inr(sm.max_loss)}</b></div>
       <div class="meter"><i style="width:${used}%;background:${used > 75 ? 'var(--neg)' : 'var(--pos)'}"></i></div>`;
     $('#estop-btn').textContent = sm.emergency_stop ? 'Resume new entries' : 'Stop all new entries';
@@ -435,9 +435,19 @@
     $('#safety-sheet').hidden = true; refresh();
   });
 
+  // ── who / which instance ───────────────────────────────────────────────────
+  async function loadMe() {
+    try { S.me = await getJSON('/api/me'); } catch (_) { return; }
+    const pill = $('#inst-pill');
+    pill.textContent = S.me.instance.label + (S.me.instances.length > 1 ? ' ▾' : '');
+    pill.hidden = false;
+    if (!S.me.live_allowed) $('#mode-pill').textContent = 'PAPER ONLY';
+  }
+
   // ── boot ───────────────────────────────────────────────────────────────────
   const start = (location.hash || '#now').slice(1);
   go(['now', 'books', 'vol', 'autopilot'].includes(start) ? start : 'now');
+  loadMe();
   refresh().catch(() => {});
   setInterval(() => { if (!document.hidden) refresh().catch(() => {}); }, 20000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh().catch(() => {}); });

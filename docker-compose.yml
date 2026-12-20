@@ -23,6 +23,32 @@ services:
     networks:
       - internal
 
+  # Instance B (a second person's account) — same image, its own .env.b and
+  # ./data-b volume, so it shares no database, token or override file with A.
+  # Off unless started with the profile: docker compose --profile instance-b up -d bot-b
+  # Runbook: docs/claude/instances.md
+  bot-b:
+    # A's image, not a second build: `docker compose build bot` upgrades both,
+    # so the two instances never run different code.
+    image: tv-zerodha-bot-bot:latest
+    profiles: ["instance-b"]
+    user: "924011989:924011989"
+    expose:
+      - "8000"
+    env_file:
+      - .env.b
+    volumes:
+      - ./data-b:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - internal
+
   caddy:
     image: caddy:2-alpine
     ports:

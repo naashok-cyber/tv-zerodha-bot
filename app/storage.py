@@ -337,6 +337,25 @@ class WebSession(Base):
     token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # Who signed in. NULL for the env owner login, dev mode and Basic auth.
+    username: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class AppUser(Base):
+    """A person who may sign in to *this* instance (each instance has its own).
+
+    Created only from the shell (``python -m app.users add NAME``), never from a
+    web form. ``pw_hash`` is scrypt (see app/users.py); no plaintext is stored.
+    """
+
+    __tablename__ = "app_users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    pw_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    disabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
 
 class OrderFlowBar(Base):
@@ -567,6 +586,7 @@ def _migrate(engine: Engine) -> None:
     """Apply additive schema changes not handled by create_all (new nullable columns)."""
     migrations = [
         "ALTER TABLE orders ADD COLUMN straddle_id VARCHAR(36)",
+        "ALTER TABLE web_sessions ADD COLUMN username VARCHAR(64)",
         "ALTER TABLE commodity_agent_runs ADD COLUMN analytics_json TEXT",
         "ALTER TABLE commodity_recommendations ADD COLUMN realized_move_pct FLOAT",
         "ALTER TABLE commodity_recommendations ADD COLUMN outcome VARCHAR(16)",

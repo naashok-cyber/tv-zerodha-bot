@@ -1,7 +1,6 @@
 """Password login and session management for the ZeroBot web UI."""
 from __future__ import annotations
 
-import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -30,13 +29,14 @@ def _valid_session(token: str | None, db: Session) -> bool:
     ) is not None
 
 
-def _issue_session(db: Session, response: Response) -> None:
+def _issue_session(db: Session, response: Response, username: str | None = None) -> None:
     token = secrets.token_hex(32)
     expires = datetime.now(timezone.utc) + timedelta(hours=SESSION_TTL_HOURS)
     db.add(WebSession(
         token=token,
         created_at=datetime.now(timezone.utc),
         expires_at=expires,
+        username=username or None,
     ))
     db.commit()
     response.set_cookie(
@@ -50,18 +50,42 @@ def _issue_session(db: Session, response: Response) -> None:
     )
 
 
-def _login_html(next_url: str, error: bool) -> str:
-    safe_next = next_url.replace('"', '%22')
-    error_html = (
-        "<div class='err-banner'>Incorrect username or password</div>"
-        if error else ""
-    )
+def _safe_next(next_url: str) -> str:
+    """Only same-site paths: '//evil.example' and 'https://…' become /control."""
+    n = (next_url or "").strip()
+    if not n.startswith("/") or n.startswith("//") or "\\" in n:
+        return "/control"
+    return n
+
+
+def _client(request: Request) -> str:
+    fwd = request.headers.get("X-Forwarded-For")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _login_html(next_url: str, error: int) -> str:
+    import html as _h
+    from app import instance
+    safe_next = _h.escape(_safe_next(next_url), quote=True)
+    msg = {1: "Incorrect username or password",
+           2: "Too many attempts — wait 10 minutes and try again"}.get(error, "")
+    error_html = f"<div class='err-banner'>{msg}</div>" if msg else ""
+    me = instance.current()
+    others = [i for i in instance.instances() if i.id != me.id and i.url]
+    inst_label = _h.escape(me.label)
+    others_html = "".join(
+        f"<a class='other' href='{_h.escape(i.url, quote=True)}/login'>{_h.escape(i.label)} →</a>"
+        for i in others)
+    paper_html = ("<div class='app-sub'>Paper only — no real orders</div>"
+                  if not instance.live_allowed() else "")
     return f"""<!DOCTYPE html>
 <html lang='en'>
 <head>
 <meta charset='UTF-8'>
 <meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>
-<title>ZeroBot — Sign In</title>
+<title>Aegis — Sign In</title>
 <meta name='apple-mobile-web-app-capable' content='yes'>
 <meta name='apple-mobile-web-app-status-bar-style' content='default'>
 <meta name='theme-color' content='#007AFF'>
@@ -89,6 +113,7 @@ body{{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Helvetica Neue
   border:none;border-radius:10px;font-size:.9em;font-weight:600;cursor:pointer;
   font-family:inherit;transition:opacity .15s,transform .1s;margin-top:4px}}
 .btn-signin:active{{transform:scale(.97)}}.btn-signin:hover{{opacity:.88}}
+.other{{display:block;text-align:center;padding:12px;color:#007AFF;text-decoration:none;font-size:.9em}}
 .err-banner{{background:rgba(255,59,48,.1);color:#D70015;border-radius:10px;
   padding:11px 14px;font-size:.84em;font-weight:500;margin-bottom:14px;text-align:center}}
 </style>
@@ -97,8 +122,9 @@ body{{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Helvetica Neue
 <div class='container'>
   <div class='app-hdr'>
     <div class='app-icon'>📈</div>
-    <div class='app-title'>ZeroBot</div>
-    <div class='app-sub'>Zerodha Algo Trading</div>
+    <div class='app-title'>Aegis</div>
+    <div class='app-sub'>{inst_label}</div>
+    {paper_html}
   </div>
   {error_html}
   <div class='card'>
@@ -111,6 +137,7 @@ body{{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Helvetica Neue
       <button type='submit' class='btn-signin'>Sign In</button>
     </form>
   </div>
+  {others_html}
 </div>
 </body>
 </html>"""
@@ -126,25 +153,32 @@ async def login_page(
     db: Session = Depends(get_db_session),
 ) -> HTMLResponse:
     if _valid_session(request.cookies.get("zb_session"), db):
-        return RedirectResponse(next, status_code=303)
-    return HTMLResponse(_login_html(next, bool(error)))
+        return RedirectResponse(_safe_next(next), status_code=303)
+    return HTMLResponse(_login_html(next, int(error)))
 
 
 @router.post("/auth/login", include_in_schema=False)
 async def password_login(
+    request: Request,
     username: str = Form(...),
     password: str = Form(...),
     next: str = Form(default="/control"),
     db: Session = Depends(get_db_session),
 ) -> Response:
-    settings = get_settings()
-    if settings.DASHBOARD_PASSWORD and not (
-        hmac.compare_digest(username.encode(), settings.DASHBOARD_USERNAME.encode())
-        and hmac.compare_digest(password.encode(), settings.DASHBOARD_PASSWORD.encode())
-    ):
-        return RedirectResponse(f"/login?next={next}&error=1", status_code=303)
-    resp = RedirectResponse(next or "/control", status_code=303)
-    _issue_session(db, resp)
+    from urllib.parse import quote
+
+    from app import users
+    nxt = _safe_next(next)
+    who = _client(request)
+    if users.throttled(who):
+        return RedirectResponse(f"/login?next={quote(nxt)}&error=2", status_code=303)
+    name = users.authenticate(db, get_settings(), username, password)
+    if name is None:
+        users.note_failure(who)
+        return RedirectResponse(f"/login?next={quote(nxt)}&error=1", status_code=303)
+    users.clear_failures(who)
+    resp = RedirectResponse(nxt, status_code=303)
+    _issue_session(db, resp, name)
     return resp
 
 

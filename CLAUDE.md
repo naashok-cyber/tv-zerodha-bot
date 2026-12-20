@@ -14,6 +14,7 @@ Production algo-trading bot: TradingView webhooks + voice commands → Zerodha K
 | `orderflow.py`, `/orderflow`, tick-stream footprint (quote-rule classification, diagonal imbalances, why it costs no REST quota) | `docs/claude/orderflow.md` |
 | `paper_trading.py` / anything touching `dry_run` scoping | `docs/claude/paper-trading.md` |
 | `/control` UI, `/book`, `structures.py`, `inbox.py`, `_shell`, templates, static CSS/JS, live futures tape, `/payoff` (`live_tape.py`, `payoff.py`, `tape_ui.py`) | `docs/claude/trade-desk.md` |
+| Instances (A/B), people & sign-in, paper-only lock, `/instances`, `/setup`, `app/instance.py`, `app/users.py` | `docs/claude/instances.md` |
 | Routes, scheduled jobs, ORM models, config params, state overrides, security, auto-login, deployment | `docs/claude/reference.md` |
 
 ## Directory Map
@@ -121,6 +122,7 @@ POST /webhook → AlertPayload validation → IP + HMAC check → idempotency de
 19. **Every Kite order goes through `app/gateway.submit`** — never call `kite.place_order` directly (only `gateway.py` may). It names the engine that sent the order and writes `ORDER_PLACED` to the ledger; a direct call is invisible to the replay check (`POST /api/ledger/reconcile`). The gateway is **shadow** in Aegis Phase 1: its estop/duplicate checks only record `would_block`, and nothing that trades reads the ledger. Ledger writes must never raise into the order path.
 20. **A book with a Guardian rule changes in two places** — `app/guardian/<book>.py` mirrors its engine's decisions in the same order, from the trace the engine records (`trace["outcome"]` at every exit). Change a gate, threshold use or ordering in the engine without the rule and the shadow reports `GUARDIAN_DIFF` on every tick it touches; `/api/guardian/shadow` is the cutover gate (five clean sessions with a real decision). Rules stay pure — no Kite, DB or file access — and `guardian.shadow` must never raise into an engine.
 21. **Cutover is per book and gated** — `POST /api/guardian/authority/{book}` (not a switches.py row: it must be able to refuse) turns on only when `/api/guardian/shadow` marks the book `ready`; off is the rollback and always works. Under authority `gateway.submit` asks the rule once per tick and blocks orders it says HOLD/ANCHOR/ADVANCE to; UNKNOWN, vega_guard orders, orders outside a hedge tick and any error inside the check go through (fail-open — the old engine is the proven one). `GuardianVeto` is a `BaseException` so the per-rung `except Exception` in the order helpers can't retry it; every engine wrapper opens its tick with `_tok = guardian.begin(...)` **before** `try:` and catches the veto as outcome `vetoed`.
+22. **`INSTANCE_LIVE_ALLOWED` is env-only, like rule 10** — false makes the instance paper-only: `state.is_paper_mode` forces paper, the PAPER→LIVE flip 409s, and `gateway.submit` / `orders.place_gtt_oco` refuse real writes. Never surface it as a switch or override key. Each instance has its own `.env`, `data/` volume and `app_users`; people are added only from the shell (`python -m app.users`), and dev-mode open access ends as soon as one person exists.
 
 ## Debugging quick map
 

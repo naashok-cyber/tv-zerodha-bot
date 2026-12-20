@@ -1,3 +1,9 @@
 naashshla.duckdns.org {
     reverse_proxy bot:8000
 }
+
+# Instance B — uncomment once bot-b is running (docs/claude/instances.md).
+# DuckDNS resolves every sub-name of the domain to the same VM, so no DNS change.
+# b.naashshla.duckdns.org {
+#     reverse_proxy bot-b:8000
+# }

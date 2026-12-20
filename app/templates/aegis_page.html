@@ -1,0 +1,60 @@
+{# Plain Aegis page (picker, setup): same stylesheet as /app, no tab bar. #}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Aegis · {{ title }}</title>
+<meta name="theme-color" content="#0B0D10">
+{{ css }}
+</head>
+<body class="page">
+<header class="top">
+  <a class="brand" href="/app" style="color:inherit;text-decoration:none"><span class="mark"></span>Aegis</a>
+  <div class="top-right">
+    <span class="pill" id="mode-pill">{{ me.label }}</span>
+  </div>
+</header>
+<main>
+  <div class="h1">{{ title }}</div>
+  {% if who %}<div class="muted small">Signed in as {{ who }} · <a href="/auth/logout" class="muted">sign out</a></div>{% endif %}
+
+  {% if page == "instances" %}
+    <div class="muted small" style="margin-top:6px">Each instance is its own account: its own people, broker login, book and history. Opening another one asks you to sign in there.</div>
+    <div style="margin-top:14px">
+    {% for i in instances %}
+      <a class="card book" style="display:block;color:inherit;text-decoration:none" href="{{ (i.url ~ '/app') if i.url and not i.current else '/app' }}">
+        <div class="row"><div><div class="name">{{ i.label }}</div><div class="sub">Instance {{ i.id }}{% if i.current %} · this one{% endif %}</div></div>
+        <div class="right">{% if i.current %}<span class="tag on">Open</span>{% else %}<span class="tag">Sign in →</span>{% endif %}</div></div>
+      </a>
+    {% endfor %}
+    </div>
+    <a class="btn wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/setup">Broker setup for {{ me.label }} →</a>
+  {% else %}
+    <div class="h2">Mode</div>
+    <div class="card">
+      <div class="row"><span>This instance</span><b>{% if not live_allowed %}Paper only{% elif paper %}Paper{% else %}Live{% endif %}</b></div>
+      {% if not live_allowed %}<div class="muted small">Real orders and GTTs are refused here. To allow live trading, set <code>INSTANCE_LIVE_ALLOWED=true</code> in this instance's .env and rebuild — there is no switch for it in the app, on purpose.</div>{% endif %}
+    </div>
+    <div class="h2">Zerodha</div>
+    <div class="card">
+      {% for label, ok in checks %}
+      <div class="row"><span>{{ label }}</span><b class="{{ 'pos' if ok else 'warn' }}">{{ 'Yes' if ok else 'No' }}</b></div>
+      {% endfor %}
+      <div class="row"><span>Today's login</span><b class="{{ 'pos' if token.is_valid else 'warn' }}">{{ 'Valid' if token.is_valid else (token.reason or 'none') }}</b></div>
+      <div class="muted small" style="margin-top:8px">In the Kite Connect developer console, this instance's app must use the redirect URL<br><code>{{ callback }}</code><br>A second Zerodha account needs its own Kite Connect app — an app works only for the account that owns it.</div>
+      {% if checks[0][1] %}
+      <a class="btn primary wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/kite/login">Log in to Zerodha now</a>
+      {% endif %}
+    </div>
+    {% if missing %}
+    <div class="h2">Still to add to this instance's .env</div>
+    <div class="card"><div class="small">{% for m in missing %}<div><code>{{ m }}=…</code></div>{% endfor %}</div>
+      <div class="muted small" style="margin-top:8px">Keys and passwords go in the server's .env, never into this page. Rebuild the container after editing it.</div></div>
+    {% endif %}
+    <div class="h2">Upstox</div>
+    <div class="card"><div class="muted">Not connected yet — the Upstox connector is the next piece of work.</div></div>
+  {% endif %}
+</main>
+</body>
+</html>
