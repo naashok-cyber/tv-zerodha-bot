@@ -492,6 +492,13 @@ class Settings(BaseSettings):
     SILVERM_HEDGE_COOLDOWN_MIN: int = 10         # min gap between hedges
     SILVERM_HEDGE_MAX_HEDGES_PER_DAY: int = 15
     SILVERM_HEDGE_STATE_PATH: str = "data/silverm_hedge_state.json"
+    # Deep-ITM roll (rung 0 of the F-move hedge + fast-move guard) — app/itm_roll.py
+    SILVERM_ITM_ROLL_ENABLED: int = 0             # 1 = buy back deep-ITM losing shorts before SELL/BUY/FUT
+    SILVERM_ITM_ROLL_DELTA: float = 0.80          # a short is "deep ITM" at |δ| ≥ this
+    SILVERM_ITM_ROLL_MAX_BUYBACK_LOTS: int = 4    # ~4–5 kg δ per deep-ITM lot
+    SILVERM_ITM_ROLL_SELL_ROLLS_PER_DAY: int = 2
+    SILVERM_ITM_ROLL_MIN_DAYS_FOR_SELL: float = 3.0
+    SILVERM_ITM_ROLL_MAX_SPREAD_PCT: float = 5.0
 
     # ── SILVERM EXPIRY-DAY ladder (SELL ATM opposite side; expiry-only) ──────
     # Fallback for the main SILVERM_HEDGE_* which no-ops when T ≤ 24h because

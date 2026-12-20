@@ -87,20 +87,52 @@ def daily_session_check(now: datetime | None = None) -> None:
         now = datetime.now(IST)
     _last_checked_at = now
 
+    # Only an *authentication* failure invalidates the session. On 2026-11-17 the
+    # 08:00 check got a Kite "503 Service Unavailable" HTML page a quarter hour
+    # after a successful auto-login, marked the fresh token invalid, and every
+    # hedge skipped the whole morning. Outages, error pages and timeouts now
+    # leave the state alone; session_recheck_job re-validates while invalid.
+    from kiteconnect.exceptions import PermissionException, TokenException
+    from app.kite_session import TokenStaleError
+    was_invalid = state.SESSION_INVALID
     try:
         kite = get_session_manager().get_kite()
         kite.profile()
         state.set_session_invalid(False)
         log.info("[scheduler] session OK for %s", now.date())
-    except (
-        requests.exceptions.ConnectionError,
-        requests.exceptions.Timeout,
-        requests.exceptions.ChunkedEncodingError,
-    ) as exc:
-        log.warning("[scheduler] session check skipped — transient network error (session state unchanged): %s", exc)
-    except Exception as exc:
+        if was_invalid:
+            _session_alert(f"✅ Kite session valid again ({now:%H:%M} IST) — hedges resume on their next tick.")
+    except (TokenException, PermissionException, TokenStaleError) as exc:
         state.set_session_invalid(True)
         log.warning("[scheduler] session invalid — manual login required: %s", exc)
+        if not was_invalid:
+            _session_alert(f"⚠️ Kite session invalid ({now:%H:%M} IST): {str(exc)[:160]}\n"
+                           "All hedges and order jobs are skipping until it's restored — "
+                           "/control → Kite Session → Re-login.")
+    except Exception as exc:
+        log.warning("[scheduler] session check inconclusive — Kite error, not an auth failure "
+                    "(session state unchanged: %s): %s", "invalid" if was_invalid else "valid",
+                    str(exc)[:200])
+
+
+def _session_alert(text: str) -> None:
+    try:
+        from app.commodity_agents.notify import send_telegram
+        send_telegram(get_settings(), text)
+    except Exception:
+        log.exception("[scheduler] session alert failed")
+
+
+def session_recheck_job() -> None:
+    """While the session is flagged invalid during market hours, re-validate every
+    few minutes — a mistaken flag (or a re-login done outside the bot) then
+    clears itself instead of idling every hedge until tomorrow's 08:00 check."""
+    if not state.SESSION_INVALID:
+        return
+    now = datetime.now(IST)
+    if now.weekday() >= 5 or not (9 <= now.hour <= 23):
+        return
+    daily_session_check(now=now)
 
 
 def get_last_checked_at() -> datetime | None:
@@ -393,6 +425,19 @@ def make_scheduler(
         hour=settings.SCHEDULER_HOUR_IST,
         minute=settings.SCHEDULER_MINUTE_IST,
         id="daily_session_check",
+    )
+    # Self-heal: re-validate every 5 min while flagged invalid (no-op when valid).
+    # second=40 stays clear of the 1-min hedge crons (:05/:15/:20/:25/:30/:35/:45/:50/:55).
+    scheduler.add_job(
+        session_recheck_job,
+        trigger="cron",
+        day_of_week="mon-fri",
+        hour="9-23",
+        minute="*/5",
+        second="40",
+        id="session_recheck",
+        max_instances=1,
+        coalesce=True,
     )
     if session_factory is not None:
         # Refresh instruments daily at 8:30 AM IST, before market open.

@@ -1,4 +1,4 @@
-"""Deep-ITM roll — the first rung of the NG band and F-move hedges.
+"""Deep-ITM roll — the first rung of the NG band + F-move and SILVERM hedges.
 
 When a hedge fires, the shorts on the losing side have usually gone in the
 money. A deep-ITM short (|δ| ≥ 0.65) has little time value left to earn but
@@ -44,11 +44,13 @@ class RollConfig:
     max_spread_pct: float
 
 
-def config(settings: Any) -> Optional[RollConfig]:
-    """This tick's roll config, or None while the rung is switched off."""
+def config(settings: Any, slug: str = SLUG) -> Optional[RollConfig]:
+    """This tick's roll config, or None while the rung is switched off.
+
+    `slug` picks the scrip's tunables block (`ng_roll`, `silverm_roll`)."""
     from app import hedge_tunables
 
-    t = hedge_tunables.all_effective(settings, SLUG)
+    t = hedge_tunables.all_effective(settings, slug)
     if not int(t["enabled"]):
         return None
     return RollConfig(

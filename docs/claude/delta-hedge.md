@@ -228,7 +228,7 @@ Basis at the time of the fix:
 | CRUDEOILM / CRUDEOIL | −439 (−4.5%) | −814 (−8.4%) |
 | NATURALGAS / NATGASMINI | same contract ✅ | +13.50 (+4.8%) |
 | GOLDM | same contract ✅ | +932 (+0.6%) |
-| SILVERM | same contract ✅ | same contract ✅ |
+| SILVERM | same contract ✅ | +5,078 (+3.4%) — Dec options settle into **FEB** FUT (2026-11-21) |
 
 `app/expiry_resolver.py` owns the rule:
 
@@ -238,5 +238,9 @@ Basis at the time of the fix:
 **Anchors and price windows are per-contract.** The F-move engines (`F_anchor`) and GOLDM's checkpoint store `fut_symbol` alongside; when the resolved contract rolls they re-anchor, because the inter-month basis would otherwise read as a move that never happened. The two fast-move guards do the same for their rolling `prices` window.
 
 **The guards split the two uses of F.** `silverm_fastmove_guard` keeps its move window on the front month (one consistent series) but re-quotes the option-matched contract inside `_compute_book_delta` — a move measurement and a pricing forward are different things. `goldm_fastmove_guard` only detects moves, so it needs no pricing forward at all.
+
+**Mixed-month books (SILVERM): price every leg on its own month, hedge only into the front month.** All three SILVERM engines (F-move, fast-move guard, expiry ladder) go through `silverm_delta_hedge.book_delta()`. It gives each leg its own T and settlement future, counts expired legs at intrinsic δ, and returns `hedge_expiry`, the nearest month still open, which is where new hedges go. Before this change each engine took `opts[0]`'s month for everything. Kite lists DEC before NOV, so on 2026-11-20 a Nov+Dec book was priced with 35 days and the Feb future: the Nov 148–152k CEs read deep ITM and the book read −15 kg against a true −2 kg. Hedges also went into Dec. On the front month's expiry day the F-move engine stands down, as before. The fast-move guard hedges into the expiring month (SELL only; Kite blocks BUY-to-open). After a fire, the guard advances the main anchor using the price of the contract recorded in the main state's `fut_symbol`, not its own window's contract.
+
+**Deep-ITM roll on SILVERM** (`silverm_roll`, off by default): `silverm_delta_hedge.try_roll` is rung 0 of the F-move hedge and the fast-move guard. It uses the same `itm_roll.plan` as NG, with tol = the engine's residual kg and a default cap of 4 lots (≈4–5 kg δ each). It quotes depth only for the candidate legs.
 
 **Deliberately still front-month**, don't "fix" these: `scheduled_straddle` (ADX candle series) and the entry-path resolvers in `symbol_mapper` / `main` / `ema_analyzer` (routing a new trade, where front month *is* the target).

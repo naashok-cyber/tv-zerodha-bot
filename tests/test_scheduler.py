@@ -161,7 +161,8 @@ class TestDailySessionCheck:
     def test_invalid_token_sets_flag(self):
         state.set_session_invalid(False)
         mock_kite = MagicMock()
-        mock_kite.profile.side_effect = Exception("Invalid token")
+        from kiteconnect.exceptions import TokenException
+        mock_kite.profile.side_effect = TokenException("Incorrect `api_key` or `access_token`.")
         mock_sm = MagicMock()
         mock_sm.get_kite.return_value = mock_kite
 
@@ -182,15 +183,47 @@ class TestDailySessionCheck:
         assert get_last_checked_at() == now
 
     def test_get_kite_raises_sets_flag(self):
-        """get_session_manager().get_kite() itself throwing must set the flag."""
+        """A missing/expired token from get_kite() must set the flag."""
+        from app.kite_session import TokenStaleError
         state.set_session_invalid(False)
         mock_sm = MagicMock()
-        mock_sm.get_kite.side_effect = RuntimeError("no token file")
+        mock_sm.get_kite.side_effect = TokenStaleError("Access token is 20.0h old; limit is 20h.")
 
         with patch("app.scheduler.get_session_manager", return_value=mock_sm):
             daily_session_check(now=datetime(2026, 4, 27, 8, 0, tzinfo=IST))
 
         assert state.get_session_invalid() is True
+
+    def test_kite_outage_does_not_invalidate_a_good_session(self):
+        """2026-11-17: a Kite 503 HTML page at the 08:00 check must not flag the session."""
+        from kiteconnect.exceptions import DataException
+        state.set_session_invalid(False)
+        mock_kite = MagicMock()
+        mock_kite.profile.side_effect = DataException(
+            "Unknown Content-Type (text/html) with response: (b'<html><body><h1>503 Service Unavailable</h1>')")
+        mock_sm = MagicMock()
+        mock_sm.get_kite.return_value = mock_kite
+        with patch("app.scheduler.get_session_manager", return_value=mock_sm):
+            daily_session_check(now=datetime(2026, 4, 27, 8, 0, tzinfo=IST))
+        assert state.get_session_invalid() is False
+        mock_kite.profile.side_effect = RuntimeError("anything else")
+        with patch("app.scheduler.get_session_manager", return_value=mock_sm):
+            daily_session_check(now=datetime(2026, 4, 27, 8, 0, tzinfo=IST))
+        assert state.get_session_invalid() is False
+
+    def test_recheck_clears_a_stale_flag_in_market_hours_only(self):
+        from app.scheduler import session_recheck_job
+        state.set_session_invalid(True)
+        mock_sm = MagicMock()
+        mock_sm.get_kite.return_value = MagicMock()
+        with patch("app.scheduler.get_session_manager", return_value=mock_sm), \
+             patch("app.scheduler.datetime") as dt:
+            dt.now.return_value = datetime(2026, 11, 15, 10, 0, tzinfo=IST)     # Sunday
+            session_recheck_job()
+            assert state.get_session_invalid() is True
+            dt.now.return_value = datetime(2026, 11, 17, 9, 35, tzinfo=IST)     # Tue, market hours
+            session_recheck_job()
+        assert state.get_session_invalid() is False
 
 
 # ── /auth/status endpoint ─────────────────────────────────────────────────────

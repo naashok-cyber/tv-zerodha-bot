@@ -96,48 +96,6 @@ def _telegram(settings: Any, text: str) -> None:
         log.warning("%s telegram failed: %s", _LOG_PREFIX, exc)
 
 
-def _approx_book_delta_kg(session: Any, kite: Any, opts: list, F: float,
-                           ltp_resp: dict, lot_units: int, T: float,
-                           futs: list | None = None) -> float:
-    """Sum of leg deltas × lot_units × qty. Uses compute_delta with a floored T
-    so expiry-day near-zero T doesn't kill the solver — falls back to intrinsic-
-    step (±0.95) for deep ITM legs when IV solver fails.
-
-    Futures legs contribute δ=+1 per unit and are never rebalanced into.
-    """
-    from app.greeks import compute_delta
-    from app.storage import Instrument
-
-    T_floor = max(T, 30.0 / (60 * 24 * 365.25))  # never below 30 minutes
-    total = 0.0
-    for p in opts:
-        sym = p["tradingsymbol"]
-        qty = int(p["quantity"])
-        inst = session.query(Instrument).filter_by(tradingsymbol=sym).first()
-        if inst is None:
-            continue
-        ltp = float(ltp_resp.get(f"{_EXCHANGE}:{sym}", {}).get("last_price") or 0)
-        if ltp <= 0:
-            continue
-        res = compute_delta(inst, ltp, F, T_floor)
-        d_unit = res.delta
-        if d_unit is None:
-            strike = float(inst.strike or 0)
-            if inst.instrument_type == "CE" and F > strike:
-                d_unit = 0.95
-            elif inst.instrument_type == "PE" and F < strike:
-                d_unit = -0.95
-            else:
-                d_unit = 0.05 if inst.instrument_type == "CE" else -0.05
-        total += d_unit * lot_units * qty
-    for p in futs or []:
-        fut_kg = int(p["quantity"]) * 1.0 * lot_units
-        total += fut_kg
-        log.info("%s FUT %s qty=%+d → contrib=%+.3f kg",
-                 _LOG_PREFIX, p["tradingsymbol"], p["quantity"], fut_kg)
-    return total
-
-
 def run_silverm_ladder_job(settings: Any, session_factory: Any) -> None:
     """One 1-min wake-up. All exceptions swallowed so the scheduler survives."""
     try:
@@ -304,21 +262,17 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             return
 
         # Book |δ| safety gate — skip if already too skewed.
-        lot_units = settings.MCX_LOT_UNITS.get(_UNDERLYING, 5)
-        close_h, close_m = (int(x) for x in settings.SESSION_CLOSE_MCX.split(":"))
-        first_inst = session.query(Instrument).filter_by(
-            tradingsymbol=opts[0]["tradingsymbol"]
-        ).first()
-        if first_inst is None or first_inst.expiry is None:
-            log.warning("%s no instrument row for %s — skipping",
-                        _LOG_PREFIX, opts[0]["tradingsymbol"])
+        # Front month only, every leg priced on its own month — a Nov+Dec book
+        # used to take the first-listed leg's month (Dec) for both the δ and
+        # the strike it sold. See silverm_delta_hedge.book_delta.
+        from app.silverm_delta_hedge import book_delta
+        bd = book_delta(kite, session, settings, opts, futs, now, ltp_resp, _LOG_PREFIX)
+        if bd.hedge_expiry is None:
+            log.warning("%s no open option month — skipping", _LOG_PREFIX)
             return
-        opt_expiry = first_inst.expiry
-        expiry_dt = datetime.combine(opt_expiry, dtime(close_h, close_m), tzinfo=IST)
-        T = (expiry_dt - now).total_seconds() / 31_557_600.0
-
-        book_delta_kg = _approx_book_delta_kg(session, kite, opts, F_now,
-                                               ltp_resp, lot_units, T, futs)
+        opt_expiry = bd.hedge_expiry
+        book_delta_kg = bd.total_kg
+        lot_units = settings.MCX_LOT_UNITS.get(_UNDERLYING, 5)
         skew_cap = float(settings.SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG)
         if abs(book_delta_kg) > skew_cap:
             log.warning("%s [SKEW-SKIP] |book δ|=%.2fkg > %.2f cap — alert-only, no fire "
@@ -339,7 +293,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         direction = "UP" if move > 0 else "DOWN"
         opt_type = "PE" if move > 0 else "CE"
         # Round to nearest ₹1000 strike (SILVERM chain granularity)
-        K_new = int(round(F_now / 1000.0) * 1000)
+        K_new = int(round(bd.hedge_F / 1000.0) * 1000)
 
         # Find the option
         new_inst = (

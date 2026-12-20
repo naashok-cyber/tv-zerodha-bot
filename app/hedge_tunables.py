@@ -388,6 +388,30 @@ ENGINES: tuple[Engine, ...] = (
                     "SILVERM_HEDGE_MAX_HEDGES_PER_DAY", "int", 0, 200, 1),
         ),
     ),
+    Engine(
+        slug="silverm_roll",
+        title="SILVERM &middot; deep-ITM roll",
+        subtitle="first rung of the F-move hedge + fast-move guard &middot; buys back losing shorts at |&delta;| &ge; threshold, then SELLs only as many ATM lots as &delta; needs",
+        tunables=(
+            Tunable("enabled", "Enabled", "1/0", "SILVERM_ITM_ROLL_ENABLED",
+                    "int", 0, 1, 1,
+                    note="0 = off: hedges go straight to SELL &rarr; BUY opposite &rarr; futures"),
+            Tunable("itm_delta", "Deep-ITM at |&delta;| &ge;", "", "SILVERM_ITM_ROLL_DELTA",
+                    "float", 0.5, 0.95, 0.01),
+            Tunable("max_buyback_lots", "Max buy-back / roll", "lots",
+                    "SILVERM_ITM_ROLL_MAX_BUYBACK_LOTS", "int", 1, 20, 1,
+                    note="one deep-ITM lot is &asymp;4&ndash;5&nbsp;kg &delta;"),
+            Tunable("sell_rolls_per_day", "Rolls/day that may SELL", "rolls",
+                    "SILVERM_ITM_ROLL_SELL_ROLLS_PER_DAY", "int", 0, 50, 1,
+                    note="after this many, buy-back only; 0 = never sell (pure buy-back)"),
+            Tunable("min_days_for_sell", "No SELL inside", "days",
+                    "SILVERM_ITM_ROLL_MIN_DAYS_FOR_SELL", "float", 0, 30, 0.5,
+                    note="days to expiry of the month the ATM sell would go into"),
+            Tunable("max_spread_pct", "Max spread", "% of mid",
+                    "SILVERM_ITM_ROLL_MAX_SPREAD_PCT", "float", 0.5, 50, 0.5,
+                    note="legs with a wider bid-ask are skipped"),
+        ),
+    ),
 )
 
 _BY_SLUG = {e.slug: e for e in ENGINES}

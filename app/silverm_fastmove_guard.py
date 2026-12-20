@@ -182,12 +182,43 @@ def reset_state(settings: Any) -> bool:
     return changed
 
 
+def _sync_main_anchor(kite: Any, settings: Any, series_symbol: str, F_series: float) -> None:
+    """Advance the main hedge's anchor so it doesn't fire on the same move.
+
+    The anchor is a price on the contract recorded in the main state's
+    `fut_symbol` — the future its nearest option month settles into, which is
+    not necessarily this guard's front-month window. Writing the wrong month's
+    price (Feb vs Nov: ₹5,000/kg apart) reads as a move that never happened.
+    """
+    from app.orders import throttled_quote_call
+    from app.silverm_delta_hedge import _load_state as _main_load, _save_state as _main_save
+    try:
+        main_st = _main_load(settings)
+        sym = main_st.get("fut_symbol")
+        if not sym or main_st.get("F_anchor") is None:
+            return      # main hedge anchors itself on its next tick
+        if sym == series_symbol:
+            F = F_series
+        else:
+            full = f"{_EXCHANGE}:{sym}"
+            F = float((throttled_quote_call(kite.ltp, [full]).get(full) or {})
+                      .get("last_price") or 0)
+        if F <= 0:
+            log.warning("%s no price for %s — main-hedge anchor left alone", _LOG_PREFIX, sym)
+            return
+        main_st["F_anchor"] = F
+        _main_save(settings, main_st)
+        log.info("%s main-hedge anchor advanced to %s F=%.0f", _LOG_PREFIX, sym, F)
+    except Exception as exc:
+        log.warning("%s could not sync main-hedge anchor: %s", _LOG_PREFIX, exc)
+
+
 # ── Book δ + wing (reuses silverm_delta_hedge internals) ────────────────────
 
 
 def _compute_book_delta(kite: Any, session_factory: Any, settings: Any, F_now: float,
                         now: datetime, series_symbol: str | None = None):
-    """Compute (book_delta_kg, opts_list, opt_expiry, F_priced), or (None,...).
+    """Compute (book_delta_kg, opts_list, opt_expiry, F_priced, BookDelta), or (None,...).
 
     Mirrors silverm_delta_hedge's δ loop so the two engines agree on book state.
 
@@ -196,15 +227,13 @@ def _compute_book_delta(kite: Any, session_factory: Any, settings: Any, F_now: f
     those differ this re-quotes — `series_symbol` says which one F_now is, and
     the returned F is the one the caller must price the hedge ladder off.
     """
-    from app.expiry_resolver import resolve_underlying_future
-    from app.greeks import compute_delta
     from app.orders import throttled_quote_call
-    from app.storage import Instrument
+    from app.silverm_delta_hedge import book_delta
     try:
         positions = kite.positions().get("net", []) or []
     except Exception as exc:
         log.warning("%s kite.positions() failed: %s", _LOG_PREFIX, exc)
-        return None, None, None, None
+        return None, None, None, None, None
     opts = [
         p for p in positions
         if p.get("exchange") == _EXCHANGE
@@ -222,77 +251,27 @@ def _compute_book_delta(kite: Any, session_factory: Any, settings: Any, F_now: f
         and p["tradingsymbol"].endswith("FUT")
     ]
     if not opts:
-        return 0.0, [], None, F_now
+        return 0.0, [], None, F_now, None
     leg_fulls = [f"{_EXCHANGE}:{p['tradingsymbol']}" for p in opts]
     try:
         ltp_resp = throttled_quote_call(kite.ltp, leg_fulls)
     except Exception as exc:
         log.warning("%s ltp batch failed: %s", _LOG_PREFIX, exc)
-        return None, None, None, None
-
-    lot_units = settings.MCX_LOT_UNITS.get(_UNDERLYING, 5)
-    close_h, close_m = (int(x) for x in settings.SESSION_CLOSE_MCX.split(":"))
-    from app.config import IST as _IST
+        return None, None, None, None, None
+    if series_symbol:
+        ltp_resp = {**ltp_resp, f"{_EXCHANGE}:{series_symbol}": {"last_price": F_now}}
 
     with session_factory() as session:
-        first_inst = session.query(Instrument).filter_by(tradingsymbol=opts[0]["tradingsymbol"]).first()
-        if first_inst is None or first_inst.expiry is None:
-            log.warning("%s can't sample expiry", _LOG_PREFIX)
-            return None, None, None, None
-        opt_expiry = first_inst.expiry
-        pricing_fut = resolve_underlying_future(
-            session, _UNDERLYING, _EXCHANGE, opt_expiry
-        )
-        if pricing_fut is not None and pricing_fut.tradingsymbol != series_symbol:
-            pf_full = f"{_EXCHANGE}:{pricing_fut.tradingsymbol}"
-            try:
-                F_priced = float(
-                    throttled_quote_call(kite.ltp, [pf_full])
-                    .get(pf_full, {}).get("last_price") or 0
-                )
-            except Exception as exc:
-                log.warning("%s pricing-FUT %s quote failed: %s — aborting δ",
-                            _LOG_PREFIX, pricing_fut.tradingsymbol, exc)
-                return None, None, None, None
-            if F_priced <= 0:
-                log.warning("%s pricing-FUT %s has no price — aborting δ",
-                            _LOG_PREFIX, pricing_fut.tradingsymbol)
-                return None, None, None, None
-            log.info("%s δ priced off %s (F=%.0f), move window off %s (F=%.0f)",
-                     _LOG_PREFIX, pricing_fut.tradingsymbol, F_priced,
-                     series_symbol, F_now)
-            F_now = F_priced
-        expiry_dt = datetime.combine(opt_expiry, dtime(close_h, close_m), tzinfo=_IST)
-        T = (expiry_dt - now).total_seconds() / 31_557_600.0
-        if T <= 0:
-            return None, None, None, None
-        total_delta_kg = 0.0
-        for p in opts:
-            sym = p["tradingsymbol"]
-            inst = session.query(Instrument).filter_by(tradingsymbol=sym).first()
-            if inst is None:
-                continue
-            ltp = float(ltp_resp.get(f"{_EXCHANGE}:{sym}", {}).get("last_price") or 0)
-            if ltp <= 0:
-                continue
-            res = compute_delta(inst, ltp, F_now, T)
-            if res.delta is None:
-                strike = float(inst.strike or 0)
-                if inst.instrument_type == "CE" and F_now > strike:
-                    d_unit = 0.95
-                elif inst.instrument_type == "PE" and F_now < strike:
-                    d_unit = -0.95
-                else:
-                    continue
-            else:
-                d_unit = res.delta
-            total_delta_kg += int(p["quantity"]) * d_unit * lot_units
-        for p in futs:
-            fut_kg = int(p["quantity"]) * 1.0 * lot_units
-            total_delta_kg += fut_kg
-            log.info("%s FUT %s qty=%+d → contrib=%+.3f kg",
-                     _LOG_PREFIX, p["tradingsymbol"], p["quantity"], fut_kg)
-    return total_delta_kg, opts, opt_expiry, F_now
+        # Every leg on its own month — a Nov+Dec book priced off one month read
+        # −15 kg against a true −2 kg on 2026-11-21 (see book_delta).
+        bd = book_delta(kite, session, settings, opts, futs, now, ltp_resp, _LOG_PREFIX)
+    if bd.hedge_expiry is None:
+        log.warning("%s no live option month to hedge into", _LOG_PREFIX)
+        return None, None, None, None, None
+    if bd.hedge_F != F_now:
+        log.info("%s hedges priced off %s's future (F=%.0f), move window off %s (F=%.0f)",
+                 _LOG_PREFIX, bd.hedge_expiry, bd.hedge_F, series_symbol, F_now)
+    return bd.total_kg, opts, bd.hedge_expiry, bd.hedge_F, bd
 
 
 # ── Main tick ────────────────────────────────────────────────────────────────
@@ -458,7 +437,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     # AUTO mode: compute δ, pick wing, place BUY.
     # F_priced may be a different contract month than the move window's F_now —
     # the ladder prices and picks strikes off it, the alerts still quote F_now.
-    book_delta_kg, opts, opt_expiry, F_priced = _compute_book_delta(
+    book_delta_kg, opts, opt_expiry, F_priced, bd = _compute_book_delta(
         kite, session_factory, settings, F_now, now, fut_inst.tradingsymbol
     )
     if book_delta_kg is None:
@@ -502,6 +481,20 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     excess = abs(book_delta_kg) - residual_kg
     if excess <= 0:
         excess = abs(book_delta_kg)
+
+    # Rung 0 (off unless silverm_roll is enabled): buy back deep-ITM losing
+    # shorts instead of adding new ones.
+    from app.silverm_delta_hedge import try_roll
+    with session_factory() as session:
+        rr = try_roll(kite, session, settings, bd, residual_kg, now, _LOG_PREFIX)
+    if rr is not None and (rr.ok or rr.dry_run):
+        st["fires_today"] = int(st.get("fires_today", 0)) + 1
+        st["last_fire_at"] = now.isoformat()
+        _save_state(settings, st)
+        if rr.ok:
+            _sync_main_anchor(kite, settings, fut_inst.tradingsymbol, F_now)
+        return
+    # None (nothing deep ITM / rung off) or every buy-back failed → ladder.
 
     if settings.DRY_RUN:
         side_hint = "CE" if book_delta_kg > 0 else "PE"
@@ -570,17 +563,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     st["last_wings"] = wings_row[-10:]
     _save_state(settings, st)
 
-    # Advance main hedge's anchor so it doesn't fire on the same move. Its
-    # anchor sits on the option-matched contract, so it takes F_priced, not the
-    # move window's F_now.
-    try:
-        from app.silverm_delta_hedge import _load_state as _main_load, _save_state as _main_save
-        main_st = _main_load(settings)
-        main_st["F_anchor"] = F_priced
-        _main_save(settings, main_st)
-        log.info("%s main-hedge anchor advanced to F=%.0f", _LOG_PREFIX, F_priced)
-    except Exception as exc:
-        log.warning("%s could not sync main-hedge anchor: %s", _LOG_PREFIX, exc)
+    _sync_main_anchor(kite, settings, fut_inst.tradingsymbol, F_now)
 
     lines = [f"<b>[SILVERM fast-move · AUTO]</b>"]
     lines.append(f"F=₹{F_now:,.0f}/kg  ({now.strftime('%H:%M:%S IST')})")

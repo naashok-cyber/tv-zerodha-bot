@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from dataclasses import dataclass
 from datetime import datetime, time as dtime, timedelta
 from typing import Any
 
@@ -105,6 +106,167 @@ def _telegram(settings: Any, text: str) -> None:
         send_telegram(settings, text)
     except Exception as exc:
         log.warning("%s telegram failed: %s", _LOG_PREFIX, exc)
+
+
+@dataclass
+class BookDelta:
+    total_kg: float
+    per_leg: list            # (sym, inst, qty, δ_unit) — option legs that priced
+    hedge_expiry: Any        # option month new hedges go into (None = no live month)
+    hedge_F: float           # F of the future that month settles into
+    hedge_T: float           # years to hedge_expiry's close
+    priced: bool             # at least one leg (option or FUT) contributed
+
+
+def book_delta(kite: Any, session: Any, settings: Any, opts: list, futs: list,
+               now: datetime, quotes: dict, prefix: str) -> BookDelta:
+    """Book δ in kg with every option leg priced on its OWN month.
+
+    A SILVERM book often spans two option months (Nov shorts + Dec shorts).
+    Each month expires on its own date and settles into its own future — Nov
+    options into SILVERM26NOVFUT, Dec into SILVERM27FEBFUT, ₹5,000/kg apart on
+    2026-11-21. Pricing the whole book off the first leg's month gave Nov legs
+    35 days of life and the Feb future: the 148000/150000/151000/152000 CEs all
+    read deep ITM and the book read −15 kg against a true −2 kg.
+
+    `quotes` must already hold each option leg (last_price; depth is optional);
+    the futures each month settles into are fetched here if missing.
+
+    Legs past their close count at intrinsic δ (±1 ITM, 0 OTM). New hedges go
+    into the front month (nearest held month still open).
+    """
+    from app.expiry_resolver import resolve_underlying_future
+    from app.greeks import compute_delta
+    from app.orders import throttled_quote_call
+    from app.storage import Instrument
+
+    lot_units = settings.MCX_LOT_UNITS.get(_UNDERLYING, 5)
+    close_h, close_m = (int(x) for x in settings.SESSION_CLOSE_MCX.split(":"))
+
+    insts: dict[str, Any] = {}
+    for p in opts:
+        sym = p["tradingsymbol"]
+        inst = session.query(Instrument).filter_by(tradingsymbol=sym).first()
+        if inst is None or inst.expiry is None:
+            log.warning("%s no instrument row for %s — skip leg", prefix, sym)
+            continue
+        insts[sym] = inst
+
+    fut_of: dict[Any, str] = {}
+    for exp in sorted({i.expiry for i in insts.values()}):
+        fi = resolve_underlying_future(session, _UNDERLYING, _EXCHANGE, exp)
+        if fi is not None:
+            fut_of[exp] = fi.tradingsymbol
+    missing = [f"{_EXCHANGE}:{s}" for s in set(fut_of.values())
+               if f"{_EXCHANGE}:{s}" not in quotes]
+    if missing:
+        try:
+            quotes = {**quotes, **(throttled_quote_call(kite.ltp, missing) or {})}
+        except Exception as exc:
+            log.warning("%s settlement-future quote failed: %s", prefix, exc)
+    F_of = {exp: float((quotes.get(f"{_EXCHANGE}:{s}") or {}).get("last_price") or 0)
+            for exp, s in fut_of.items()}
+
+    def T_of(exp: Any) -> float:
+        dt = datetime.combine(exp, dtime(close_h, close_m), tzinfo=now.tzinfo)
+        return (dt - now).total_seconds() / 31_557_600.0
+
+    total = 0.0
+    per_leg: list[tuple] = []
+    priced = False
+    for p in opts:
+        sym = p["tradingsymbol"]
+        inst = insts.get(sym)
+        if inst is None:
+            continue
+        F = F_of.get(inst.expiry, 0.0)
+        if F <= 0:
+            log.warning("%s no settlement-future price for %s — skip leg", prefix, sym)
+            continue
+        T = T_of(inst.expiry)
+        K = float(inst.strike or 0)
+        is_ce = inst.instrument_type == "CE"
+        if T <= 0:
+            d_unit = (1.0 if F > K else 0.0) if is_ce else (-1.0 if F < K else 0.0)
+        else:
+            ltp = float((quotes.get(f"{_EXCHANGE}:{sym}") or {}).get("last_price") or 0)
+            if ltp <= 0:
+                log.warning("%s LTP missing for %s — skip leg", prefix, sym)
+                continue
+            res = compute_delta(inst, ltp, F, T)
+            if res.delta is not None:
+                d_unit = res.delta
+            elif is_ce and F > K:
+                d_unit = 0.95
+            elif not is_ce and F < K:
+                d_unit = -0.95
+            else:
+                log.warning("%s δ failed for %s (%s) — skip", prefix, sym,
+                            res.rejection_reason)
+                continue
+        leg_kg = int(p["quantity"]) * d_unit * lot_units
+        total += leg_kg
+        priced = True
+        per_leg.append((sym, inst, int(p["quantity"]), d_unit))
+        log.info("%s %s qty=%+d F=%.0f(%s) T=%.2fd δ_unit=%+.4f → %+.3f kg",
+                 prefix, sym, p["quantity"], F, fut_of.get(inst.expiry),
+                 T * 365.25, d_unit, leg_kg)
+
+    for p in futs:
+        leg_kg = int(p["quantity"]) * 1.0 * lot_units
+        total += leg_kg
+        priced = True
+        log.info("%s FUT %s qty=%+d → %+.3f kg", prefix, p["tradingsymbol"],
+                 p["quantity"], leg_kg)
+
+    # New hedges go into the FRONT month only — the nearest held month that
+    # hasn't closed — even when the book also holds a later month. On
+    # 2026-11-20 hedges went into Dec because the first leg Kite listed was Dec.
+    hedge_expiry, hedge_F, hedge_T = None, 0.0, 0.0
+    live = [e for e in sorted(F_of) if F_of[e] > 0 and T_of(e) > 0]
+    if live:
+        hedge_expiry = live[0]
+        hedge_F, hedge_T = F_of[hedge_expiry], T_of(hedge_expiry)
+    return BookDelta(total, per_leg, hedge_expiry, hedge_F, hedge_T, priced)
+
+
+def roll_config(settings: Any):
+    """SILVERM deep-ITM roll config for this tick, or None while it is off."""
+    from app import itm_roll
+    return itm_roll.config(settings, slug="silverm_roll")
+
+
+def try_roll(kite: Any, session: Any, settings: Any, bd: BookDelta, tol: float,
+             now: datetime, prefix: str):
+    """Rung 0 for both SILVERM hedges: buy back deep-ITM losing shorts.
+
+    Returns itm_roll's RollResult, or None when the rung is off / nothing rolls.
+    Quotes only the candidate legs for depth (the hedge ticks fetch LTP only).
+    """
+    from app import itm_roll
+    from app.orders import throttled_quote_call
+
+    cfg = roll_config(settings)
+    if cfg is None or bd.hedge_expiry is None:
+        return None
+    sgn = 1.0 if bd.total_kg > 0 else -1.0
+    cand = [r for r in bd.per_leg
+            if r[2] < 0 and abs(r[3]) >= cfg.itm_delta and sgn * r[2] * r[3] > 0]
+    if not cand:
+        return None
+    try:
+        depth = throttled_quote_call(kite.quote, [f"{_EXCHANGE}:{r[0]}" for r in cand]) or {}
+    except Exception as exc:
+        log.warning("%s [ROLL] depth quote failed: %s — normal ladder", prefix, exc)
+        return None
+    return itm_roll.try_roll(
+        kite=kite, session=session, settings=settings, cfg=cfg,
+        underlying=_UNDERLYING, exchange=_EXCHANGE, opt_expiry=bd.hedge_expiry,
+        F=bd.hedge_F, T=bd.hedge_T,
+        lot_units=settings.MCX_LOT_UNITS.get(_UNDERLYING, 5),
+        total_delta=bd.total_kg, tol=tol,
+        legs=itm_roll.legs_from(cand, depth, _EXCHANGE), prefix=prefix, now=now,
+    )
 
 
 def run_silverm_hedge_job(settings: Any, session_factory: Any) -> None:
@@ -277,70 +439,21 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             return
 
         # ── Compute book δ ──────────────────────────────────────────────────
-        from app.greeks import compute_delta
-
+        # Each leg on its own month (T, settlement future) — see book_delta().
         lot_units = settings.MCX_LOT_UNITS.get(_UNDERLYING, 5)
-        close_h, close_m = (int(x) for x in settings.SESSION_CLOSE_MCX.split(":"))
-
-        # Sample expiry from first open leg (assumed uniform per straddle).
-        first_inst = session.query(Instrument).filter_by(
-            tradingsymbol=opts[0]["tradingsymbol"]
-        ).first()
-        if first_inst is None or first_inst.expiry is None:
-            log.warning("%s no instrument row for %s — skipping",
-                        _LOG_PREFIX, opts[0]["tradingsymbol"])
-            return
-        opt_expiry = first_inst.expiry
-        expiry_dt = datetime.combine(opt_expiry, dtime(close_h, close_m), tzinfo=IST)
-        T = (expiry_dt - now).total_seconds() / 31_557_600.0
-        if T <= 1.0 / 365:
-            log.info("%s T=%.4fy too small — skipping near expiry", _LOG_PREFIX, T)
-            return
-
-        total_delta_kg = 0.0
-        per_leg_ok = False
-        for p in opts:
-            sym = p["tradingsymbol"]
-            inst = session.query(Instrument).filter_by(tradingsymbol=sym).first()
-            if inst is None:
-                log.warning("%s no instrument row for %s — skip leg", _LOG_PREFIX, sym)
-                continue
-            ltp = float(ltp_resp.get(f"{_EXCHANGE}:{sym}", {}).get("last_price") or 0)
-            if ltp <= 0:
-                log.warning("%s LTP missing for %s — skip leg", _LOG_PREFIX, sym)
-                continue
-            res = compute_delta(inst, ltp, F_now, T)
-            if res.delta is None:
-                strike = float(inst.strike or 0)
-                if inst.instrument_type == "CE" and F_now > strike:
-                    d_unit = 0.95
-                elif inst.instrument_type == "PE" and F_now < strike:
-                    d_unit = -0.95
-                else:
-                    log.warning("%s δ failed for %s (%s) — skip", _LOG_PREFIX, sym,
-                                res.rejection_reason)
-                    continue
-                log.warning("%s δ solver failed for %s (deep ITM) — using approx %+.2f",
-                            _LOG_PREFIX, sym, d_unit)
-            else:
-                d_unit = res.delta
-            leg_kg = int(p["quantity"]) * d_unit * lot_units
-            total_delta_kg += leg_kg
-            per_leg_ok = True
-            log.info("%s %s %s qty=%+d @ %.1f δ_unit=%+.4f → contrib=%+.3f kg",
-                     _LOG_PREFIX, inst.instrument_type, sym, p["quantity"],
-                     ltp, d_unit, leg_kg)
-
-        for p in futs:
-            leg_kg = int(p["quantity"]) * 1.0 * lot_units
-            total_delta_kg += leg_kg
-            per_leg_ok = True
-            log.info("%s FUT %s qty=%+d δ_unit=+1.0000 → contrib=%+.3f kg",
-                     _LOG_PREFIX, p["tradingsymbol"], p["quantity"], leg_kg)
-
-        if not per_leg_ok:
+        bd = book_delta(kite, session, settings, opts, futs, now, ltp_resp, _LOG_PREFIX)
+        if not bd.priced:
             log.warning("%s no leg deltas computed — skipping", _LOG_PREFIX)
             return
+        # Hedges go into the front month only. On its expiry day (≤ 1 day left)
+        # this engine stands down as it always has — Kite blocks BUY-to-open and
+        # the expiry-day ladder (silverm_expiry_ladder) owns that day.
+        if bd.hedge_expiry is None or bd.hedge_T <= 1.0 / 365:
+            log.info("%s front month %s has ≤ 1 day left — skipping near expiry "
+                     "(δ=%+.2f kg)", _LOG_PREFIX, bd.hedge_expiry, bd.total_kg)
+            return
+        total_delta_kg = bd.total_kg
+        opt_expiry, T = bd.hedge_expiry, bd.hedge_T
 
         log.info("%s F move ±%.0f BREACHED (%+.0f from %.0f) | net δ=%+.3f kg",
                  _LOG_PREFIX, trigger, move, F_anchor, total_delta_kg)
@@ -354,6 +467,19 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             hedge_state["F_anchor"] = F_now
             _save_state(settings, hedge_state)
             return
+
+        # Rung 0 (off unless silverm_roll is enabled): buy back deep-ITM losing
+        # shorts instead of adding new ones.
+        rr = try_roll(kite, session, settings, bd, max_residual, now, _LOG_PREFIX)
+        if rr is not None and rr.dry_run:
+            return
+        if rr is not None and rr.ok:
+            hedge_state["F_anchor"] = F_now
+            hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
+            hedge_state["last_hedge_at"] = now.isoformat()
+            _save_state(settings, hedge_state)
+            return
+        # None (nothing deep ITM / rung off) or every buy-back failed → ladder.
 
         # ── Order ladder ────────────────────────────────────────────────────
         # SELL the deficit-side option first (earns premium), then BUY the
@@ -383,7 +509,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             name=_UNDERLYING,
             exchange=_EXCHANGE,
             opt_expiry=opt_expiry,
-            F=F_now,
+            F=bd.hedge_F,       # the future opt_expiry settles into, not the move window's
             T=T,
             lot_units=lot_units,
             total_delta=total_delta_kg,
