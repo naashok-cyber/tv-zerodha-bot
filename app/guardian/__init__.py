@@ -52,12 +52,16 @@ class Intent:
 # before it had what a rule needs, so there is nothing to compare.
 _DATA_FAILURES = frozenset({
     "kite_unavailable", "positions_failed", "no_future", "f_fetch_failed",
-    "f_invalid", "ltp_failed",
+    "f_invalid", "ltp_failed", "no_instrument", "no_priced_legs", "exception",
 })
 _HOLDS = frozenset({
-    "disabled", "estop", "session_invalid", "no_legs", "freeze", "daily_cap",
-    "cooldown", "below_trigger",
+    "disabled", "estop", "session_invalid", "no_legs", "no_options", "feed_dead",
+    "freeze", "daily_cap", "cooldown", "below_trigger", "near_expiry", "vega_guard",
 })
+_ADVANCES = frozenset({"near_neutral", "reverting"})
+# Outcomes where the engine decided to hedge but placed nothing for a reason
+# that is execution, not policy: paper mode, or a roll that only logged.
+_HEDGE_NOT_PLACED = frozenset({"dry_run", "roll_dry_run", "all_failed"})
 
 
 def _old_intent(outcome: str) -> tuple[str, str, str | None]:
@@ -68,11 +72,11 @@ def _old_intent(outcome: str) -> tuple[str, str, str | None]:
         return "HOLD", outcome, None
     if outcome == "anchor":
         return "ANCHOR", "", None
-    if outcome == "near_neutral":
-        return "ADVANCE", "near_neutral", None
+    if outcome in _ADVANCES:
+        return "ADVANCE", outcome, None
     if outcome.startswith("hedged:"):
         return "HEDGE", "", outcome.split(":", 1)[1]
-    if outcome == "all_failed":
+    if outcome in _HEDGE_NOT_PLACED:
         return "HEDGE", "", None
     return "UNKNOWN", outcome, None
 
@@ -84,16 +88,22 @@ def compare(new: Intent, outcome: str) -> tuple[str, str]:
         return "inconclusive", f"rule={new.action}:{new.reason} old={outcome}"
     if new.action != old_action:
         return "differ", f"rule={new.action}:{new.reason} old={outcome}"
-    if new.action == "HOLD" and new.reason != old_reason:
-        return "differ", f"hold reason rule={new.reason} old={old_reason}"
-    if new.action == "HEDGE" and tier is not None and tier not in new.details.get("tiers", ()):
+    if new.action in ("HOLD", "ADVANCE") and new.reason != old_reason:
+        return "differ", f"{new.action.lower()} reason rule={new.reason} old={old_reason}"
+    if (new.action == "HEDGE" and tier is not None and "tiers" in new.details
+            and tier not in new.details["tiers"]):
         return "differ", f"old filled via {tier}, rule allows {new.details.get('tiers')}"
     return "agree", ""
 
 
 def _rules() -> dict[str, Callable[[dict], Intent]]:
-    from app.guardian import goldm
-    return {"goldm": goldm.decide}
+    from functools import partial
+
+    from app.guardian import fmove, goldm
+    rules: dict[str, Callable[[dict], Intent]] = {
+        book: partial(fmove.decide, spec) for book, spec in fmove.SPECS.items()}
+    rules["goldm"] = goldm.decide          # its own module, so a test can swap it
+    return rules
 
 
 RULES = _rules
@@ -222,4 +232,5 @@ def report(days: int = 10) -> dict:
     for b in books.values():
         streak = b["sessions"][-b["clean_streak"]:] if b["clean_streak"] else []
         b["ready"] = b["clean_streak"] >= 5 and any(s["decisions"] for s in streak)
-    return {"books": books, "cutover_order": ["goldm", "silverm", "crudeoilm", "ng"]}
+    return {"books": books,
+            "cutover_order": ["goldm", "silverm", "crudeoilm_fmove", "ng_fmove"]}

@@ -278,6 +278,23 @@ def run_silverm_hedge_job(settings: Any, session_factory: Any) -> None:
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
+    """One tick, mirrored by the Guardian's silverm rule in shadow (Aegis Phase 2).
+
+    The trace records what the tick saw and stamps an outcome at every exit;
+    `guardian.shadow` decides from it and logs any difference. No Kite call.
+    """
+    trace: dict = {"outcome": "exception"}      # overwritten at every exit
+    try:
+        _run_traced(settings, session_factory, trace)
+    finally:
+        try:
+            from app import guardian
+            guardian.shadow("silverm", trace, settings)
+        except Exception:
+            log.exception("%s guardian shadow failed", _LOG_PREFIX)
+
+
+def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
     from app import hedge_ladder, hedge_tunables, state
     from app.config import IST
     from app.expiry_resolver import resolve_future_for_legs
@@ -285,27 +302,37 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     from app.orders import throttled_quote_call
     from app.storage import ClosedTrade, Instrument, Order, Position
 
+    trace.update(
+        enabled=state.is_silverm_hedge_enabled(getattr(settings, "SILVERM_HEDGE_ENABLED", False)),
+        estop=state.is_emergency_stop(),
+        session_invalid=state.get_session_invalid(),
+    )
     if not state.is_silverm_hedge_enabled(
         getattr(settings, "SILVERM_HEDGE_ENABLED", False)
     ):
+        trace["outcome"] = "disabled"
         return
     if state.is_emergency_stop():
         log.debug("%s emergency stop — skipping", _LOG_PREFIX)
+        trace["outcome"] = "estop"
         return
     if state.get_session_invalid():
         log.debug("%s session invalid — skipping", _LOG_PREFIX)
+        trace["outcome"] = "session_invalid"
         return
 
     try:
         kite = get_session_manager().get_kite()
     except Exception as exc:
         log.warning("%s kite unavailable: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = "kite_unavailable"
         return
 
     try:
         positions = kite.positions().get("net", []) or []
     except Exception as exc:
         log.warning("%s kite.positions() failed: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = "positions_failed"
         return
 
     now = datetime.now(IST)
@@ -313,6 +340,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     # per tick, then threaded through so a mid-tick edit cannot split one
     # hedge decision across two config generations.
     tun = hedge_tunables.all_effective(settings, "silverm")
+    trace.update(now=now, tun=dict(tun))
 
     opts = [
         p for p in positions
@@ -332,12 +360,15 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         and _matches(p.get("tradingsymbol") or "")
         and p["tradingsymbol"].endswith("FUT")
     ]
+    trace.update(legs=len(opts) + len(futs), opts=len(opts))
     if not opts and not futs:
         log.debug("%s no SILVERM legs open — nothing to hedge", _LOG_PREFIX)
+        trace["outcome"] = "no_legs"
         return
     if not opts:
         log.warning("%s only FUT legs open (no options) — nothing to hedge into",
                     _LOG_PREFIX)
+        trace["outcome"] = "no_options"
         return
 
     with session_factory() as session:
@@ -347,6 +378,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         )
         if fut_inst is None:
             log.warning("%s no FUT instrument — skipping", _LOG_PREFIX)
+            trace["outcome"] = "no_future"
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
         from app import tick_trigger
@@ -359,13 +391,18 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             ltp_resp = throttled_quote_call(kite.ltp, [fut_full] + leg_fulls)
         except Exception as exc:
             log.warning("%s ltp batch failed: %s", _LOG_PREFIX, exc)
+            trace["outcome"] = "ltp_failed"
             return
         F_now = float(ltp_resp.get(fut_full, {}).get("last_price") or 0)
         if F_now <= 0:
             log.warning("%s F invalid (%s) — skipping", _LOG_PREFIX, F_now)
+            trace["outcome"] = "f_invalid"
             return
 
         hedge_state = _load_state(settings)
+        trace.update(state=dict(hedge_state), F_now=F_now, fut_symbol=fut_inst.tradingsymbol,
+                     freeze_at=settings.STRADDLE_SQUAREOFF_TIME,
+                     freeze_min=int(getattr(settings, "NG_HEDGE_FREEZE_BEFORE_MIN", 20)),)
         F_anchor = hedge_state.get("F_anchor")
         # The anchor is a price on one contract. When the book rolls to a new
         # option month the resolved future rolls with it, and the basis between
@@ -390,6 +427,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"Trigger: any ±₹{tun['trigger_inr']:.0f}/kg move "
                 f"→ BUY OTM wing sized to |δ| ≤ {tun['max_residual_kg']} kg.",
             )
+            trace["outcome"] = "anchor"
             return
 
         # Freeze near the 23:20 squareoff.
@@ -405,6 +443,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                     log.info("%s [FREEZE] within %d min of %s — holding (F=%.0f, anchor=%.0f)",
                              _LOG_PREFIX, freeze_min, settings.STRADDLE_SQUAREOFF_TIME,
                              F_now, F_anchor)
+                    trace["outcome"] = "freeze"
                     return
             except ValueError:
                 log.warning("%s [FREEZE] bad STRADDLE_SQUAREOFF_TIME=%r",
@@ -414,6 +453,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         daily_cap = int(tun["max_hedges_per_day"])
         if daily_cap > 0 and int(hedge_state.get("hedges_today", 0)) >= daily_cap:
             log.info("%s daily cap %d reached — holding", _LOG_PREFIX, daily_cap)
+            trace["outcome"] = "daily_cap"
             return
 
         # Cooldown
@@ -425,6 +465,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 if since < cooldown_min:
                     log.info("%s [COOLDOWN] last hedge %.1f min ago (< %d) — holding",
                              _LOG_PREFIX, since, cooldown_min)
+                    trace["outcome"] = "cooldown"
                     return
             except (ValueError, TypeError):
                 log.warning("%s [COOLDOWN] unparseable last_hedge_at=%r",
@@ -436,6 +477,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         log.info("%s F=%.0f anchor=%.0f move=%+.0f (trigger ±%.0f)",
                  _LOG_PREFIX, F_now, F_anchor, move, trigger)
         if abs(move) < trigger:
+            trace["outcome"] = "below_trigger"
             return
 
         # ── Compute book δ ──────────────────────────────────────────────────
@@ -444,13 +486,17 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         bd = book_delta(kite, session, settings, opts, futs, now, ltp_resp, _LOG_PREFIX)
         if not bd.priced:
             log.warning("%s no leg deltas computed — skipping", _LOG_PREFIX)
+            trace["outcome"] = "no_priced_legs"
             return
         # Hedges go into the front month only. On its expiry day (≤ 1 day left)
         # this engine stands down as it always has — Kite blocks BUY-to-open and
         # the expiry-day ladder (silverm_expiry_ladder) owns that day.
+        trace.update(T=bd.hedge_T if bd.hedge_expiry is not None else None,
+                     total_delta=bd.total_kg)
         if bd.hedge_expiry is None or bd.hedge_T <= 1.0 / 365:
             log.info("%s front month %s has ≤ 1 day left — skipping near expiry "
                      "(δ=%+.2f kg)", _LOG_PREFIX, bd.hedge_expiry, bd.total_kg)
+            trace["outcome"] = "near_expiry"
             return
         total_delta_kg = bd.total_kg
         opt_expiry, T = bd.hedge_expiry, bd.hedge_T
@@ -466,18 +512,21 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                      _LOG_PREFIX, abs(total_delta_kg), max_residual, F_now)
             hedge_state["F_anchor"] = F_now
             _save_state(settings, hedge_state)
+            trace["outcome"] = "near_neutral"
             return
 
         # Rung 0 (off unless silverm_roll is enabled): buy back deep-ITM losing
         # shorts instead of adding new ones.
         rr = try_roll(kite, session, settings, bd, max_residual, now, _LOG_PREFIX)
         if rr is not None and rr.dry_run:
+            trace["outcome"] = "roll_dry_run"
             return
         if rr is not None and rr.ok:
             hedge_state["F_anchor"] = F_now
             hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
             hedge_state["last_hedge_at"] = now.isoformat()
             _save_state(settings, hedge_state)
+            trace["outcome"] = "hedged:roll"
             return
         # None (nothing deep ITM / rung off) or every buy-back failed → ladder.
 
@@ -500,6 +549,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f})\n"
                 f"δ: {total_delta_kg:+.2f} kg",
             )
+            trace["outcome"] = "dry_run"
             return
 
         result = hedge_ladder.execute(
@@ -530,6 +580,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"δ: {total_delta_kg:+.2f} kg | mode: {result.mode}\n"
                 f"Tried: SELL → BUY opposite → futures. Manual attention.",
             )
+            trace["outcome"] = "all_failed"
             return
 
         projected_kg = total_delta_kg + result.added_delta
@@ -580,4 +631,4 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             f"hedge #{hedge_state['hedges_today']} today | oid: {result.order_id}\n"
             f"new anchor: {F_now:.0f}",
         )
-
+        trace["outcome"] = "hedged:ladder"

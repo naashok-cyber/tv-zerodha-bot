@@ -595,7 +595,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     decides from the same trace and the two answers land side by side in the
     ledger (Aegis Phase 2). The rule trades nothing and costs no Kite call.
     """
-    trace: dict = {"outcome": "all_failed"}
+    trace: dict = {"outcome": "exception"}       # overwritten at every exit
     try:
         _run_traced(settings, session_factory, trace)
     finally:
@@ -914,6 +914,7 @@ def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
             f"T1: {t1_reason}\nT2: {t2_reason}\nT3: {t3_reason}\n"
             f"Checkpoint held — will retry next minute. Manual attention.",
         )
+        trace["outcome"] = "all_failed"
 
 
 def _finalize_hedge(

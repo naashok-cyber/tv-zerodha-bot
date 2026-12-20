@@ -28,7 +28,7 @@ app/
   watcher.py         — OrderWatcher: WebSocket fill detection + 7s fallback poll
   gateway.py         — the one caller of kite.place_order: attributes the engine, shadow-checks, writes the ledger
   ledger.py          — append-only LedgerEvent log (orders, fills, snapshots) + 15-min replay-vs-Kite reconcile
-  guardian/          — Aegis policy engine: one pure rule per book (goldm first), shadow-compared to the live engine
+  guardian/          — Aegis policy engine: pure rules shadow-compared to the live engines; fmove.py covers all four F-move engines
   trailing.py        — Tick-driven SL trailing, 30s GTT throttle
   scheduler.py       — APScheduler jobs + _PreciseTimer; EOD squareoffs
   strike_selector.py — Delta-based strike selection with liquidity guardrails

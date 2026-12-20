@@ -109,6 +109,23 @@ def run_crudeoilm_fmove_hedge_job(settings: Any, session_factory: Any) -> None:
 
 
 def _run_impl(settings: Any, session_factory: Any) -> None:
+    """One tick, mirrored by the Guardian's crudeoilm_fmove rule in shadow (Aegis Phase 2).
+
+    The trace records what the tick saw and stamps an outcome at every exit;
+    `guardian.shadow` decides from it and logs any difference. No Kite call.
+    """
+    trace: dict = {"outcome": "exception"}      # overwritten at every exit
+    try:
+        _run_traced(settings, session_factory, trace)
+    finally:
+        try:
+            from app import guardian
+            guardian.shadow("crudeoilm_fmove", trace, settings)
+        except Exception:
+            log.exception("%s guardian shadow failed", _LOG_PREFIX)
+
+
+def _run_traced(settings: Any, session_factory: Any, trace: dict) -> None:
     from app import feed_health, hedge_ladder, hedge_tunables, state
     from app.config import IST
     from app.expiry_resolver import resolve_future_for_legs
@@ -117,27 +134,37 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     from app.orders import throttled_quote_call
     from app.storage import ClosedTrade, Instrument, Order, Position
 
+    trace.update(
+        enabled=state.is_crudeoilm_fmove_hedge_enabled(getattr(settings, "CRUDEOILM_FMOVE_HEDGE_ENABLED", False)),
+        estop=state.is_emergency_stop(),
+        session_invalid=state.get_session_invalid(),
+    )
     if not state.is_crudeoilm_fmove_hedge_enabled(
         getattr(settings, "CRUDEOILM_FMOVE_HEDGE_ENABLED", False)
     ):
+        trace["outcome"] = "disabled"
         return
     if state.is_emergency_stop():
         log.debug("%s emergency stop — skipping", _LOG_PREFIX)
+        trace["outcome"] = "estop"
         return
     if state.get_session_invalid():
         log.debug("%s session invalid — skipping", _LOG_PREFIX)
+        trace["outcome"] = "session_invalid"
         return
 
     try:
         kite = get_session_manager().get_kite()
     except Exception as exc:
         log.warning("%s kite unavailable: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = "kite_unavailable"
         return
 
     try:
         positions = kite.positions().get("net", []) or []
     except Exception as exc:
         log.warning("%s kite.positions() failed: %s", _LOG_PREFIX, exc)
+        trace["outcome"] = "positions_failed"
         return
 
     now = datetime.now(IST)
@@ -145,6 +172,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     # in one pass per tick so a mid-tick edit cannot split one hedge decision
     # across two generations of the config.
     tun = hedge_tunables.all_effective(settings, "crudeoilm_fmove")
+    trace.update(now=now, tun=dict(tun))
 
     opts = [
         p for p in positions
@@ -160,8 +188,10 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         and _matches(p.get("tradingsymbol") or "")
         and p["tradingsymbol"].endswith("FUT")
     ]
+    trace.update(legs=len(opts) + len(futs), opts=len(opts))
     if not opts:
         log.debug("%s no CRUDEOILM options open — nothing to hedge", _LOG_PREFIX)
+        trace["outcome"] = "no_legs"
         return
 
     with session_factory() as session:
@@ -171,6 +201,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         )
         if fut_inst is None:
             log.warning("%s no FUT instrument — skipping", _LOG_PREFIX)
+            trace["outcome"] = "no_future"
             return
         fut_full = f"{_EXCHANGE}:{fut_inst.tradingsymbol}"
         from app import tick_trigger
@@ -183,9 +214,11 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             ltp_resp = throttled_quote_call(kite.quote, [fut_full] + leg_fulls)
         except Exception as exc:
             log.warning("%s quote batch failed: %s", _LOG_PREFIX, exc)
+            trace["outcome"] = "ltp_failed"
             return
 
         hedge_state = _load_state(settings)
+        trace["state"] = dict(hedge_state)
 
         # On an Indian-market holiday MCX runs the evening session only, but
         # Kite keeps answering through the dead morning with the previous
@@ -197,7 +230,12 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         # return without saving, so an unsaved `feed_last_live_at` aged into a
         # phantom 15-min "gap" and re-anchored F four times an hour.
         _save_state(settings, hedge_state)
+        trace.update(feed_live=feed.live, feed_reanchor=feed.should_reanchor, F_now=feed.F,
+                     fut_symbol=fut_inst.tradingsymbol,
+                     freeze_at=settings.STRADDLE_SQUAREOFF_TIME,
+                     freeze_min=int(getattr(settings, "NG_HEDGE_FREEZE_BEFORE_MIN", 20)),)
         if not feed.live:
+            trace["outcome"] = "feed_dead"
             return
         F_now = feed.F
 
@@ -227,6 +265,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"Trigger: any ±₹{tun['trigger_inr']:.0f} "
                 f"move from here, hedge with SELL ATM option.",
             )
+            trace["outcome"] = "anchor"
             return
 
         # Freeze near the 23:20 squareoff — hedges placed at 23:15 pay spread
@@ -243,6 +282,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                     log.info("%s [FREEZE] within %d min of %s — holding (F=%.2f, anchor=%.2f)",
                              _LOG_PREFIX, freeze_min, settings.STRADDLE_SQUAREOFF_TIME,
                              F_now, F_anchor)
+                    trace["outcome"] = "freeze"
                     return
             except ValueError:
                 log.warning("%s [FREEZE] bad STRADDLE_SQUAREOFF_TIME=%r",
@@ -252,6 +292,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         daily_cap = int(tun["max_hedges_per_day"])
         if daily_cap > 0 and int(hedge_state.get("hedges_today", 0)) >= daily_cap:
             log.info("%s daily cap %d reached — holding", _LOG_PREFIX, daily_cap)
+            trace["outcome"] = "daily_cap"
             return
 
         # Cooldown
@@ -263,6 +304,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 if since < cooldown_min:
                     log.info("%s [COOLDOWN] last hedge %.1f min ago (< %d) — holding",
                              _LOG_PREFIX, since, cooldown_min)
+                    trace["outcome"] = "cooldown"
                     return
             except (ValueError, TypeError):
                 log.warning("%s [COOLDOWN] unparseable last_hedge_at=%r",
@@ -274,6 +316,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         log.info("%s F=%.2f anchor=%.2f move=%+.2f (trigger ±%.0f)",
                  _LOG_PREFIX, F_now, F_anchor, move, trigger)
         if abs(move) < trigger:
+            trace["outcome"] = "below_trigger"
             return
 
         # ── Compute portfolio δ ─────────────────────────────────────────────
@@ -288,12 +331,15 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
         if first_inst is None or first_inst.expiry is None:
             log.warning("%s no instrument row for %s — skipping",
                         _LOG_PREFIX, opts[0]["tradingsymbol"])
+            trace["outcome"] = "no_instrument"
             return
         opt_expiry = first_inst.expiry
         expiry_dt = datetime.combine(opt_expiry, dtime(close_h, close_m), tzinfo=IST)
         T = (expiry_dt - now).total_seconds() / 31_557_600.0
+        trace["T"] = T
         if T <= 1.0 / 365:
             log.info("%s T=%.4fy too small — skipping near expiry", _LOG_PREFIX, T)
+            trace["outcome"] = "near_expiry"
             return
 
         total_delta = 0.0
@@ -340,6 +386,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         if not per_leg_ok:
             log.warning("%s no leg deltas computed — skipping", _LOG_PREFIX)
+            trace["outcome"] = "no_priced_legs"
             return
 
         log.info("%s F move ±%.0f BREACHED (%+.2f from %.2f) | net δ=%+.2f",
@@ -347,6 +394,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
 
         # Near-neutral book — nothing worth hedging. Advance anchor so we
         # don't log the same "over trigger" line every minute.
+        trace["total_delta"] = total_delta
         min_delta = float(tun["min_delta_units"])
         if abs(total_delta) < min_delta:
             log.info("%s [SKIP] |δ|=%.1f < %.1f min — advancing anchor to F=%.2f",
@@ -354,6 +402,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             hedge_state["F_anchor"] = F_now
             hedge_state["delta_anchor"] = total_delta
             _save_state(settings, hedge_state)
+            trace["outcome"] = "near_neutral"
             return
 
         # Direction gate: user wants "only when δ drifting AWAY from zero".
@@ -370,6 +419,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             hedge_state["F_anchor"] = F_now
             hedge_state["delta_anchor"] = total_delta
             _save_state(settings, hedge_state)
+            trace["outcome"] = "reverting"
             return
 
         # ── Order ladder ────────────────────────────────────────────────────
@@ -388,6 +438,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"F: {F_anchor:.0f} → {F_now:.0f} ({move:+.0f})\n"
                 f"δ: {total_delta:+.1f}",
             )
+            trace["outcome"] = "dry_run"
             return
 
         result = hedge_ladder.execute(
@@ -408,6 +459,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
                 f"δ: {total_delta:+.1f} | mode: {result.mode}\n"
                 f"Tried: SELL → BUY opposite → futures. Manual attention.",
             )
+            trace["outcome"] = "all_failed"
             return
 
         projected = total_delta + result.added_delta
@@ -459,3 +511,4 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
             f"hedge #{hedge_state['hedges_today']} today | oid: {result.order_id}\n"
             f"new anchor: {F_now:.0f}",
         )
+        trace["outcome"] = "hedged:ladder"
