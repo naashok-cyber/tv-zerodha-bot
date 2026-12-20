@@ -47,6 +47,7 @@ EXPECTED_TABLES = {
     "orderflow_cells",
     "stock_iv_snapshots",
     "stock_hv",
+    "ledger_events",
 }
 
 
