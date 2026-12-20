@@ -1,0 +1,28 @@
+/* Commodity Agents — portfolio Greeks, journal and scorecard at /commodity-agents/desk.
+ *
+ * Scoped to `.ag-desk`; see agents-dashboard.css for why.
+ */
+.ag-desk{--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--dim:#8b949e;
+--green:#3fb950;--red:#f85149;--amber:#d29922;--blue:#58a6ff}
+.ag-desk *{box-sizing:border-box;margin:0}
+.ag-desk{background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;
+padding:12px 0;max-width:760px;margin:0 auto}
+.ag-desk h1{font-size:19px;margin:6px 0 14px;display:flex;justify-content:space-between;align-items:center}
+.ag-desk h2{font-size:15px;margin:0 0 8px}
+.ag-desk .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px}
+.ag-desk .dim{color:var(--dim);font-size:12.5px}
+.ag-desk button{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:8px;
+padding:8px 14px;font-size:14px;cursor:pointer}
+.ag-desk table{width:100%;border-collapse:collapse;font-size:12.5px}
+.ag-desk td,.ag-desk th{padding:4px 6px;text-align:right;border-bottom:1px solid var(--border)}
+.ag-desk td:first-child,.ag-desk th:first-child{text-align:left}
+.ag-desk th{color:var(--dim);font-weight:500}
+.ag-desk .chip{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;
+background:#21262d}
+/* The page used to own the viewport. Inside the shell a fixed 50px tab bar
+   sits at the bottom edge (z-index 100), so the toast clears it and the
+   drawer stacks above it — but below the safety sheet's 121, which must
+   stay reachable over anything a page puts on screen. */
+.ag-desk #toast{position:fixed;bottom:calc(64px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:#21262d;
+border:1px solid var(--border);padding:9px 16px;border-radius:10px;font-size:13.5px;z-index:20}
+.ag-desk .hidden{display:none}

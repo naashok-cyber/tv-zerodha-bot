@@ -16,9 +16,11 @@ import time
 from datetime import datetime
 from typing import Any
 
+from app import structures
 from app.commodity_agents.models import INDEX_UNDERLYINGS, expiry_close_time
 from app.config import IST
 from app.greeks import compute_delta
+from app.structures import Leg, group, program_of
 
 log = logging.getLogger(__name__)
 
@@ -47,33 +49,66 @@ def _vega_theta(exch: str, flag: str, under: float, strike: float,
         return None, None
 
 
+def _wing_symbols(session: Any, paper: bool) -> set[str]:
+    """Tradingsymbols currently held as bought protection.
+
+    Both kinds count: the wings `entry_wings` buys before a short straddle goes
+    on (`trigger="entry"`) and the ones `straddle_defense` buys after it is
+    tested. A wing is a wing to the reader of a position — rule 8's trigger
+    value is about which engine may unwind it, not about how it is displayed.
+    """
+    from app.storage import HedgeAction
+
+    rows = (
+        session.query(HedgeAction.ce_symbol, HedgeAction.pe_symbol)
+        .filter(HedgeAction.status == "ACTIVE",
+                HedgeAction.dry_run == paper)  # noqa: E712
+        .all()
+    )
+    return {sym for row in rows for sym in row if sym}
+
+
 def compute_portfolio_greeks(session: Any, kite: Any, settings: Any,
                              now: datetime | None = None) -> dict:
-    """Greeks for every open option position on MCX/NFO. Never raises —
-    positions whose inputs are missing are reported with nulls."""
+    """Greeks for every open option position on MCX/NFO, grouped into
+    structures. Never raises — positions whose inputs are missing are reported
+    with nulls.
+
+    Futures legs ride along in the same quote round. They carry no greeks worth
+    solving for (a future's delta is 1 per unit by definition), but leaving
+    them out meant the delta a hedge is asked to offset was reported without
+    the futures that hedge just bought.
+    """
     from app.commodity_agents.orchestrator import _underlying_price
-    from app.storage import ClosedTrade, Instrument, Order, Position
+    from app.storage import Alert, ClosedTrade, Instrument, Order, Position
 
     now = now or datetime.now(IST)
+    paper = _paper_mode(settings)
     rows = (
-        session.query(Position, Order)
+        session.query(Position, Order, Alert.strategy_id)
         .join(Order, Position.order_id == Order.id)
+        # Outer: an order whose alert row has been pruned still holds real
+        # risk, and dropping it here would quietly shrink the book.
+        .outerjoin(Alert, Order.alert_id == Alert.id)
         .outerjoin(ClosedTrade, Position.id == ClosedTrade.position_id)
         .filter(ClosedTrade.id == None,  # noqa: E711 — open positions only
                 Position.exchange.in_(["MCX", "MCX-OPT", "NFO"]),
-                Position.instrument_type.in_(["CE", "PE"]),
+                Position.instrument_type.in_(["CE", "PE", "FUT"]),
                 # Scope to the active mode: in live mode paper positions must
                 # never feed greeks/defense (they have no broker-side risk);
                 # in paper mode the defense monitors the simulated straddles.
-                Order.dry_run == _paper_mode(settings))  # noqa: E712
+                Order.dry_run == paper)  # noqa: E712
         .all()
     )
     if not rows:
         return {"positions": [], "straddles": {}, "totals": {},
-                "margins": _account_margins(kite)}
+                "structures": [], "margins": _account_margins(kite)}
 
-    # one quote round for all option legs
-    keys = [f"{pos.exchange}:{pos.tradingsymbol}" for pos, _ in rows]
+    wings = _wing_symbols(session, paper)
+    legs: list[Leg] = []
+
+    # one quote round for every leg — options and futures together
+    keys = [f"{pos.exchange}:{pos.tradingsymbol}" for pos, _, _ in rows]
     try:
         quotes = kite.quote(keys)
     except Exception as exc:
@@ -88,7 +123,7 @@ def compute_portfolio_greeks(session: Any, kite: Any, settings: Any,
     tot_theta = 0.0
     tot_mtm = 0.0
 
-    for pos, order in rows:
+    for pos, order, strategy_id in rows:
         if pos.underlying not in under_cache:
             try:
                 under_cache[pos.underlying] = _underlying_price(kite, session, pos.underlying, now)
@@ -115,9 +150,12 @@ def compute_portfolio_greeks(session: Any, kite: Any, settings: Any,
             pnl = sign_pnl * (ltp - entry_price) * eff_units
             tot_mtm += pnl
 
+        role = structures.WING if pos.tradingsymbol in wings else structures.CORE
         entry: dict = {
             "tradingsymbol": pos.tradingsymbol,
             "underlying": pos.underlying,
+            "kind": pos.instrument_type,
+            "role": role,
             "side": order.transaction_type,
             "quantity": pos.quantity,
             "ltp": ltp or None,
@@ -126,7 +164,15 @@ def compute_portfolio_greeks(session: Any, kite: Any, settings: Any,
             "sl": pos.current_sl,
             "delta": None, "vega": None, "theta_per_day": None, "iv": None,
         }
-        if inst is not None and under and ltp > 0 and inst.expiry:
+        if pos.instrument_type == "FUT":
+            # A future's delta is 1 per unit by definition — no solver, no IV,
+            # and nothing to be uncertain about. Counting it is the difference
+            # between reporting the book's delta and reporting only the half of
+            # it the hedge was meant to neutralise.
+            fut_sign = -1.0 if order.transaction_type == "SELL" else 1.0
+            entry["delta"] = fut_sign
+            tot_delta_units += fut_sign * eff_units
+        elif inst is not None and under and ltp > 0 and inst.expiry:
             hh, mm = expiry_close_time(exch, pos.underlying)
             expiry_dt = datetime(inst.expiry.year, inst.expiry.month, inst.expiry.day,
                                  hh, mm, tzinfo=IST)
@@ -164,7 +210,25 @@ def compute_portfolio_greeks(session: Any, kite: Any, settings: Any,
                     if g.iv:
                         grp["_ivs"].append(g.iv)
                     grp["_sides"].append(order.transaction_type)
+
         out_rows.append(entry)
+        legs.append(Leg(
+            tradingsymbol=pos.tradingsymbol,
+            underlying=pos.underlying,
+            kind=pos.instrument_type,
+            side=order.transaction_type,
+            units=eff_units,
+            program=program_of(strategy_id),
+            expiry=inst.expiry if inst is not None else None,
+            strike=float(inst.strike) if (inst is not None and inst.strike) else None,
+            entry_price=entry_price or None,
+            ltp=ltp or None,
+            pnl=entry["pnl"],
+            delta=entry["delta"],
+            sl=pos.current_sl,
+            role=role,
+            paper=bool(order.dry_run),
+        ))
 
     for grp in straddles.values():
         ivs = grp.pop("_ivs", [])
@@ -175,6 +239,7 @@ def compute_portfolio_greeks(session: Any, kite: Any, settings: Any,
     return {
         "positions": out_rows,
         "straddles": straddles,
+        "structures": [_structure_dict(s) for s in group(legs)],
         "totals": {
             "net_delta_units": round(tot_delta_units, 1),
             "net_vega": round(tot_vega, 1),
@@ -182,6 +247,47 @@ def compute_portfolio_greeks(session: Any, kite: Any, settings: Any,
             "open_mtm": round(tot_mtm),
         },
         "margins": _account_margins(kite),
+    }
+
+
+def _structure_dict(s: Any) -> dict:
+    """One structure, flattened for JSON.
+
+    Every derived number is computed here rather than in the page script, so
+    the Home card and the Book tab cannot disagree about what a position's
+    credit or stop room is by each doing the arithmetic their own way.
+    """
+    return {
+        "key": s.key,
+        "underlying": s.underlying,
+        "expiry": s.expiry.isoformat() if s.expiry else None,
+        "program": s.program,
+        "label": s.label,
+        "paper": s.paper,
+        "credit": round(s.credit) if s.credit is not None else None,
+        "mtm": round(s.mtm) if s.mtm is not None else None,
+        "delta_units": s.delta_units,
+        "stop_room_pct": round(s.stop_room_pct, 1) if s.stop_room_pct is not None else None,
+        "stop_leg": s.stop_leg,
+        "unprotected": [l.tradingsymbol for l in s.unprotected],
+        "legs": [
+            {
+                "tradingsymbol": l.tradingsymbol,
+                "kind": l.kind,
+                "side": l.side,
+                "role": l.role,
+                "units": l.units,
+                "strike": l.strike,
+                "entry_price": l.entry_price,
+                "ltp": l.ltp,
+                "pnl": l.pnl,
+                "delta": l.delta,
+                "sl": l.sl,
+                "stop_room_pct": (round(l.stop_room_pct, 1)
+                                  if l.stop_room_pct is not None else None),
+            }
+            for l in s.legs
+        ],
     }
 
 

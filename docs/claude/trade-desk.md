@@ -1,29 +1,71 @@
-# Trade Desk (`/control`) — swipeable 4-tab dashboard
+# Trade Desk (`/control`) + the Book (`/book`) — the 4-tab dashboard
 
-Single page, single request — all 4 tabs are rendered server-side in one response and swiped between client-side (CSS `scroll-snap`, no per-tab network round-trip). Built this way because the page is used almost entirely on an iPhone: a bottom tab bar (`.tabbar`, fixed) plus horizontal swipe between panels replaced the old single long-scrolling page. Shipped 2026-07-22 (commit 4d5819d), superseding the earlier two-column `.grid2` layout.
+Four tabs, two pages. Home/Markets/Settings are panels of `/control`, rendered server-side in one response and swiped between client-side (CSS `scroll-snap`, no per-tab network round-trip). Built this way because the page is used almost entirely on an iPhone: a bottom tab bar (`.tabbar`, fixed) plus horizontal swipe between panels replaced the old single long-scrolling page. Shipped 2026-07-22 (commit 4d5819d), superseding the earlier two-column `.grid2` layout.
 
 | Tab | `#panel` id | Contents |
 |-----|------------|----------|
 | Home | `home` | Today P&L hero + sparkline, **Live Futures tape**, risk-guard meters, Open Positions (live greeks), Straddle Defense, Quick Trade panel |
-| Markets | `markets` | Payoff link card, Ad-hoc IV Probe (any F&O underlying, on demand) + Volatility & Intelligence tile grid for tracked scrips |
-| Settings | `settings` | Today's Schedule, Mode switches, Risk Controls (partial booking/entry wings), Kite Session, Background Jobs, Risk Parameters drawer |
-| More | `more` | Link-tiles to the rarely-used pages: Orders, GTTs, History, Alerts, Agents, Desk |
+| Markets | `markets` | Ad-hoc IV Probe (any F&O underlying, on demand) + Volatility & Intelligence — one ATM-IV tile per tracked scrip, agent verdict folded in |
+| Settings | `settings` | Today's Schedule, Mode (trade mode / venue / paper-live), Kite Session, the four generated switch groups (Programs, Protection, Hedging, Recording) — each hedging row carrying its own rebalance-trigger drawer — an Execution card (fair-price orders, read-only), Risk Parameters drawer |
+| Book | — | Its own page, `/book`. Five segments of the trade record: Positions, Orders, GTTs, Closed, Signals. Footer links: Payoff, IV Screen, IV by Hour, Order Flow, Agents, Desk |
 
-- `_status_strip(settings)` renders the emergency-stop banner + annunciator pill strip; `_shell()` calls it for **every** page (not just /control), so estop/paper/mode/session status is visible everywhere.
-- `_SWIPE_JS`: tab tap gives instant feedback (active class + `#swipe` height + `sessionStorage`/URL-hash persistence all update synchronously, not on scroll-settle) and also drives the native swipe; a `ResizeObserver` on each panel keeps `#swipe`'s height pinned to the active panel even as async content (live positions, commodity cards) changes its size after first paint — panels differ a lot in natural height (~280px More vs ~1950px Settings) and `align-items:flex-start` on the flex row stops them stretching to the tallest.
-- **The tab bar's `<a href='/control#tab'>` markup must render *before* `.wrap`'s content in `_shell()`** — an inline script inside `content` runs as the parser reaches it and can't see DOM nodes that appear later in the HTML source. When tabbar rendered after content, `_SWIPE_JS` captured an empty node list and tab-highlighting silently no-opped while everything else worked (confusing partial failure). `position:fixed` makes the early placement visually harmless.
+- `_status_strip(settings)` renders the emergency-stop banner + annunciator pill strip; `_shell()` calls it for **every** page (not just /control), so estop/paper/mode/session status is visible everywhere. Its feature pills come straight off `app/switches.py` (`strip_states`) and carry `data-strip='<key>'`, which is how `switch.js` repaints them when a row is toggled without a reload — before that the strip kept whatever state the page loaded with.
+- `swipe.js`: tab tap gives instant feedback (active class + `#swipe` height + `sessionStorage`/URL-hash persistence all update synchronously, not on scroll-settle) and also drives the native swipe; a `ResizeObserver` on each panel keeps `#swipe`'s height pinned to the active panel even as async content (live positions, commodity cards) changes its size after first paint — panels differ a lot in natural height (~700px Home vs ~1950px Settings) and `align-items:flex-start` on the flex row stops them stretching to the tallest.
+- **The tab bar's `<a href='/control#tab'>` markup must render *before* `.wrap`'s content in `shell.html`** — a script loaded inside `content` runs as the parser reaches it (the page scripts are plain `<script src>`, deliberately not `defer`, so they still execute where the inline blocks used to) and can't see DOM nodes that appear later in the HTML source. When tabbar rendered after content, `swipe.js` captured an empty node list and tab-highlighting silently no-opped while everything else worked (confusing partial failure). `position:fixed` makes the early placement visually harmless.
 - Toggle/update POSTs under `/control/*` still redirect to plain `/control` (unchanged); the swiped-to tab survives that reload via `sessionStorage`, not a server-side redirect target.
-- Orders and GTTs cross-link via a `.seg` control (`_book_seg`) instead of being separate tabs. Performance/scorecard/activity-feed content that used to live on /control now lives on `/history` (see `_performance_blocks`/`_scorecard_html`/`_activity_feed_html`, shared helpers next to `_shell`).
+- **Book is a tab that is not a panel.** `_TABS` entries carry their own href, so three of them point at `/control#<tab>` and Book points at `/book`. `swipe.js`'s click handler looks the tapped `data-tab` up with `names.indexOf` and returns on a miss, letting the link navigate — an earlier `idxOf` helper floored a miss to `0`, which would have made tapping Book scroll to Home.
+
+## Switch rows, the safety sheet and the paper/live flip
+
+- **Every on/off control is generated**, from `app/switches.py` via `_switch_rows(settings, extras=...)` — one `<div data-switch='key'>` per registry entry, grouped into a card per `GROUPS` entry. Chip pickers (EMA underlyings, orderflow symbols) and the defense Mode button ride along as `extras`, keyed by switch. Before this, 15 controls were hand-written blocks and five of them rendered **twice** on the same page, each copy computing its own label; `tests/test_switches.py` now asserts one row per key.
+- **A hedging row owns its thresholds.** A `Switch` carrying `tunables_slug` renders `_tunable_drawer(settings, slug)` immediately beneath its row: a `<details class='cfgd tuned'>` whose summary quotes the engine's first two knobs and whose body is that engine's `POST /control/hedge/{slug}` form. Until Sep 2026 these lived in a separate "Rebalance Triggers" section further down the tab, so every hedge appeared twice — once to say whether it runs, once to say what makes it fire — and the reader matched "NATURALGAS δ band" to "NATURALGAS · δ band" by eye. Both halves are still generated: `app/switches.py` owns the link, `app/hedge_tunables.py` owns the knobs.
+- **A group can carry one sentence of explanation**, from `switches.GROUP_NOTES[group]`, rendered as `.cnote` under the card title. The copy lives in the registry so a group and the sentence describing it cannot drift apart.
+- **Rows patch in place.** `switch.js` intercepts `.swform` submits, POSTs `/api/switch/{key}` with `on=true|false` (a desired state, not a flip, so a double-tap is idempotent) and rewrites the pill, subtitle, button and strip pill from the JSON reply. Any button reading **Stop** needs a second tap — it becomes "Sure?" for 4s first — because turning a hedge off leaves a live book unmanaged.
+- **Subtitles are computed, never typed.** Cadences come from `_cadence(interval_min, phase_min)` over the same config the scheduler registers with, and the window-straddle line is built from `WINDOW_STRADDLE_CFG`; the hand-typed versions had drifted from both.
+- **The top bar carries STOP on every page**, opening `_safety_sheet()` — stop new entries (or resume), flatten everything, close, in worsening order of consequence so a hurried tap lands on the mildest. Flatten arms on the first tap and auto-disarms after 5s, so no single gesture anywhere in the app liquidates. `POST /api/flatten` needs `confirm=FLATTEN`, engages the emergency stop **first**, then calls `eod_squareoff_job` for MCX and then NSE/NFO with `shorts_first=True`, so a half-completed flatten cannot keep taking entries. The sheet sits at z-index 120/121, above the 100 tab bar.
+- **Paper/Live is not a plain submit.** `POST /control/paper-mode/toggle` wants `confirm=PAPER|LIVE` naming the destination and returns 409 while `orders.open_legs()` reports any non-zero broker leg — or when `kite.positions()` cannot be read at all. Unreadable is not flat. The flip does not convert open rows, which keep their stamped `dry_run`; it converts everything placed *for* them afterwards, which is how a live short straddle ends up with a simulated wing.
+- **Quick Trade's log and pending-order cards are `hidden` until they have rows.** Two permanently empty tables were a third of Home's scroll height on a phone.
 
 ## Styling & JS infrastructure
 
-- `_CSS` in app/main.py is a design-token system (CSS custom properties on `:root`, dark mode via `prefers-color-scheme`). Legacy class contracts (.card .ct .pill .btn .mr .mdr .rail .feed .sct …) are kept so /orders, /gtts, /history inherit the skin without markup changes.
+- `app/static/app.css` is a design-token system (CSS custom properties on `:root`, dark mode via `prefers-color-scheme`). Legacy class contracts (.card .ct .pill .btn .mr .mdr .rail .feed .sct …) are kept so the Book and the standalone pages inherit the skin without markup changes.
 - `_shell` = single frosted sticky topbar (`.topbar/.tb-*`), adaptive theme-color metas, `xl=True` kwarg → 1200px wrap.
-- Charts (day sparkline, equity curve, volatility grid `_VOL_GRID_JS`) read CSS variables at draw time and redraw on theme change. The grid pulls `/commodity-agents/{c}/iv-history` per scrip plus `/recommendations` once (both need the zb_session cookie — 401 when logged out).
+- Charts (day sparkline, equity curve, volatility grid `vol-grid.js`) read CSS variables at draw time and redraw on theme change. The grid pulls `/commodity-agents/{c}/iv-history` per scrip plus `/recommendations` once (both need the zb_session cookie — 401 when logged out).
 
-## Markets tab — ad-hoc IV probe (`app/iv_adhoc.py` + `_IV_ADHOC_JS`)
+## Where the markup lives
 
-Top card on the Markets panel. User types any F&O underlying → POST `/control/iv-adhoc/fetch` enqueues a job and 302s back to `/control?adhoc=<key>#markets`. On page render a `#adhoc-result[data-key]` placeholder is emitted; `_IV_ADHOC_JS` polls `/control/iv-adhoc/status.json?key=…` every 2s and swaps in the PNG (served by `/control/iv-adhoc/plot.png?key=…`) plus stats + CSV download link when the job flips to `ok`.
+The page is still assembled in Python — routes build cards from live broker state
+— but the parts that are pure markup or pure browser code are files now:
+
+| | |
+|---|---|
+| `app/templates/shell.html` | topbar, safety sheet, tab bar, `.wrap` — everything `_shell()` used to concatenate |
+| `app/templates/safety_sheet.html` | the panic drawer |
+| `app/templates/trade_sheet.html` | the order box: floating button, scrim, bottom sheet |
+| `app/templates/trade_log.html` | what the sheet did — session log + open limit orders |
+| `app/templates/agents_*.html` | Agents dashboard / Analyze / Desk, formerly a second PWA |
+| `app/static/app.css` | the whole design-token system, one cached file instead of ~24 KB per page view |
+| `app/static/*.js` | `swipe`, `switch`, `control-live`, `book`, `inbox`, `vol-grid`, `safety`, `trade-sheet`, `quick-trade`, `agents-*` |
+
+`app/render.py` holds the Jinja2 environment (autoescaping on; a route marks
+pre-built markup with `render.safe()`). `app/assets.py` puts a content hash in
+every asset URL, which is what lets them be served `immutable` for a year — a
+changed file gets a changed URL, an unchanged file keeps the browser's copy.
+The service worker's cache name carries that fingerprint too, so a deploy that
+changes the stylesheet produces a different worker body; without that, browsers
+see an identical worker, skip the install and keep serving the old CSS.
+
+The three agent pages render inside `_shell` now rather than as standalone
+documents with their own manifest and worker. Each one's original stylesheet is
+scoped to a `.ag-dash` / `.ag-analyze` / `.ag-desk` wrapper, because all three
+defined `.row`, `.badge` and bare `button` differently and would otherwise
+overwrite each other and app.css. `/commodity-agents/sw.js` still answers, with
+a worker whose only job is to unregister itself and drop its caches, so phones
+that installed the old PWA clean up when they are next opened.
+
+## Markets tab — ad-hoc IV probe (`app/iv_adhoc.py` + `static/iv-adhoc.js`)
+
+Top card on the Markets panel. User types any F&O underlying → POST `/control/iv-adhoc/fetch` enqueues a job and 302s back to `/control?adhoc=<key>#markets`. On page render a `#adhoc-result[data-key]` placeholder is emitted; `static/iv-adhoc.js` polls `/control/iv-adhoc/status.json?key=…` every 2s and swaps in the PNG (served by `/control/iv-adhoc/plot.png?key=…`) plus stats + CSV download link when the job flips to `ok`.
 
 - Concurrency: `app/iv_adhoc.py` uses a **single-worker ThreadPoolExecutor** so multiple simultaneous /control users don't stampede Kite's 3-req/sec quote quota. Successful jobs cache for 30 min per `(symbol, days, strikes)` triple — identical fetches within that window return the cached PNG immediately.
 - Instrument-dump cache: NFO+NSE CSVs re-download at most hourly (module-level `_instr_cache`). First `/control` render after a container restart pays the ~1s cold-cache cost.
@@ -31,13 +73,13 @@ Top card on the Markets panel. User types any F&O underlying → POST `/control/
 - Distinct from `app/iv_scanner.py` (cron-driven top-of-book cross-scrip screener at `/iv`) — the ad-hoc probe is user-initiated, per-underlying, and back-solves *historical* candles rather than the current quote.
 - Failure mode: the fetch route validates `symbol` is alphanumeric and enqueues; deep errors (symbol not in F&O, empty chain, stale Kite session) surface via `job.status="error"` and `job.error`, which the JS renders in the `.ah-err` banner.
 
-## Markets tab — volatility grid (`_VOL_GRID_JS`)
+## Markets tab — volatility grid (`vol-grid.js`)
 
 Small multiples + detail-on-demand, replacing the old single chart with its scrip dropdown. Every entry in `COMMODITY_AGENTS_COMMODITIES` gets a tile; the skeletons are server-rendered (`_VOL_LABELS` supplies display names, unlabelled scrips fall back to the raw key) and JS only fills `[data-r=…]` hooks, so the panel has its final shape before any fetch lands.
 
 - **Collapsed** = bare trend-coloured sparkline, no axes/grid/date labels — at the ~150px a two-up phone grid allows, chrome would eat the line. Header shows the verdict pill; the trend pill shows the 24h delta alone (colour already carries direction, and pairing an arrow with a signed number reads as a double negative — note the two can legitimately disagree, e.g. a green `−0.0 pts` when the EMA turns up on a flat day).
 - **Expanded** (`.vgt.on`, `grid-column:1/-1`) = the full axed chart with drag-zoom and tooltip, the stats readout, the agent's reasoning, and **Approve / Reject**. **All six start expanded and stack one below the other** (2026-11-08, user request — the full chart is the useful view). A header tap folds/unfolds just that tile, remembered in `localStorage['vg-closed']`; a collapsed tile expands on any tap, an expanded one only via `.vgt-h`, so dragging the chart or reaching for Approve can't fold it away. **Reset zoom** (shown only while a chart is zoomed) and a double-tap return to the full range without collapsing. Expanded canvases are `touch-action:none` and **direction-locked**: the first 8 px of a touch decide select (sideways) or scroll (vertical) for the whole gesture; scroll mode moves the page with `window.scrollBy` and a short momentum glide. (`pan-y` was tried 2026-11-08 and reverted: iOS claimed any drag that drifted vertically and cancelled the selection half-way.)
-- **Commodity Intelligence was merged in, not moved.** It showed ATM IV / IV trend / VRP for the same six scrips the chart already plotted, and re-fetched `iv-history?limit=40` per scrip to do it. Full agent detail still lives at `/commodity-agents/dashboard` (linked from More).
+- **Commodity Intelligence was merged in, not moved.** It showed ATM IV / IV trend / VRP for the same six scrips the chart already plotted, and re-fetched `iv-history?limit=40` per scrip to do it. Full agent detail still lives at `/commodity-agents/dashboard` (linked from the Book's footer).
 - Action buttons only ever render inside `.vgt-x`, which is `display:none` while collapsed — a money button is never one stray tap from a sparkline. The POST still needs a second confirming tap (`confirm_token`).
 - `limitFor(rangeDays)` scales the fetch to the range (300/800/1600/2000) instead of always pulling 2000 — six tiles × 2000 rows on a phone was the alternative. The cache is keyed by scrip **and** limit, so widening the range refetches.
 - **Redraw after expand is synchronous, not `requestAnimationFrame`.** The `.on` class is already applied to layout, so reading `clientWidth/Height` yields the new box; a rAF callback never fires at all if the page isn't compositing, which leaves the expanded tile stretching its 62px sparkline bitmap over 190px. rAF stays only in the coalescing `redraw()` used by the ResizeObserver and theme-change paths.
@@ -53,6 +95,137 @@ Small multiples + detail-on-demand, replacing the old single chart with its scri
 ## Browser-pane testing quirk
 
 `swipe.scrollTo({behavior:'smooth'})` doesn't reliably animate in the Claude Browser pane's automated rendering context (direct `scrollLeft=` assignment always works; second+ smooth calls sometimes never progress). Harness quirk, not a Safari issue — the instant-feedback design sidesteps it.
+
+## The Book (`/book`)
+
+One page, five segments, one filter bar. Before this the same record was five
+pages — `/orders`, `/gtts`, `/history`, `/dashboard` and the Home positions
+card — with five table vocabularies, five day-filter bars, no way to ask "only
+CRUDEOILM", and a bottom tab whose whole job was holding links to them.
+
+| `?seg=` | Rows | Built by |
+|---|---|---|
+| `positions` | Open legs, grouped into structures | `book.js`, client-side, from `/commodity-agents/portfolio-greeks` |
+| `orders` | Every order beside the position, stop and outcome it became | `_seg_orders` |
+| `gtts` | GTT rows beside their live Kite status | `_seg_gtts` |
+| `closed` | Closed trades + the 90-day review (performance tiles, equity curve, heatmap, scorecard, 48h feed) | `_seg_closed` |
+| `signals` | The raw TradingView webhook log | `_seg_signals` |
+
+- **The four old URLs 302 into it** (`/orders`→`orders`, `/gtts`→`gtts`,
+  `/history`→`closed`, `/dashboard`→`signals`), carrying `?days=` through. They
+  have to keep answering: they are in installed home screens and were in the
+  service worker's cached shell. 302 not 301 so a later change of address is
+  not cached forever in someone's browser. `_sw_js()`'s shell is
+  `["/control", "/book"]` now.
+- **Filter chips are built from the rows in view**, never from a configured
+  list — a chip cannot offer a filter that comes back empty. The underlying is
+  read off the tradingsymbol's leading `[A-Z&-]+` run (`_sym_underlying`)
+  rather than joined against `instruments`, which would drop any symbol the
+  daily refresh has not seen yet. Comparison is exact, never a prefix: rule 6's
+  trap (`CRUDEOIL` prefixes `CRUDEOILM`) applies here too.
+- **Every segment is a real URL**, so filters bookmark and the back button
+  works; the day and underlying chips are `<a>`, not buttons.
+- **One table shape** (`_book_table`) — card, title, `.booktw` horizontal
+  scroller, empty state, footer note. Nine columns never fit a phone, so the
+  table scrolls inside its card rather than the page scrolling sideways.
+
+## Structures — open positions, grouped (`app/structures.py`)
+
+- **Pure.** No session, no kite, no quote: the caller assembles `Leg` records
+  from data it already holds and calls `group()`. That is what lets the Book
+  show the whole open book without a single extra Kite call — the legs ride the
+  one `kite.quote()` round `/commodity-agents/portfolio-greeks` already does.
+- **The grouping key is `(underlying, expiry, program)`.** `program_of()`
+  collapses per-trade-unique `strategy_id`s (`voice_ab12cd`, `straddle_9f0e1d`,
+  a bare epoch from TradingView) into the engine that placed them; the
+  scorecard buckets closed trades with the same function, so a structure and
+  its scorecard row can never disagree about which engine owns a trade.
+- **Wings do not rename a structure.** A short straddle with protection reads
+  "Short strangle (wings on)", not "4-leg position": the reader is looking for
+  what is short. Any ACTIVE `HedgeAction` symbol counts as a wing — the
+  `trigger="entry"` value from rule 8 governs which engine may unwind a wing,
+  not how it is displayed.
+- **`book.js` is the one renderer.** It draws into `#pos-wrap`, so the Home
+  card and the Book's Positions segment cannot show different books, and it
+  publishes the payload it fetched as a `zb:book` CustomEvent — `control-live.js`
+  subscribes for the Today hero instead of fetching the same JSON again. The
+  agents Desk shows the aggregate (per-straddle delta, book greeks, margin) and
+  links here for the legs.
+
+## Inbox — one queue for every pending decision (`app/inbox.py`)
+
+Three engines ask for a human yes or no, and each used to ask somewhere else: a
+wing hedge on the Straddle Defense card, a voice order in Quick Trade, a
+commodity recommendation on its own agents page. Three inboxes means the one
+you are not looking at is the one that expires — and all three expire (voice
+token 60s, hedge proposal minutes, recommendation with its session).
+
+`collect(session)` returns `PendingDecision` rows from all three, sorted
+soonest-deadline-first. The card renders at the **top of the Home panel**,
+above the Today hero: the hero is the first thing you read, but it is never the
+first thing you must answer.
+
+- **The surface merged, the backends did not.** Each `PendingDecision` carries
+  a `Decide` describing how its answer travels back — the same endpoint, the
+  same confirm token, the same audit row as before. Nothing in `inbox.py` can
+  approve anything itself.
+- **Hedge decisions stay `<form>` posts** so they work with JavaScript off, as
+  they always have. Voice and agent decisions are JSON endpoints; those buttons
+  carry their body in `data-ibx-body` and `static/inbox.js` posts it. The agent
+  flow's two-step confirm token is issued and spent inside one tap — the second
+  tap its own page asks for is the Inbox row, which already states the trade.
+- **A vetoed recommendation is listed but blocked.** `/commodity-agents/decision`
+  409s a risk-vetoed approve, so the button renders disabled with the reason on
+  it rather than as one that always fails.
+- **One broken source never takes the page down.** Each collector is wrapped;
+  a failure is logged and skipped. An inbox missing one source still shows the
+  other two.
+- **The badge is on every page.** `inbox.js` loads from `shell.html`, polls
+  `GET /api/inbox` every 20s, and paints both the Home tab badge and a pill in
+  the annunciator strip. `/api/inbox` returns counts and headlines only — never
+  a confirm token. `/control` seeds `window.__inbox` so the badge is right
+  before the first poll lands.
+- **No new Kite traffic**: all three collectors read DB rows and in-process
+  state.
+
+Four surfaces used to POST `/commodity-agents/decision`, each with its own
+two-tap confirm token: the Markets tiles, the agents dashboard, the Analyze
+page and the desk. They state the verdict and link to the Inbox now —
+`static/inbox.js` is the only file in the app that posts that endpoint, and
+`tests/test_main.py::test_no_page_but_the_inbox_carries_its_own_approve`
+asserts it stays that way.
+
+## Trade sheet — the order box behind a floating button
+
+Quick Trade was a card at the foot of the Home panel: below the risk meters,
+the positions list and the defense card. That is a long scroll to place an
+order, and a lot of permanent screen for something used ten seconds at a time.
+It is a bottom sheet now, opened by a floating button that clears the tab bar.
+
+- **Page chrome, not a Home card.** `trade_sheet.html` renders after the
+  carousel, so the button is one tap away from Markets too — which is where
+  you decide you want an order. The session log and open limit orders stay on
+  the Home panel as `trade_log.html`: a log you must open a sheet to read is a
+  log nobody reads.
+- **The order flow is untouched.** Same parse step, same confirmation with its
+  countdown, same execute. `quick-trade.js` addresses everything by id, so the
+  markup was re-parented rather than rewritten. `trade-sheet.js` only decides
+  when the sheet is on screen, and loads first so `window.zbTrade` exists
+  before the Markets tiles are drawn.
+- **"Trade" on a Markets tile prefills the symbol and stops there.** A button
+  that pre-composed "sell short straddle on CRUDEOILM" would put a direction
+  and a strategy in the box on one tap; the parse step exists to read what the
+  trader meant, not to confirm what a button assumed. It also never overwrites
+  a half-typed order.
+- **Two drawers, one geometry.** `.sheet` / `.sheet-scrim` are shared with the
+  safety sheet (z-index 121/120, above the tab bar's 100); the trade sheet adds
+  `.sheet-tall` for a capped-height scroll. `.wrap:has(.fab)` adds the bottom
+  padding the floating button needs — where `:has()` is unsupported the page
+  simply keeps its old padding.
+- **The Markets tiles no longer approve.** A recommendation is answered in the
+  Inbox; the tile states the verdict and links there. `vgDecide` and its
+  two-step token are gone from `vol-grid.js`.
+
 
 ## Live futures tape (`app/live_tape.py`, Home tab) and `/payoff` (`app/payoff.py`)
 

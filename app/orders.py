@@ -322,6 +322,19 @@ def is_position_open(
     return (False, 0)
 
 
+def open_legs(kite_client: Any) -> list[dict]:
+    """Every broker leg with a non-zero net quantity.
+
+    The DB `Position` table drifts from the broker in both directions, so a
+    "is the book flat" question is only answerable against positions().
+    Raises rather than guessing: a caller gating a mode change on flatness must
+    refuse on an unreadable book, not assume the friendly answer.
+    """
+    positions = kite_client.positions()
+    return [p for p in (positions.get("net", []) or [])
+            if int(p.get("quantity", 0) or 0) != 0]
+
+
 def square_off(
     kite_client: Any,
     instrument: Instrument,

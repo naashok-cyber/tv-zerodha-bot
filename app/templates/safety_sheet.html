@@ -1,0 +1,28 @@
+{#
+  The panic drawer, on every page behind the top-bar STOP button.
+
+  Three controls in worsening order of consequence, because a hurried tap lands
+  nearest the top: stop new entries, flatten the book, close the sheet. Flatten
+  is guarded by a second tap on a button that has to change its own label first
+  (safety.js), so no single gesture anywhere in the app can liquidate.
+#}
+<div class="sheet-scrim" id="safety-scrim" hidden></div>
+<div class="sheet" id="safety-sheet" role="dialog" aria-modal="true" aria-label="Safety controls" hidden>
+<div class="sheet-grab"></div>
+<div class="sheet-t">Safety</div>
+<form method="post" action="/control/emergency-stop/toggle" style="margin:0">
+{% if estop %}
+<button class="btn bfull bg2" type="submit">&#x2714; Resume trading</button>
+{% else %}
+<button class="btn bfull br2" type="submit">&#x26D4; Stop new entries</button>
+{% endif %}
+</form>
+{% if estop %}
+<div class="sheet-n">Entries are blocked. Open positions keep running &mdash; their stops, targets and hedges are untouched.</div>
+{% else %}
+<div class="sheet-n">Blocks every new entry. Open positions keep running.</div>
+{% endif %}
+<button class="btn bfull br2" id="flatten-btn" type="button" data-armed="0">&#x1F6D1; Flatten everything</button>
+<div class="sheet-n">Cancels every GTT and market-exits every live leg, short legs first. Also stops new entries. Paper positions are left to the paper monitor.</div>
+<button class="btn bfull bm" id="safety-close" type="button">Close</button>
+</div>

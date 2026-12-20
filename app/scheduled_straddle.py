@@ -93,6 +93,12 @@ def run_scheduled_straddle(
     from app.storage import Alert
     from app.voice.straddle import validate_straddle
 
+    if not state.is_scheduled_straddle_enabled(
+        getattr(settings, "SCHEDULED_STRADDLE_ENABLED", False)
+    ):
+        log.info("[sched_straddle] %s: disabled at /control — skipping", underlying)
+        return
+
     if state.get_session_invalid():
         log.warning("[sched_straddle] %s: session invalid — skipping", underlying)
         return

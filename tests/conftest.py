@@ -40,6 +40,10 @@ def reset_app_state():
         state._CRUDEOILM_FMOVE_HEDGE_ENABLED_OVERRIDE = None
         state._NG_FMOVE_HEDGE_ENABLED_OVERRIDE = None
         state._SILVERM_HEDGE_ENABLED_OVERRIDE = None
+        state._BNF_HEDGE_ENABLED_OVERRIDE = None
+        state._BNF_STOP_LOSS_ENABLED_OVERRIDE = None
+        state._GOLDM_HEDGE_ENABLED_OVERRIDE = None
+        state._SCHEDULED_STRADDLE_ENABLED_OVERRIDE = None
 
     _clear()
     yield

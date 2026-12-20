@@ -596,9 +596,7 @@ def _run_impl(settings: Any, session_factory: Any) -> None:
     from app.orders import throttled_quote_call
     from app.storage import Instrument
 
-    if not state.is_goldm_hedge_enabled(
-        getattr(settings, "GOLDM_HEDGE_ENABLED", False)
-    ):
+    if not state.is_goldm_hedge_enabled(getattr(settings, "GOLDM_HEDGE_ENABLED", False)):
         return
     if state.is_emergency_stop():
         log.debug("%s emergency stop — skipping", _LOG_PREFIX)

@@ -1,0 +1,54 @@
+{#
+  Quick Trade, as a bottom sheet behind a floating button.
+
+  It used to be a card at the foot of the Home panel: below the risk meters,
+  the positions list and the defense card, which is a long way to scroll to
+  place an order and an odd amount of screen for something you use for ten
+  seconds at a time. As a sheet it is one tap from anywhere on /control and
+  takes no vertical space when it is closed.
+
+  Nothing about the order flow changed — the same parse step, the same
+  confirmation with its own countdown, the same execute. quick-trade.js owns
+  all of it and addresses these elements by id, so the markup below is the
+  original, re-parented.
+#}
+<button class="fab" id="qt-open" type="button" aria-label="Quick trade">
+<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+<span>Trade</span>
+</button>
+<div class="sheet-scrim" id="qt-scrim" hidden></div>
+<div class="sheet sheet-tall" id="qt-sheet" role="dialog" aria-modal="true" aria-label="Quick trade" hidden>
+<div class="sheet-grab"></div>
+<div class="sheet-t">Quick Trade &#x26A1;</div>
+<div id="qt-input-area">
+<textarea id="qt-text" rows="2" style="width:100%;font-size:17px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;resize:none;font-family:inherit;background:var(--surface2);color:var(--ink);-webkit-appearance:none;transition:border-color .2s;margin-bottom:10px;display:block" placeholder="Type or dictate your trade &#x2014; e.g. buy one lot NIFTY ATM call"></textarea>
+<div id="qt-err" style="display:none;background:var(--loss-soft);color:var(--loss);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:10px"></div>
+<button id="qt-parse-btn" class="btn bp bfull">Parse Trade</button>
+</div>
+<div id="qt-confirm" style="display:none;padding-top:14px;margin-top:14px;border-top:1px solid var(--line-soft)">
+<div id="qt-summary" style="font-size:17px;font-weight:600;color:var(--ink);line-height:1.5;margin-bottom:8px"></div>
+<div id="qt-confidence" style="font-size:.82em;color:var(--ink2);margin-bottom:10px"></div>
+<div id="qt-low-conf-warn" style="display:none;background:var(--warn-soft);color:var(--warn);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px">&#x26A0;&#xFE0F; Low confidence parse &#x2014; review carefully before executing</div>
+<div id="qt-double-warn" style="display:none;background:var(--loss-soft);color:var(--loss);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px">&#x26A0;&#xFE0F; EXIT / SQUARE-OFF detected &#x2014; this will close positions. Double-check.</div>
+<div id="qt-limit-info" style="display:none;background:var(--accent-soft);color:var(--accent);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px"></div>
+<div id="qt-straddle-report" style="display:none;background:var(--surface2);border:1px solid var(--line-soft);border-radius:8px;padding:10px 12px;font-size:.78em;font-family:'SF Mono',Menlo,Consolas,monospace;white-space:pre-wrap;color:var(--ink);margin-bottom:8px;line-height:1.55"></div>
+<div id="qt-straddle-warn" style="display:none;background:var(--warn-soft);color:var(--warn);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px">&#x26A0;&#xFE0F; Spread threshold exceeded &#x2014; tap Force Execute to proceed anyway, or Cancel.</div>
+<div id="qt-confirm-err" style="display:none;background:var(--loss-soft);color:var(--loss);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px"></div>
+<div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+<button id="qt-exec-btn" class="btn bg2" style="flex:1;min-width:130px;padding:14px;font-size:.9em">Execute Trade</button>
+<button id="qt-cancel-btn" class="btn bm" style="flex:1;min-width:100px;padding:14px;font-size:.9em">Cancel</button>
+</div>
+<div style="display:flex;align-items:center;justify-content:space-between;min-height:28px">
+<div id="qt-timer" style="font-size:.76em;color:var(--ink3);font-variant-numeric:tabular-nums"></div>
+<button id="qt-reparse-btn" class="btn bn" style="display:none;font-size:.76em;padding:6px 12px">Re-parse &#x21BA;</button>
+</div>
+</div>
+<div id="qt-result" style="display:none;padding-top:14px;margin-top:14px;border-top:1px solid var(--line-soft)"></div>
+<div style="border-top:1px solid var(--line-soft);margin-top:14px;padding-top:12px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+<div id="qt-channel-status" style="font-size:.8em;color:var(--ink3)">Checking channel&#x2026;</div>
+<button id="qt-toggle-channel-btn" class="btn bg2" style="font-size:.76em;padding:6px 14px;display:none">Enable Channel</button>
+</div>
+<button class="btn bfull bm" id="qt-close" type="button" style="margin-top:12px">Close</button>
+</div>
+{{ script('trade-sheet.js') }}
+{{ script('quick-trade.js') }}

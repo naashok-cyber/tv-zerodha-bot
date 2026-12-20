@@ -3,7 +3,8 @@
 This module is deliberately thin. The band engine lives in `app/hedge_core.py`
 and each scrip owns its own spec module:
 
-    app/ng_delta_hedge.py         NATURALGAS — spec + the NG-gated one-shots
+    app/ng_delta_hedge.py         NATURALGAS — spec, the NG-gated one-shots,
+                                  and the BANKNIFTY stop-loss on its own gate
     app/crudeoilm_delta_hedge.py  CRUDEOILM  — spec (band-based hedger)
 
 **Never split this into one cron per underlying.** APScheduler's `max_instances`
@@ -19,9 +20,11 @@ Each tick:
   2. Build the enabled specs. Each resolves its live thresholds from
      `app/hedge_tunables.py`, so a /control edit lands on this rebalance.
   3. Cadence gate (`_is_due`) — NG every 2 min at odd minutes, CRUDEOILM every
-     5 min at :02. A spec crowded out last tick carries over and is forced.
+     5 min at :02. A spec crowded out last tick carries over and is forced. The
+     BANKNIFTY stop-loss keeps the odd minutes it inherited from NG's spec, but
+     on its own gate, so it survives every band hedge being switched off.
   4. ONE `kite.positions()` call, shared by everything below.
-  5. NG's one-shot helpers (half-exit / BNF stop-loss / straddle ladder).
+  5. The BANKNIFTY stop-loss, then NG's one-shots (half-exit / straddle ladder).
   6. `hedge_core.process_underlying` per due spec, with **at most one placing
      orders per tick** — bounds tick duration and stops two books competing for
      the same margin.
@@ -126,7 +129,15 @@ def run_delta_hedge_job(settings: Any, session_factory: Any) -> None:
         return
 
     specs = _build_specs(settings)
-    if not specs:
+    # The BANKNIFTY stop-loss is not a band hedge. It rides this tick only
+    # because the tick already holds a positions() payload, and it used to sit
+    # behind the NG toggle for the same accident of history — which meant
+    # switching the gas hedge off silently disarmed a stop-loss on the index
+    # book. It has its own switch now, and the job stays awake for it even when
+    # every band hedge is off. Resolved here and nowhere else: the gate is a
+    # single read per tick, so a flip mid-tick cannot half-apply.
+    bnf_armed = state.is_bnf_stop_loss_enabled(settings.BNF_STOP_LOSS_ENABLED)
+    if not specs and not bnf_armed:
         log.debug("%s no underlyings enabled — skipping", _LOG_PREFIX)
         return
 
@@ -140,7 +151,11 @@ def run_delta_hedge_job(settings: Any, session_factory: Any) -> None:
     ]
     if requested:
         log.info("%s live-price wake for %s", _LOG_PREFIX, sorted(requested))
-    if not due:
+    # Odd minutes: the cadence the stop-loss has always run on, inherited from
+    # NG's interval-2 phase-1 spec. Keeping it means the positions() fetch
+    # pattern is unchanged while NG is enabled, and predictable when it is not.
+    bnf_due = bnf_armed and now.minute % 2 == 1
+    if not due and not bnf_due:
         log.debug("%s nothing due at :%02d — specs=%s", _LOG_PREFIX, now.minute,
                   [f"{s.name}/{s.interval_min}m+{s.phase_min}" for s in specs])
         return
@@ -157,9 +172,14 @@ def run_delta_hedge_job(settings: Any, session_factory: Any) -> None:
         log.warning("%s kite.positions() failed: %s", _LOG_PREFIX, exc)
         return
 
+    # The stop-loss goes first and on its own gate: it is the only control here
+    # that exists to stop a loss, so nothing else on the tick gets to skip it.
+    if bnf_due:
+        with session_factory() as session:
+            ng_delta_hedge.maybe_bnf_stop_loss(settings, session, kite, positions)
+
     # One-shots run once per tick, not once per due spec — they scan this same
-    # positions payload and would otherwise fire N times. Still gated on the NG
-    # toggle, which is what has governed them since they were written.
+    # positions payload and would otherwise fire N times.
     if state.is_ng_hedge_enabled(settings.NG_DELTA_HEDGE_ENABLED):
         with session_factory() as session:
             if ng_delta_hedge.run_one_shots(settings, session, kite, positions):

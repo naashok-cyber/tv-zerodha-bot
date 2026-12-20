@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -23,6 +24,29 @@ from app.config import IST, get_settings
 from app.storage import Base
 
 TOKEN = "test-admin-token"
+
+_APP = Path(__file__).resolve().parents[1] / "app"
+
+
+def page_source(name: str) -> str:
+    """One agent page's markup, script and stylesheet, read back as one string.
+
+    Each page used to be a single Python constant, and the assertions below
+    still describe the page as a whole: the ticker chips live in the markup, the
+    polling loop in the script, the stage dots in the stylesheet. Reading the
+    three files back together keeps those assertions pointed at the page rather
+    than at whichever file a line happens to sit in today.
+    """
+    return "".join((
+        (_APP / "templates" / f"agents_{name}.html").read_text(encoding="utf-8"),
+        (_APP / "static" / f"agents-{name}.js").read_text(encoding="utf-8"),
+        (_APP / "static" / f"agents-{name}.css").read_text(encoding="utf-8"),
+    ))
+
+
+def page_html(response) -> str:
+    """The rendered body of a page route, which now returns an HTMLResponse."""
+    return response.body.decode()
 
 
 # ── fixtures ─────────────────────────────────────────────────────────────────
@@ -135,21 +159,41 @@ class TestNotify:
 
 class TestDashboardAssets:
     def test_dashboard_html(self):
-        html = routes.dashboard_page()
+        html, src = page_html(routes.dashboard_page()), page_source("dashboard")
         assert "Commodity Agents" in html
-        assert "X-Admin-Auth-Token" not in html      # no credential in the browser
-        assert "/login?next=" in html                # 401 → session sign-in
-        assert "TAP AGAIN to confirm" in html        # two-step UI present
+        assert "X-Admin-Auth-Token" not in html + src  # no credential in the browser
+        assert "/login?next=" in src                   # 401 → session sign-in
+        # The two-tap confirm moved with the decision itself: recommendations
+        # are answered in the Inbox on /control, and this page links there.
+        assert "Answer in Inbox" in src
+        assert "confirm_token" not in src
 
-    def test_manifest(self):
-        resp = routes.manifest()
-        data = json.loads(resp.body)
-        assert data["start_url"] == "/commodity-agents/dashboard"
-        assert data["display"] == "standalone"
+    def test_pages_render_inside_the_zerobot_shell(self):
+        """No second PWA: one manifest, one tab bar, one panic button.
 
-    def test_service_worker(self):
-        resp = routes.service_worker()
-        assert resp.media_type == "application/javascript"
+        These three pages were an installable app of their own, which meant a
+        second icon on the home screen and — the part that mattered — three
+        pages with no STOP button on them.
+        """
+        for page in (routes.dashboard_page(), routes.analyze_page(), routes.desk_page()):
+            html = page_html(page)
+            assert 'href="/manifest.json"' in html
+            assert "/commodity-agents/manifest.json" not in html
+            assert 'id="safety-open"' in html
+            assert html.count('data-tab=') == 4
+            assert "/auth/logout" in html
+
+    def test_service_worker_only_unregisters_itself(self):
+        """Phones that installed the old PWA still fetch this URL to update the
+        worker they hold. A 404 would leave that worker in place forever; this
+        body drops its caches and unregisters, so the install cleans itself up
+        the next time it is opened.
+        """
+        body = routes.service_worker().body.decode()
+        assert routes.service_worker().media_type == "application/javascript"
+        assert "registration.unregister()" in body
+        assert "caches.delete" in body
+        assert "addAll" not in body
 
 
 # ── decision flow ────────────────────────────────────────────────────────────
@@ -281,10 +325,10 @@ class TestBacktest:
 
 class TestAnalyzeSupport:
     def test_analyze_page_served(self):
-        html = routes.analyze_page()
+        html, src = page_html(routes.analyze_page()), page_source("analyze")
         assert "Analyze a ticker" in html
         assert "NATURALGAS" in html and "BANKNIFTY" in html
-        assert "/runs/latest" in html          # progress polling wired
+        assert "/runs/latest" in src           # progress polling wired
 
     def test_latest_run_reports_stages(self, db_factory, settings_paper):
         now = datetime.now(IST)
@@ -379,10 +423,9 @@ class TestIvHistory:
         assert out["run"]["analytics"]["vrp"]["vrp_pts"] == 4.2
 
     def test_analyze_page_has_analytics_ui(self, settings_paper):
-        from app.commodity_agents.dashboard import ANALYZE_HTML
-        assert "iv-history" in ANALYZE_HTML          # chart endpoint wired
-        assert "renderAnalytics" in ANALYZE_HTML
-        assert "Vol analytics" in ANALYZE_HTML
+        assert "iv-history" in page_source("analyze")          # chart endpoint wired
+        assert "renderAnalytics" in page_source("analyze")
+        assert "Vol analytics" in page_source("analyze")
 
 
 # ── journal, calibration, portfolio greeks, briefing ─────────────────────────
@@ -614,6 +657,125 @@ class TestPortfolioGreeks:
         assert abs(st["net_delta_per_lot"]) < 0.15       # ATM straddle ~ neutral
         assert book["totals"]["net_theta_per_day"] > 0   # short premium collects theta
 
+        # …and the same two legs arrive already grouped into one position
+        assert len(book["structures"]) == 1
+        s0 = book["structures"][0]
+        assert s0["label"] == "Short straddle"
+        assert s0["underlying"] == "GOLDM"
+        assert len(s0["legs"]) == 2
+        # no Alert row backs these orders — the outer join must still return
+        # them rather than shrinking the book to nothing
+        assert s0["program"] == "manual"
+
+    def test_credit_and_stop_room_come_back_on_the_structure(
+            self, db_factory, settings_paper):
+        """Sold 900 + 700 on a GOLDM straddle (10 units a lot); the PE's stop
+        is the nearer of the two, so it is the one the row must name."""
+        from app.commodity_agents.portfolio import compute_portfolio_greeks
+        now = datetime.now(IST)
+        expiry = now.date() + timedelta(days=21)
+        with db_factory() as s:
+            for i, (sym, itype) in enumerate((("GOLDM26JUL72000CE", "CE"),
+                                              ("GOLDM26JUL72000PE", "PE"))):
+                s.add(Instrument(instrument_token=9301 + i, exchange_token=9301 + i,
+                                 tradingsymbol=sym, name="GOLDM", expiry=expiry,
+                                 strike=72000.0, tick_size=0.5, lot_size=1,
+                                 instrument_type=itype, segment="MCX", exchange="MCX"))
+            o1 = _mk_order(s, 1, "GOLDM26JUL72000CE")
+            o2 = _mk_order(s, 1, "GOLDM26JUL72000PE")
+            o1.fill_price, o2.fill_price = 900.0, 700.0
+            p1 = _mk_position(s, o1, itype="CE")
+            p2 = _mk_position(s, o2, itype="PE")
+            p1.current_sl, p2.current_sl = 1800.0, 900.0
+            s.commit()
+
+        kite = MagicMock()
+        kite.quote.return_value = {
+            "MCX:GOLDM26JUL72000CE": {"last_price": 1000.0},
+            "MCX:GOLDM26JUL72000PE": {"last_price": 800.0},
+        }
+        kite.ltp.return_value = {}
+        with db_factory() as s:
+            book = compute_portfolio_greeks(s, kite, settings_paper, now=now)
+
+        s0 = book["structures"][0]
+        assert s0["credit"] == (900 + 700) * 10          # GOLDM is 10 units a lot
+        assert s0["mtm"] == -(100 + 100) * 10            # both legs moved against
+        assert s0["stop_leg"] == "GOLDM26JUL72000PE"     # 12.5% vs the CE's 80%
+        assert s0["stop_room_pct"] == 12.5
+        assert s0["paper"] is True
+
+    def test_a_futures_leg_joins_the_book_with_unit_delta(
+            self, db_factory, settings_paper):
+        """The band hedge buys futures to offset a short book's delta. Leaving
+        them out reported the exposure without the thing hedging it."""
+        from app.commodity_agents.portfolio import compute_portfolio_greeks
+        now = datetime.now(IST)
+        with db_factory() as s:
+            s.add(Instrument(instrument_token=9400, exchange_token=9400,
+                             tradingsymbol="GOLDM26JULFUT", name="GOLDM",
+                             expiry=now.date() + timedelta(days=24), strike=None,
+                             tick_size=1.0, lot_size=1, instrument_type="FUT",
+                             segment="MCX", exchange="MCX"))
+            o = _mk_order(s, 1, "GOLDM26JULFUT", txn="BUY")
+            o.fill_price = 72000.0
+            _mk_position(s, o, itype="FUT", entry=72000.0)
+            s.commit()
+
+        kite = MagicMock()
+        kite.quote.return_value = {"MCX:GOLDM26JULFUT": {"last_price": 72100.0}}
+        kite.ltp.return_value = {}
+        with db_factory() as s:
+            book = compute_portfolio_greeks(s, kite, settings_paper, now=now)
+
+        assert len(book["positions"]) == 1
+        assert book["positions"][0]["delta"] == 1.0
+        assert book["totals"]["net_delta_units"] == 10.0   # 1 lot x 10 units
+        assert book["structures"][0]["label"] == "Long futures"
+
+    def test_an_active_wing_reads_as_protection_not_a_fourth_leg(
+            self, db_factory, settings_paper):
+        from app.commodity_agents.portfolio import compute_portfolio_greeks
+        from app.storage import HedgeAction
+        now = datetime.now(IST)
+        expiry = now.date() + timedelta(days=21)
+        with db_factory() as s:
+            for i, (sym, strike, itype) in enumerate((
+                    ("GOLDM26JUL72000CE", 72000.0, "CE"),
+                    ("GOLDM26JUL72000PE", 72000.0, "PE"),
+                    ("GOLDM26JUL74000CE", 74000.0, "CE"))):
+                s.add(Instrument(instrument_token=9501 + i, exchange_token=9501 + i,
+                                 tradingsymbol=sym, name="GOLDM", expiry=expiry,
+                                 strike=strike, tick_size=0.5, lot_size=1,
+                                 instrument_type=itype, segment="MCX", exchange="MCX"))
+            for sym, itype, txn in (("GOLDM26JUL72000CE", "CE", "SELL"),
+                                    ("GOLDM26JUL72000PE", "PE", "SELL"),
+                                    ("GOLDM26JUL74000CE", "CE", "BUY")):
+                o = _mk_order(s, 1, sym, txn=txn)
+                _mk_position(s, o, itype=itype)
+            s.add(HedgeAction(
+                straddle_key="st-1", underlying="GOLDM", exchange="MCX",
+                mode="SEMI_AUTO", trigger="entry", status="ACTIVE",
+                ce_symbol="GOLDM26JUL74000CE", pe_symbol="", quantity=1,
+                est_cost=100.0, proposed_at=now, dry_run=True))
+            s.commit()
+
+        kite = MagicMock()
+        kite.quote.return_value = {
+            "MCX:GOLDM26JUL72000CE": {"last_price": 900.0},
+            "MCX:GOLDM26JUL72000PE": {"last_price": 700.0},
+            "MCX:GOLDM26JUL74000CE": {"last_price": 200.0},
+        }
+        kite.ltp.return_value = {}
+        with db_factory() as s:
+            book = compute_portfolio_greeks(s, kite, settings_paper, now=now)
+
+        s0 = book["structures"][0]
+        assert s0["label"] == "Short straddle (wings on)"
+        assert len(s0["legs"]) == 3
+        roles = {l["tradingsymbol"]: l["role"] for l in s0["legs"]}
+        assert roles["GOLDM26JUL74000CE"] == "wing"
+
 
 class TestBriefing:
     def test_briefing_contains_gap_vrp_events(self, db_factory, settings_paper):
@@ -647,17 +809,16 @@ class TestBriefing:
 
 class TestDeskPage:
     def test_desk_page_served(self, settings_paper):
-        html = routes.desk_page()
+        html, src = page_html(routes.desk_page()), page_source("desk")
         assert "Desk" in html
-        assert "/portfolio-greeks" in html
-        assert "/journal" in html
-        assert "/calibration" in html
-        assert "X-Admin-Auth-Token" not in html      # cookie-session auth only
+        assert "/portfolio-greeks" in src
+        assert "/journal" in src
+        assert "/calibration" in src
+        assert "X-Admin-Auth-Token" not in html + src  # cookie-session auth only
 
     def test_nav_links_wired(self, settings_paper):
-        from app.commodity_agents.dashboard import ANALYZE_HTML, DASHBOARD_HTML
-        assert "/commodity-agents/desk" in DASHBOARD_HTML
-        assert "/commodity-agents/desk" in ANALYZE_HTML
+        assert "/commodity-agents/desk" in page_source("dashboard")
+        assert "/commodity-agents/desk" in page_source("analyze")
 
 
 # ── cookie-session auth (no credential in the browser) ──────────────────────
@@ -701,12 +862,11 @@ class TestSessionAuth:
 
     def test_pages_served_with_valid_session(self, db_factory, settings_paper):
         token = self._mk_session(db_factory)
-        html = routes.dashboard_page(zb_session=token)
-        assert isinstance(html, str) and "Commodity Agents" in html
+        html = page_html(routes.dashboard_page(zb_session=token))
+        assert "Commodity Agents" in html
 
     def test_no_localstorage_credential_in_any_page(self, settings_paper):
-        from app.commodity_agents.dashboard import ANALYZE_HTML, DASHBOARD_HTML, DESK_HTML
-        for html in (DASHBOARD_HTML, ANALYZE_HTML, DESK_HTML):
+        for html in (page_source("dashboard"), page_source("analyze"), page_source("desk")):
             assert "setItem('ca_token'" not in html
             assert "X-Admin-Auth-Token" not in html
             assert "/login?next=" in html
@@ -746,11 +906,17 @@ class TestSuggestedLots:
         out = routes.latest_recommendations(x_admin_auth_token=TOKEN)
         assert out["recommendations"]["GOLDM"]["suggested_lots"] == 3
 
-    def test_ui_prefills_lots(self):
-        from app.commodity_agents.dashboard import ANALYZE_HTML, DASHBOARD_HTML
-        for html in (ANALYZE_HTML, DASHBOARD_HTML):
-            assert "recLots" in html
+    def test_suggested_lots_reach_the_page_that_acts_on_them(self):
+        """Sizing is shown wherever the verdict is, and used where it is approved.
+
+        The agent pages state `suggested_lots`; the lots that actually travel
+        with an approval come from app/inbox.py, which is the only surface that
+        posts /commodity-agents/decision now.
+        """
+        for html in (page_source("analyze"), page_source("dashboard")):
             assert "suggested_lots" in html
+        inbox_src = (_APP / "inbox.py").read_text(encoding="utf-8")
+        assert '("lots", lots)' in inbox_src
 
 
 class TestRegimeFlipAlert:
@@ -905,23 +1071,21 @@ class TestWeeklyReport:
 
 class TestDeskEnhancements:
     def test_desk_has_logout_export_and_stamp(self, settings_paper):
-        from app.commodity_agents.dashboard import DESK_HTML
-        assert "/auth/logout" in DESK_HTML
-        assert "exportJournal" in DESK_HTML
-        assert "Export CSV" in DESK_HTML
-        assert 'id="upd"' in DESK_HTML            # freshness stamp
-        assert "/commodity-agents/analyze?t=" in DESK_HTML   # drift chip deep link
+        # Sign-out is the shell's now, not the page's.
+        assert "/auth/logout" in page_html(routes.desk_page())
+        assert "exportJournal" in page_source("desk")
+        assert "Export CSV" in page_source("desk")
+        assert 'id="upd"' in page_source("desk")            # freshness stamp
+        assert "/commodity-agents/analyze?t=" in page_source("desk")   # drift chip deep link
 
     def test_analyze_reads_ticker_param(self, settings_paper):
-        from app.commodity_agents.dashboard import ANALYZE_HTML
-        assert "URLSearchParams" in ANALYZE_HTML
+        assert "URLSearchParams" in page_source("analyze")
 
     def test_analyze_page_handles_a_capacity_skip(self, settings_paper):
-        from app.commodity_agents.dashboard import ANALYZE_HTML
-        assert "capacity_skip" in ANALYZE_HTML
+        assert "capacity_skip" in page_source("analyze")
         # A skipped run is absent from `run`, so the poller has to end on the
         # skip itself or it spins forever with the Analyze button disabled.
-        assert "capacityStopped(cs)" in ANALYZE_HTML
+        assert "capacityStopped(cs)" in page_source("analyze")
 
     def test_recommendations_include_last_runs(self, db_factory, settings_paper):
         now = datetime.now(IST)
@@ -1051,9 +1215,8 @@ class TestAnalysisPersistence:
         assert routes.latest_run("GOLDM", x_admin_auth_token=TOKEN)["run"] is None
 
     def test_analyze_page_restores_without_a_new_run(self, settings_paper):
-        from app.commodity_agents.dashboard import ANALYZE_HTML
         # Chip taps and page load must go through restore(), not analyze() —
         # otherwise the only way to see a result is to pay for a fresh one.
-        assert "function restore(" in ANALYZE_HTML
-        assert "pickAndRestore" in ANALYZE_HTML
-        assert "ca_last_ticker" in ANALYZE_HTML
+        assert "function restore(" in page_source("analyze")
+        assert "pickAndRestore" in page_source("analyze")
+        assert "ca_last_ticker" in page_source("analyze")

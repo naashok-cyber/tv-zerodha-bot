@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -238,21 +239,240 @@ def test_healthz_returns_expected_shape(client) -> None:
     assert body["dry_run"] is True
 
 
-# ── Dashboard smoke test ──────────────────────────────────────────────────────
+# ── The Book — five segments of the trade record ─────────────────────────────
 
-def test_dashboard_returns_200(client) -> None:
+def test_book_segments_all_render(client) -> None:
+    """Every segment answers 200 and carries the switcher back to the others."""
     c, _ = client
-    resp = c.get("/dashboard")
+    for seg, marker in (
+        ("positions", "id='pos-wrap'"),
+        ("orders", "<div class='ct'>Orders</div>"),
+        ("gtts", "GTT / Stop-Loss Orders"),
+        ("closed", "Closed Trades"),
+        ("signals", "<div class='ct'>Signals</div>"),
+    ):
+        resp = c.get(f"/book?seg={seg}")
+        assert resp.status_code == 200, seg
+        html = resp.text
+        assert marker in html, seg
+        assert "class='bookbar'" in html, seg
+        # the switcher reaches every other segment from wherever you are
+        for other in ("positions", "orders", "gtts", "closed", "signals"):
+            assert f"/book?seg={other}&days=" in html, (seg, other)
+
+
+def test_book_rejects_an_unknown_segment_instead_of_erroring(client) -> None:
+    """A stale bookmark lands on Positions, not a 500."""
+    c, _ = client
+    resp = c.get("/book?seg=../etc/passwd")
     assert resp.status_code == 200
-    assert "Recent Alerts" in resp.text
+    assert "id='pos-wrap'" in resp.text
+
+
+def test_book_closed_segment_carries_the_whole_review(client) -> None:
+    """Closed absorbed what /history held: 90-day performance tiles, the
+    equity curve, the heatmap, the strategy scorecard and the 48h feed."""
+    c, _ = client
+    resp = c.get("/book?seg=closed")
+    assert resp.status_code == 200
+    html = resp.text
+    assert "Performance &mdash; 90 days" in html
+    assert "id='eq-chart'" in html
+    assert "class='hm'" in html
+    assert "Strategies &mdash; 90 days" in html
+    assert "id='feed'" in html
+    assert "window.__perf=" in html
+    assert "Closed Trades" in html
+
+
+def test_book_underlying_filter_cannot_break_out_of_an_href(client) -> None:
+    """?u= is echoed into the day chips of the view it filtered."""
+    c, _ = client
+    resp = c.get("/book?seg=orders&u=' onmouseover%3Dalert(1) x%3D'")
+    assert resp.status_code == 200
+    # every byte of it is percent-encoded, so the apostrophe never reaches the
+    # attribute it would otherwise have closed
+    assert "u=%27%20onmouseover%3D" in resp.text
+    assert "' onmouseover=" not in resp.text
+
+
+def test_the_five_old_pages_redirect_into_the_book(client) -> None:
+    """Bookmarks, the offline shell and installed home screens still work."""
+    c, _ = client
+    for path, seg in (("/orders", "orders"), ("/gtts", "gtts"),
+                      ("/history", "closed"), ("/dashboard", "signals")):
+        resp = c.get(path, follow_redirects=False)
+        assert resp.status_code == 302, path
+        assert resp.headers["location"].startswith(f"/book?seg={seg}"), path
+
+
+# ── Inbox ────────────────────────────────────────────────────────────────────
+
+def _proposed_hedge(factory, **kw):
+    from app.storage import HedgeAction
+    defaults = dict(
+        straddle_key="k1", underlying="CRUDEOILM", exchange="MCX",
+        mode="SEMI_AUTO", trigger="reactive", status="PROPOSED",
+        ce_symbol="CRUDEOILM26SEP6000CE", pe_symbol="CRUDEOILM26SEP5600PE",
+        quantity=10, est_cost=4200.0, confirm_token="tok-h",
+        proposed_at=datetime.now(IST), dry_run=False,
+    )
+    defaults.update(kw)
+    with factory() as s:
+        h = HedgeAction(**defaults)
+        s.add(h)
+        s.commit()
+        return h.id
+
+
+def test_an_empty_inbox_says_so_rather_than_disappearing(client) -> None:
+    c, _ = client
+    with patch("app.main.get_session_manager") as mf:
+        mf.return_value.get_token_info.return_value = {"is_valid": True, "age_hours": 1}
+        html = c.get("/control").text
+    assert "Nothing waiting on you." in html
+    assert "window.__inbox=0;" in html
+
+
+def test_a_proposed_hedge_is_approvable_from_the_inbox(client) -> None:
+    """One Approve button in the app, at the top of the panel it belongs to."""
+    c, factory = client
+    hid = _proposed_hedge(factory)
+    with patch("app.main.get_session_manager") as mf:
+        mf.return_value.get_token_info.return_value = {"is_valid": True, "age_hours": 1}
+        html = c.get("/control").text
+    assert "window.__inbox=1;" in html
+    assert "Buy wings on CRUDEOILM" in html
+    assert f"value='{hid}'" in html
+    assert "value='tok-h'" in html
+    # Exactly one Approve/Reject pair in the whole page: the Straddle Defense
+    # card states its proposal and links here rather than posting a second copy.
+    assert html.count("action='/control/straddle-defense/hedge/decision'") == 2
+
+
+def test_a_risk_vetoed_recommendation_cannot_be_approved_from_the_inbox(client) -> None:
+    from app.commodity_agents.storage import AgentRun, CommodityRecommendation
+    c, factory = client
+    with factory() as s:
+        run = AgentRun(run_id="r1", commodity="CRUDEOILM",
+                       started_at=datetime.now(IST), status="COMPLETED")
+        s.add(run)
+        s.flush()
+        s.add(CommodityRecommendation(
+            run_pk=run.id, commodity="CRUDEOILM", created_at=datetime.now(IST),
+            direction="SELL", strategy_type="short_straddle", confidence=0.7,
+            status="PROPOSED", headline="Premium rich", suggested_lots=1,
+            risk_vetoed=True))
+        s.commit()
+    with patch("app.main.get_session_manager") as mf:
+        mf.return_value.get_token_info.return_value = {"is_valid": True, "age_hours": 1}
+        html = c.get("/control").text
+    assert "risk-guard vetoed" in html
+    assert "<button class='btn bm' type='button' disabled>" in html
+
+
+def test_inbox_detail_is_escaped_not_rendered(client) -> None:
+    """A headline is model output; it is text in the card, never markup."""
+    from app.commodity_agents.storage import AgentRun, CommodityRecommendation
+    c, factory = client
+    with factory() as s:
+        run = AgentRun(run_id="r2", commodity="GOLDM",
+                       started_at=datetime.now(IST), status="COMPLETED")
+        s.add(run)
+        s.flush()
+        s.add(CommodityRecommendation(
+            run_pk=run.id, commodity="GOLDM", created_at=datetime.now(IST),
+            direction="SELL", strategy_type="short_straddle", confidence=0.6,
+            status="PROPOSED", headline="<img src=x onerror=alert(1)>",
+            suggested_lots=1, risk_vetoed=False))
+        s.commit()
+    with patch("app.main.get_session_manager") as mf:
+        mf.return_value.get_token_info.return_value = {"is_valid": True, "age_hours": 1}
+        html = c.get("/control").text
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html
+    assert "<img src=x" not in html
+
+
+def test_api_inbox_counts_without_rendering_buttons(client) -> None:
+    """The badge polls this from every page; it carries no confirm tokens."""
+    c, factory = client
+    _proposed_hedge(factory, expires_at=datetime.now(IST) + timedelta(seconds=45))
+    resp = c.get("/api/inbox")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["count"] == 1 and body["expiring"] == 1
+    assert body["items"][0]["source"] == "hedge"
+    assert "tok-h" not in resp.text
+
+
+def test_the_badge_script_loads_on_every_page_not_just_control(client) -> None:
+    c, _ = client
+    with patch("app.main.get_session_manager") as mf:
+        mf.return_value.get_token_info.return_value = {"is_valid": True, "age_hours": 1}
+        assert "inbox.js" in c.get("/book").text
+        assert "inbox.js" in c.get("/control").text
+
+
+# ── Trade sheet ──────────────────────────────────────────────────────────────
+
+def test_quick_trade_is_a_sheet_behind_a_floating_button(client) -> None:
+    """It was a card at the foot of Home — a long scroll to place an order."""
+    c, _ = client
+    with patch("app.main.get_session_manager") as mf:
+        mf.return_value.get_token_info.return_value = {"is_valid": True, "age_hours": 1}
+        html = c.get("/control").text
+    assert 'id="qt-open"' in html                    # the floating button
+    assert 'id="qt-sheet"' in html and 'id="qt-scrim"' in html
+    assert 'class="sheet sheet-tall"' in html
+    assert 'id="qt-panel"' not in html               # the old card is gone
+    # every element quick-trade.js addresses survived the re-parenting
+    for el in ("qt-text", "qt-parse-btn", "qt-confirm", "qt-exec-btn",
+               "qt-cancel-btn", "qt-timer", "qt-result", "qt-channel-status"):
+        assert f'id="{el}"' in html, el
+    assert "trade-sheet.js" in html and "quick-trade.js" in html
+
+
+def test_the_sheet_is_page_chrome_and_the_log_stays_on_the_panel(client) -> None:
+    """The sheet is one tap from Markets too; a log inside a sheet is unread."""
+    c, _ = client
+    with patch("app.main.get_session_manager") as mf:
+        mf.return_value.get_token_info.return_value = {"is_valid": True, "age_hours": 1}
+        html = c.get("/control").text
+    assert html.index('id="qt-log-card"') < html.index("</div><button class=\"fab\"")
+    assert html.index('id="qt-sheet"') > html.index("id='settings'")
+
+
+def test_the_markets_tiles_open_the_sheet_and_no_longer_approve() -> None:
+    """One Approve button in the app: the Inbox. The tile states the verdict."""
+    js = (Path(__file__).resolve().parents[1] / "app" / "static" / "vol-grid.js").read_text(encoding="utf-8")
+    assert "data-trade=" in js and "window.zbTrade" in js
+    assert "vgDecide" not in js
+    assert "Answer in Inbox" in js
+
+
+def test_no_page_but_the_inbox_carries_its_own_approve() -> None:
+    """The success metric of the merge, asserted rather than remembered.
+
+    Three surfaces used to POST /commodity-agents/decision with their own
+    two-tap confirm token; the same recommendation could be approved from any
+    of them. The Inbox owns that decision now and these pages link to it.
+    """
+    static = Path(__file__).resolve().parents[1] / "app" / "static"
+    for name in ("vol-grid.js", "agents-dashboard.js", "agents-analyze.js",
+                 "agents-desk.js"):
+        js = (static / name).read_text(encoding="utf-8")
+        assert "/decision" not in js, name
+        assert "confirm_token" not in js, name
+    # and the one place that does own it posts through app/inbox.py's transport
+    assert "data-ibx" in (static / "inbox.js").read_text(encoding="utf-8")
 
 
 def test_control_page_renders_swipe_carousel(client) -> None:
-    """/control is one page with 4 swipeable panels: home/markets/settings/more.
+    """/control is one page with 3 swipeable panels: home/markets/settings.
 
-    Rarely-used pages (Orders/GTTs/History/Alerts/Agents/Desk) live behind
-    the More panel's link-tiles; Performance/scorecard/activity moved to
-    /history so they must NOT appear here anymore.
+    The trade record (Orders/GTTs/History/Alerts) is the Book tab now, which
+    is a page of its own — so none of it, and none of the review content,
+    may appear on /control.
     """
     c, _ = client
     with patch("app.main.get_session_manager") as mock_factory:
@@ -263,18 +483,27 @@ def test_control_page_renders_swipe_carousel(client) -> None:
     assert resp.status_code == 200
     html = resp.text
     assert "class='strip'" in html             # annunciator strip (from _shell)
-    assert "class='tabbar'" in html            # bottom tab bar
+    # The tab bar comes from app/templates/shell.html, where attributes are
+    # double-quoted; the panels below are still built in Python.
+    assert 'class="tabbar"' in html            # bottom tab bar
     assert "id='swipe'" in html                # swipe carousel container
-    for panel_id in ("home", "markets", "settings", "more"):
+    for panel_id in ("home", "markets", "settings"):
         assert f"id='{panel_id}'" in html
+    assert "id='more'" not in html             # the More panel is gone
+
+    # Book is a tab but not a panel — it links out rather than scrolling.
+    assert 'href="/book"' in html
+    assert "class='morelinks'" not in html
 
     # Home panel: hero, live positions, straddle defense, quick trade
     assert "hero-pnl" in html
     assert "Open Positions" in html
     assert "id='pos-wrap'" in html
-    assert "/commodity-agents/portfolio-greeks" in html  # live-greeks fetch
     assert "Straddle Defense" in html
-    assert "/control/straddle-defense/toggle" in html
+    # The on/off control comes from the switch registry now; only the mode
+    # button is still its own route.
+    assert "data-switch='straddle_defense'" in html
+    assert "/api/switch/straddle_defense" in html
     assert "/control/straddle-defense/mode" in html
     assert "mode ALERT" in html
 
@@ -289,56 +518,28 @@ def test_control_page_renders_swipe_carousel(client) -> None:
     assert "class='rail'" in html
     assert "<details class='cfgd card'>" in html
 
-    # More panel: link-tiles to the rarely-used pages
-    assert "class='morelinks'" in html
-    assert "href='/orders'" in html
-    assert "href='/gtts'" in html
-    assert "href='/history'" in html
-    assert "href='/dashboard'" in html
-    assert "href='/commodity-agents/dashboard'" in html
-    assert "href='/commodity-agents/desk'" in html
-
-    # live summary poll (no meta refresh) + sparkline seed
-    assert "/api/control/summary" in html
+    # Live polling moved into app/static/control-live.js; the page links it and
+    # seeds it. What the page must still prove is that it seeds the sparklines
+    # and does not fall back to a meta refresh.
+    assert "control-live.js" in html
     assert "http-equiv='refresh'" not in html
     assert "window.__snaps=" in html
 
-    # moved off /control onto /history — must not duplicate here
+    live = (Path(__file__).resolve().parents[1] / "app" / "static"
+            / "control-live.js").read_text(encoding="utf-8")
+    assert "/api/control/summary" in live                       # summary poll
+
+    # book.js is the one renderer for open positions, and it is what fetches
+    # the greeks — control-live.js subscribes to it rather than fetching again.
+    book = (Path(__file__).resolve().parents[1] / "app" / "static"
+            / "book.js").read_text(encoding="utf-8")
+    assert "/commodity-agents/portfolio-greeks" in book
+    assert "/commodity-agents/portfolio-greeks" not in live
+
+    # moved off /control onto the Book — must not duplicate here
     assert "Performance &mdash; 90 days" not in html
     assert "id='eq-chart'" not in html
     assert "id='feed'" not in html
-
-
-def test_history_page_shows_performance_scorecard_activity(client) -> None:
-    """/history absorbed the review content moved off /control: 90-day
-    performance tiles/equity-curve/heatmap, strategy scorecard, and the
-    48h activity feed, on top of the existing trade-history table."""
-    c, _ = client
-    resp = c.get("/history")
-    assert resp.status_code == 200
-    html = resp.text
-    assert "Performance &mdash; 90 days" in html
-    assert "id='eq-chart'" in html
-    assert "class='hm'" in html
-    assert "Strategies &mdash; 90 days" in html
-    assert "id='feed'" in html
-    assert "window.__perf=" in html
-    assert "Trade History" in html
-
-
-def test_orders_and_gtts_share_book_segmented_control(client) -> None:
-    """Orders and GTTs cross-link via a .seg switcher instead of separate
-    bottom-tab destinations — both are reached from More's link-tiles."""
-    c, _ = client
-    resp = c.get("/orders")
-    assert resp.status_code == 200
-    assert "class='seg'" in resp.text
-    assert "/gtts" in resp.text
-
-    resp = c.get("/gtts")
-    assert resp.status_code == 200
-    assert "class='seg'" in resp.text
-    assert "/orders" in resp.text
 
 
 def test_straddle_defense_mode_cycle_route(client, monkeypatch, tmp_path) -> None:

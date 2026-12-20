@@ -255,8 +255,8 @@ def _control_html(client) -> str:
 
 def test_control_shows_the_row_and_the_tunables_card(client):
     html = _control_html(client)
-    assert "NG F-move Hedge" in html
-    assert "/control/ng-fmove-hedge/toggle" in html
+    assert "NATURALGAS F-move" in html
+    assert "/api/switch/ng_fmove_hedge" in html
     assert "/control/hedge/ng_fmove" in html
     assert "mmBtu F move" in html
 

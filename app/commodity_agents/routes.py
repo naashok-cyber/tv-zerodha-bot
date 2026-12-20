@@ -28,9 +28,9 @@ from app.commodity_agents.storage import (
     CommodityRecommendation,
     RecommendationDecision,
 )
-from app.config import IST, get_settings
+from app.config import IST, Settings, get_settings
 from app.storage import get_db_session  # noqa: F401  (factory registered by main)
-from app import storage as app_storage
+from app import render, storage as app_storage
 
 log = logging.getLogger(__name__)
 
@@ -198,22 +198,33 @@ def run_detail(
         }
 
 
-# ── Dashboard / PWA assets (unauthenticated shell; data calls carry token) ──
+# ── Agent pages ──────────────────────────────────────────────────────────────
+# These render inside the ZeroBot shell, so they arrive with the same tab bar,
+# the same STOP button and the same session as every other page. They used to be
+# a second installable PWA with its own manifest, worker and home-screen icon,
+# which meant two apps to sign into and no panic control on either.
+
+
+def _page(template: str, settings: Settings) -> HTMLResponse:
+    # Imported here, not at module scope: app.main mounts this router, so a
+    # top-level import would close the cycle.
+    from app.main import _shell
+
+    return HTMLResponse(_shell("book", render.render(template), settings, wide=True, live=True))
+
 
 @router.get("/dashboard", response_class=HTMLResponse)
 def dashboard_page(zb_session: str | None = Cookie(default=None)):
     if (redirect := _page_gate(zb_session, "/commodity-agents/dashboard")):
         return redirect
-    from app.commodity_agents.dashboard import DASHBOARD_HTML
-    return DASHBOARD_HTML
+    return _page("agents_dashboard.html", get_settings())
 
 
 @router.get("/analyze", response_class=HTMLResponse)
 def analyze_page(zb_session: str | None = Cookie(default=None)):
     if (redirect := _page_gate(zb_session, "/commodity-agents/analyze")):
         return redirect
-    from app.commodity_agents.dashboard import ANALYZE_HTML
-    return ANALYZE_HTML
+    return _page("agents_analyze.html", get_settings())
 
 
 @router.get("/desk", response_class=HTMLResponse)
@@ -221,20 +232,27 @@ def desk_page(zb_session: str | None = Cookie(default=None)):
     """Desk view: live portfolio Greeks, trade journal + expectancy, LLM scorecard."""
     if (redirect := _page_gate(zb_session, "/commodity-agents/desk")):
         return redirect
-    from app.commodity_agents.dashboard import DESK_HTML
-    return DESK_HTML
-
-
-@router.get("/manifest.json")
-def manifest() -> JSONResponse:
-    from app.commodity_agents.dashboard import MANIFEST_JSON
-    return JSONResponse(MANIFEST_JSON)
+    return _page("agents_desk.html", get_settings())
 
 
 @router.get("/sw.js")
 def service_worker() -> Response:
-    from app.commodity_agents.dashboard import SERVICE_WORKER_JS
-    return Response(SERVICE_WORKER_JS, media_type="application/javascript")
+    """A worker whose only job is to remove itself.
+
+    The route stays after the second PWA is gone because phones that installed
+    it still have that worker registered and still fetch this URL to update it.
+    Answering with a 404 leaves them holding the old one; answering with this
+    unregisters it and drops its caches on the next visit. Safe to delete once
+    every install has been opened again.
+    """
+    return Response(
+        "self.addEventListener('install',()=>self.skipWaiting());"
+        "self.addEventListener('activate',e=>e.waitUntil("
+        "caches.keys().then(k=>Promise.all(k.map(c=>caches.delete(c))))"
+        ".then(()=>self.registration.unregister())"
+        ".then(()=>self.clients.matchAll()).then(cs=>cs.forEach(c=>c.navigate(c.url)))));",
+        media_type="application/javascript",
+    )
 
 
 @router.get("/backend")

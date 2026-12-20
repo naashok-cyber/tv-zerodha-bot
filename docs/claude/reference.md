@@ -8,21 +8,21 @@
 | GET | `/control` | Trade Desk — swipeable 4-tab dashboard (see docs/claude/trade-desk.md) |
 | GET | `/dashboard` | Raw TradingView alert log (reached from /control's More tab) |
 | GET | `/orders` | Open orders page (Orders/GTTs segmented control) |
-| GET | `/positions` | Legacy orphan page — not linked from nav |
 | GET | `/history` | Closed trades + 90-day performance/scorecard/activity |
 | GET | `/gtts` | GTT OCO status page (Orders/GTTs segmented control) |
+| GET | `/api/switches` | Every on/off control's live state, grouped — one read for the rows and the annunciator strip |
+| POST | `/api/switch/{key}` | Set one switch (form field `on=true\|false`, idempotent). Keys come from `app/switches.py`; returns the row's new label, pill word, subtitle and conflicts as JSON. **This is the switch API** — the per-feature `/control/*/toggle` routes below still work but nothing links them |
+| POST | `/api/flatten` | Cancel every GTT and market-exit every live leg, shorts first, MCX before NSE. Requires `confirm=FLATTEN`; engages the emergency stop first and never lifts it. Paper positions are left to the paper monitor |
+| POST | `/control/paper-mode/toggle` | Flip PAPER ↔ LIVE. Requires `confirm=PAPER\|LIVE` naming the destination, and **409s while any broker leg is open or the book cannot be read** |
+| POST | `/control/emergency-stop/toggle` | Set/clear the emergency stop (the top-bar STOP drawer's first control) |
 | POST | `/trade-mode/toggle` | Toggle BUY_OPTIONS ↔ SELL_OPTIONS |
-| POST | `/toggle-paper-mode` | Toggle DRY_RUN override |
-| POST | `/toggle-emergency-stop` | Set/clear emergency stop |
-| POST | `/toggle-trailing` | Enable/disable trailing SL |
-| POST | `/update-risk` | Update capital/lot/loss overrides |
-| POST | `/control/partial-booking/toggle` | Enable/disable partial profit booking |
-| POST | `/control/entry-wings/toggle` | Enable/disable defined-risk wings at straddle entry |
-| POST | `/control/ema-analyzer/toggle` | Enable/disable the 1-min EMA crossover analyzer |
+| POST | `/control/stock-mode/toggle` | Toggle EQUITY (CNC) ↔ F&O options for non-index stocks |
+| POST | `/control/risk` | Update the risk-parameter overrides (`reset=1` reverts to .env) |
 | POST | `/control/ema-analyzer/underlyings` | Toggle one scrip in the analyzer's active set (chip picker) |
-| POST | `/control/straddle-defense/{toggle,mode,hedge,hedge/decision,unwind}` | Straddle defense controls |
+| POST | `/control/orderflow/symbols` | Toggle one scrip in the footprint recorder's tracked set |
+| POST | `/control/straddle-defense/{mode,hedge,hedge/decision,unwind}` | Straddle defense controls other than its on/off switch |
 | POST | `/control/hedge/{slug}` | Retune one hedge engine's rebalance thresholds (`reset=1` reverts to .env). Slugs and fields come from `app/hedge_tunables.py`; applies from the next rebalance |
-| POST | `/control/{ng-hedge,ng-fmove-hedge,crude-hedge,crudeoilm-fmove-hedge,silverm-hedge}/toggle` | Start/stop one hedge engine. NG and CRUDEOILM each have a band and an F-move engine; enabling both on one underlying double-hedges it |
+| POST | `/control/{trailing,window-straddle,partial-booking,entry-wings,ema-analyzer,orderflow,straddle-defense,ng-hedge,ng-fmove-hedge,crude-hedge,crudeoilm-fmove-hedge,silverm-hedge}/toggle` | Legacy per-feature toggles, superseded by `/api/switch/{key}`. Kept for one release; unlinked from the UI |
 | GET | `/kite/login` | Start Kite OAuth flow |
 | GET | `/kite/callback` | Exchange request_token → access_token |
 | GET | `/healthz` | Health check (returns session status) |

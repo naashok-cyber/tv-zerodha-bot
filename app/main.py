@@ -5,6 +5,8 @@ import json
 import logging
 import os
 import re
+from collections.abc import Iterable
+from urllib.parse import quote
 import secrets
 import threading
 import traceback
@@ -22,19 +24,22 @@ from typing import Any
 from cachetools import TTLCache
 from fastapi import BackgroundTasks, Depends, FastAPI, Form, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from markupsafe import Markup
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.risk as risk
 import app.state as state
+from app import assets, inbox, render, structures
 from app.auth import IPBlockedError, RateLimitError, check_ip, check_rate_limit
 from app.config import IST, Settings, get_settings
 from app.expiry_resolver import NoEligibleExpiryError, resolve_expiry
 from app.kite_session import get_session_manager
 from app import tape_ui as _tape_ui
-from app.orders import cancel_gtt, modify_gtt, place_entry, place_gtt_oco, square_off
+from app.orders import (cancel_gtt, modify_gtt, open_legs, place_entry, place_gtt_oco,
+                        square_off)
 from app.scheduler import daily_session_check, get_last_checked_at, make_scheduler, refresh_instruments_job
 from app.storage import (
     Alert, AppError, ClosedTrade, Gtt, Instrument, Order, PnlSnapshot, Position,
@@ -238,25 +243,9 @@ def _round_to_tick(price: float, tick: float) -> float:
     return round(round(price / tick) * tick, 2)
 
 
-def _scorecard_group(strategy_id: str | None) -> str:
-    """Collapse per-trade-unique strategy_ids into stable scorecard buckets.
-
-    TradingView alert templates commonly stamp {{timenow}}-style unique ids
-    (\"1780293014253\", \"2026-05-12T16:02:13Z\", \"BANKNIFTY-1781511000000\"),
-    and voice orders carry per-order uuid suffixes — without collapsing these,
-    every trade would be its own scorecard row."""
-    sid = strategy_id or "manual"
-    if re.fullmatch(r"voice_[0-9a-f]{6,}", sid):
-        return "voice"
-    if re.fullmatch(r"straddle_[0-9a-f]{6,}", sid):
-        return "voice_straddle"
-    if (
-        re.fullmatch(r"\d{9,}", sid)
-        or re.fullmatch(r"\d{4}-\d{2}-\d{2}T[0-9:.Z+-]+", sid)
-        or re.fullmatch(r"[A-Z0-9]+-\d{9,}", sid)
-    ):
-        return "tv_webhook"
-    return sid
+# The scorecard buckets trades by the engine that placed them, and structures
+# group open legs by the same key — one definition, imported by both.
+_scorecard_group = structures.program_of
 
 
 # ── EntryFilledEvent callback ─────────────────────────────────────────────────
@@ -1332,6 +1321,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="tv-zerodha-bot", version="0.1.0", lifespan=lifespan)
+
+# Unauthenticated on purpose: the stylesheet is not a secret and the login
+# page needs it before a session exists. Nothing under app/static/ is
+# generated from user or account data.
+app.mount("/static", assets.HashedStatic(directory=assets.STATIC_DIR), name="static")
+
 _security = HTTPBasic(auto_error=False)
 
 from app.webauthn_routes import router as _webauthn_router  # noqa: E402
@@ -2377,738 +2372,50 @@ async def icon_512() -> Response:
                     headers={"Cache-Control": "public, max-age=86400"})
 
 
-_SW_JS = (
-    "const CACHE='zerobot-v3';"
-    "const SHELL=['/control','/orders','/gtts','/history','/dashboard'];"
-    "self.addEventListener('install',e=>{"
-    "e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL).catch(()=>{})));"
-    "self.skipWaiting()});"
-    "self.addEventListener('activate',e=>{"
-    "e.waitUntil(caches.keys().then(keys=>Promise.all("
-    "keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))));"
-    "self.clients.claim()});"
-    "self.addEventListener('fetch',e=>{"
-    "if(e.request.method!=='GET')return;"
-    "if((e.request.headers.get('accept')||'').indexOf('text/event-stream')>=0)return;"
-    "e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)))});"
-)
+# Precached assets. The stylesheet used to travel inside the cached HTML, so
+# offline pages were styled for free; now that it is a separate request the
+# worker has to hold it too, or a cached page renders as unstyled markup.
+_SW_ASSETS = ("app.css",)
+
+
+def _sw_js() -> str:
+    """The service worker, with this build's asset URLs baked in.
+
+    The cache name carries the asset fingerprint so a deploy that changes the
+    stylesheet produces a different worker body. Browsers compare bytes to
+    decide whether to install; an unchanged worker would keep serving the
+    previous deploy's CSS out of the old cache indefinitely.
+    """
+    shell = ["/control", "/book"]
+    shell += [assets.url(name) for name in _SW_ASSETS]
+    return (
+        f"const CACHE='zerobot-v4-{assets.fingerprint(*_SW_ASSETS)}';"
+        f"const SHELL={json.dumps(shell)};"
+        "self.addEventListener('install',e=>{"
+        "e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL).catch(()=>{})));"
+        "self.skipWaiting()});"
+        "self.addEventListener('activate',e=>{"
+        "e.waitUntil(caches.keys().then(keys=>Promise.all("
+        "keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))));"
+        "self.clients.claim()});"
+        "self.addEventListener('fetch',e=>{"
+        "if(e.request.method!=='GET')return;"
+        "if((e.request.headers.get('accept')||'').indexOf('text/event-stream')>=0)return;"
+        "e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)))});"
+    )
 
 
 @app.get("/sw.js")
 async def service_worker() -> Response:
     return Response(
-        content=_SW_JS,
+        content=_sw_js(),
         media_type="application/javascript",
         headers={"Cache-Control": "no-cache, no-store"},
     )
 
 
-_CSS = (
-    # ── Design tokens — light default, dark via prefers-color-scheme ─────────
-    ":root{"
-    "color-scheme:light dark;"
-    "--bg:#F5F5F7;--surface:#FFFFFF;--surface2:#FAFAFC;"
-    "--ink:#1D1D1F;--ink2:#6E6E73;--ink3:#A6A6AB;"
-    "--line:rgba(0,0,0,.09);--line-soft:rgba(0,0,0,.05);"
-    "--accent:#0071E3;--on-accent:#FFFFFF;"
-    "--gain:#1F8A3B;--loss:#D70015;--warn:#B25000;"
-    "--gain-b:#34C759;--loss-b:#FF3B30;--warn-b:#FF9500;"
-    "--gain-soft:rgba(52,199,89,.13);--loss-soft:rgba(255,59,48,.10);"
-    "--warn-soft:rgba(255,159,10,.16);--accent-soft:rgba(0,113,227,.10);"
-    "--glass:rgba(245,245,247,.80);"
-    "--shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(0,0,0,.05)"
-    "}"
-    "@media (prefers-color-scheme:dark){:root{"
-    "--bg:#0A0A0C;--surface:#16161A;--surface2:#1D1D22;"
-    "--ink:#F5F5F7;--ink2:#98989D;--ink3:#636368;"
-    "--line:rgba(255,255,255,.10);--line-soft:rgba(255,255,255,.06);"
-    "--accent:#0A84FF;--on-accent:#FFFFFF;"
-    "--gain:#30D158;--loss:#FF453A;--warn:#FF9F0A;"
-    "--gain-b:#30D158;--loss-b:#FF453A;--warn-b:#FF9F0A;"
-    "--gain-soft:rgba(48,209,88,.15);--loss-soft:rgba(255,69,58,.13);"
-    "--warn-soft:rgba(255,159,10,.15);--accent-soft:rgba(10,132,255,.14);"
-    "--glass:rgba(10,10,12,.72);"
-    "--shadow:0 1px 2px rgba(0,0,0,.4),0 10px 30px rgba(0,0,0,.45)"
-    "}}"
 
-    # ── Reset / base ─────────────────────────────────────────────────────────
-    "*{box-sizing:border-box;margin:0;padding:0}"
-    "body{"
-    "font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','SF Pro Text',"
-    "'Segoe UI Variable Display','Segoe UI',Roboto,Arial,sans-serif;"
-    "background:var(--bg);color:var(--ink);min-height:100vh;font-size:15px;"
-    "-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale"
-    "}"
-    ":focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}"
 
-    # ── Topbar — single frosted sticky bar: brand + nav + meta ───────────────
-    ".topbar{"
-    "position:sticky;top:0;z-index:100;"
-    "background:var(--glass);"
-    "backdrop-filter:saturate(180%) blur(20px);"
-    "-webkit-backdrop-filter:saturate(180%) blur(20px);"
-    "border-bottom:1px solid var(--line-soft)"
-    "}"
-    ".tb-in{"
-    "max-width:1200px;margin:0 auto;display:flex;align-items:center;gap:10px;"
-    "min-height:50px;padding:6px 20px;flex-wrap:wrap"
-    "}"
-    ".wordmark{font-size:15px;font-weight:700;letter-spacing:-.02em;white-space:nowrap}"
-    ".wordmark i{display:inline-block;width:8px;height:8px;border-radius:50%;"
-    "background:var(--accent);margin-right:7px;vertical-align:baseline;font-style:normal}"
-    ".tb-nav{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;-ms-overflow-style:none}"
-    ".tb-nav::-webkit-scrollbar{display:none}"
-    ".tb-nav a{"
-    "color:var(--ink2);text-decoration:none;padding:6px 11px;border-radius:8px;"
-    "font-size:12.5px;font-weight:600;white-space:nowrap;letter-spacing:-.01em;"
-    "transition:color .15s,background .15s"
-    "}"
-    ".tb-nav a:hover{color:var(--ink);background:var(--line-soft)}"
-    ".tb-nav a.on{color:var(--accent);background:var(--accent-soft)}"
-    ".tb-lut{margin-left:auto;font-size:11px;color:var(--ink3);white-space:nowrap;"
-    "font-variant-numeric:tabular-nums}"
-    ".tb-out{color:var(--loss);font-size:12px;font-weight:600;text-decoration:none;"
-    "white-space:nowrap;padding:6px 4px 6px 10px}"
-
-    # ── Layout ───────────────────────────────────────────────────────────────
-    # Bottom padding reserves space for the fixed .tabbar (~50px tall, plus
-    # the home-indicator safe area added below on touch devices) so page
-    # content never sits underneath it.
-    ".wrap{padding:20px 20px 84px;margin:0 auto}"
-    ".wrap-sm{max-width:640px}.wrap-lg{max-width:1024px}"
-
-    # ── Cards ────────────────────────────────────────────────────────────────
-    ".card{"
-    "background:var(--surface);border:1px solid var(--line-soft);"
-    "border-radius:16px;margin-bottom:20px;overflow:hidden;box-shadow:var(--shadow)"
-    "}"
-    "@media (prefers-reduced-motion:no-preference){"
-    ".card{animation:crise .4s cubic-bezier(.2,.7,.3,1) both}"
-    "@keyframes crise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}"
-    "}"
-
-    # ── Card section header ───────────────────────────────────────────────────
-    ".ct{"
-    "font-size:11.5px;font-weight:650;text-transform:uppercase;letter-spacing:.08em;"
-    "color:var(--ink2);padding:14px 18px 10px;"
-    "border-bottom:1px solid var(--line-soft);"
-    "display:flex;align-items:center;gap:6px"
-    "}"
-
-    # ── Status pills ──────────────────────────────────────────────────────────
-    ".pill{"
-    "display:inline-flex;align-items:center;"
-    "padding:3px 10px;border-radius:100px;"
-    "font-size:11.5px;font-weight:600;letter-spacing:.01em;white-space:nowrap"
-    "}"
-    ".pg{background:var(--gain-soft);color:var(--gain)}"
-    ".pr{background:var(--loss-soft);color:var(--loss)}"
-    ".pa{background:var(--warn-soft);color:var(--warn)}"
-    ".pb{background:var(--accent-soft);color:var(--accent)}"
-    ".pm{background:var(--line-soft);color:var(--ink2)}"
-    ".pp{background:rgba(88,86,214,.12);color:#7D7AFF}"
-    "@media (prefers-color-scheme:light){.pp{color:#3634A3}}"
-
-    # ── Progress bar rows ─────────────────────────────────────────────────────
-    ".mr{display:flex;align-items:center;gap:10px;padding:11px 18px;"
-    "border-bottom:1px solid var(--line-soft)}"
-    ".mr:last-of-type{border-bottom:none}"
-    ".ml{font-size:12.5px;color:var(--ink2);width:120px;flex-shrink:0;font-weight:500}"
-    ".mw{flex:1;height:6px;background:var(--line-soft);border-radius:3px;overflow:hidden}"
-    ".mb{height:100%;border-radius:3px;transition:width .5s cubic-bezier(.25,.46,.45,.94)}"
-    ".mv{font-size:12.5px;font-weight:650;min-width:95px;text-align:right;"
-    "font-variant-numeric:tabular-nums}"
-
-    # ── Value colours ─────────────────────────────────────────────────────────
-    ".ok{color:var(--gain)}.wn{color:var(--warn)}.bd{color:var(--loss)}"
-    ".bok{background:var(--gain-b)}.bwn{background:var(--warn-b)}.bbd{background:var(--loss-b)}"
-
-    # ── Settings rows ─────────────────────────────────────────────────────────
-    ".mdr{"
-    "display:flex;align-items:center;justify-content:space-between;gap:10px;"
-    "padding:12px 18px;border-bottom:1px solid var(--line-soft)"
-    "}"
-    ".mdr:last-of-type{border-bottom:none}"
-    ".mdl{font-size:13.5px;color:var(--ink);font-weight:500;display:flex;"
-    "align-items:center;gap:8px;flex-wrap:wrap;min-width:0}"
-
-    # ── Buttons ───────────────────────────────────────────────────────────────
-    ".btn{"
-    "padding:8px 15px;border:1px solid transparent;border-radius:10px;"
-    "font-size:12.5px;font-weight:600;cursor:pointer;"
-    "transition:opacity .15s,transform .1s,background .15s;color:var(--on-accent);"
-    "font-family:inherit;letter-spacing:-.01em;"
-    "display:inline-flex;align-items:center;justify-content:center;white-space:nowrap"
-    "}"
-    ".btn:active{transform:scale(.97)}"
-    ".btn:hover{opacity:.88}"
-    ".bn{background:var(--surface2);border-color:var(--line);color:var(--ink)}"
-    ".bg2{background:var(--gain-b);color:#fff}"
-    ".br2{background:transparent;border-color:rgba(255,69,58,.5);color:var(--loss)}"
-    ".br2:hover{background:var(--loss-soft);opacity:1}"
-    ".ba{background:transparent;border-color:rgba(255,159,10,.55);color:var(--warn)}"
-    ".ba:hover{background:var(--warn-soft);opacity:1}"
-    ".bp{background:var(--accent)}"
-    ".bm{background:var(--line-soft);color:var(--ink2)}"
-    ".bfull{"
-    "display:block;width:calc(100% - 36px);margin:12px 18px 16px;"
-    "padding:13px;font-size:14px;text-align:center;border-radius:12px"
-    "}"
-
-    # ── Emergency stop banner ─────────────────────────────────────────────────
-    ".sbanner{"
-    "background:var(--loss-b);"
-    "color:#fff;padding:14px 18px;border-radius:14px;"
-    "font-weight:700;text-align:center;"
-    "margin-bottom:16px;font-size:14px;letter-spacing:.01em;"
-    "box-shadow:0 4px 16px rgba(255,59,48,.30)"
-    "}"
-
-    # ── Risk param rows ───────────────────────────────────────────────────────
-    ".pr2{display:flex;align-items:center;gap:8px;padding:10px 18px;"
-    "border-bottom:1px solid var(--line-soft)}"
-    ".pr2:last-of-type{border-bottom:none}"
-    ".pl{flex:1;font-size:13px;color:var(--ink);font-weight:500}"
-    ".pi{"
-    "width:96px;padding:9px 10px;"
-    "border:1px solid var(--line);border-radius:8px;"
-    # 16px minimum — iOS Safari auto-zooms the page on focus of any input
-    # below that, which is jarring on a page meant to live on an iPhone.
-    "font-size:16px;text-align:right;background:var(--surface2);color:var(--ink);"
-    "font-family:inherit;font-variant-numeric:tabular-nums;"
-    "transition:border-color .2s,box-shadow .2s"
-    "}"
-    ".pi:focus{outline:none;border-color:var(--accent);background:var(--surface);"
-    "box-shadow:0 0 0 3px var(--accent-soft)}"
-    ".pu{font-size:11.5px;color:var(--ink3);width:26px;text-align:left}"
-
-    # ── Override dot ──────────────────────────────────────────────────────────
-    ".od{display:inline-block;width:6px;height:6px;border-radius:50%;"
-    "background:var(--warn-b);margin-left:4px;vertical-align:middle}"
-
-    # ── Tables ────────────────────────────────────────────────────────────────
-    "table{width:100%;border-collapse:collapse}"
-    "th{"
-    "font-size:10.5px;font-weight:650;text-transform:uppercase;letter-spacing:.07em;"
-    "color:var(--ink3);padding:10px 14px;"
-    "border-bottom:1px solid var(--line);text-align:left"
-    "}"
-    "td{padding:10px 14px;font-size:13px;border-bottom:1px solid var(--line-soft);"
-    "color:var(--ink);font-variant-numeric:tabular-nums}"
-    "tr:last-child td{border-bottom:none}"
-    "tbody tr:hover td{background:var(--surface2)}"
-    ".tc{text-align:center}.tr{text-align:right}"
-
-    # ── Annunciator strip (system-state pills) ────────────────────────────────
-    ".strip{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}"
-    ".strip .pill{gap:5px}"
-    ".sdot{width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}"
-    "#pill-kite.pr{background:var(--loss-b);color:#fff}"
-
-    # ── Today hero (P&L) ──────────────────────────────────────────────────────
-    ".hero-pnl{font-size:2.7em;font-weight:650;letter-spacing:-.03em;line-height:1.1;"
-    "font-variant-numeric:tabular-nums;padding:14px 18px 2px}"
-    ".hero-sub{display:flex;gap:6px 16px;flex-wrap:wrap;padding:4px 18px 14px;"
-    "font-size:12.5px;color:var(--ink2)}"
-    ".hero-sub b{font-weight:600;font-variant-numeric:tabular-nums;color:var(--ink)}"
-    ".hero-sub b.ok{color:var(--gain)}.hero-sub b.bd{color:var(--loss)}"
-
-    # ── Schedule rail ─────────────────────────────────────────────────────────
-    ".rail{list-style:none}"
-    ".rail li{display:flex;gap:10px;align-items:baseline;padding:8px 18px;"
-    "font-size:12.5px;border-bottom:1px solid var(--line-soft)}"
-    ".rail li:last-child{border-bottom:none}"
-    ".rail .rt{color:var(--ink3);width:46px;flex-shrink:0;font-weight:600;"
-    "font-variant-numeric:tabular-nums}"
-    ".rail .re{flex:1;color:var(--ink);font-weight:500}"
-    ".rail .rs{font-size:11.5px;color:var(--ink3);white-space:nowrap}"
-    ".r-done .re,.r-done .rt{color:var(--ink3)}"
-    ".r-done .rs{color:var(--gain)}"
-    ".r-next{background:var(--accent-soft)}"
-    ".r-next .rt,.r-next .re,.r-next .rs{color:var(--accent)}"
-    ".r-off .re,.r-off .rt{color:var(--ink3);opacity:.6}"
-
-    # ── Config drawer ─────────────────────────────────────────────────────────
-    "details.cfgd summary{list-style:none;cursor:pointer}"
-    "details.cfgd summary::-webkit-details-marker{display:none}"
-    "details.cfgd summary .ct::after{content:'\\25B8';margin-left:auto;color:var(--ink3);"
-    "transition:transform .2s}"
-    "details.cfgd[open] summary .ct::after{transform:rotate(90deg)}"
-    ".cfg-sum{padding:10px 18px 12px;font-size:12.5px;color:var(--ink2);line-height:1.6}"
-    ".cfg-sum b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}"
-    "details.cfgd[open] .cfg-sum{display:none}"
-
-    # ── Activity feed ─────────────────────────────────────────────────────────
-    ".fchips{display:flex;gap:6px;flex-wrap:wrap;padding:10px 18px 4px}"
-    ".fchip{font-size:11.5px;font-weight:600;border-radius:100px;padding:4px 12px;"
-    "cursor:pointer;background:var(--line-soft);color:var(--ink2);border:none;"
-    "font-family:inherit}"
-    ".fchip.on{background:var(--accent);color:var(--on-accent)}"
-    ".feed{list-style:none;padding:6px 0 8px}"
-    ".feed li{display:flex;gap:9px;align-items:baseline;padding:7px 18px;"
-    "font-size:12.5px;border-bottom:1px solid var(--line-soft)}"
-    ".feed li:last-child{border-bottom:none}"
-    ".feed .ft{color:var(--ink3);width:74px;flex-shrink:0;font-variant-numeric:tabular-nums}"
-    ".ftag{flex-shrink:0;font-size:10px;font-weight:700;letter-spacing:.04em;"
-    "border-radius:5px;padding:1px 7px;width:48px;text-align:center}"
-    ".ft-alert{background:var(--warn-soft);color:var(--warn)}"
-    ".ft-order{background:var(--accent-soft);color:var(--accent)}"
-    ".ft-gtt{background:rgba(88,86,214,.12);color:#7D7AFF}"
-    "@media (prefers-color-scheme:light){.ft-gtt{color:#3634A3}}"
-    ".ft-exit{background:var(--gain-soft);color:var(--gain)}"
-    ".ft-err{background:var(--loss-soft);color:var(--loss)}"
-    ".feed .fe{flex:1;color:var(--ink);overflow-wrap:anywhere}"
-    ".fdim{color:var(--ink3)}"
-
-    # ── Commodity intelligence — key/value + action rows ──────────────────────
-    # The standalone Commodity Intelligence card is gone; these two classes are
-    # reused inside an expanded volatility tile (see .vgt below), which now
-    # carries the agent verdict for the same six scrips it charts.
-    ".cakv{display:grid;grid-template-columns:1fr auto;gap:2px 10px;font-size:11.5px;"
-    "color:var(--ink3)}"
-    ".cakv span:nth-child(even){color:var(--ink);text-align:right;"
-    "font-variant-numeric:tabular-nums;font-weight:600}"
-    ".cabtns{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}"
-    ".cabtns .btn{padding:5px 11px;font-size:11.5px}"
-
-    # ── Performance ───────────────────────────────────────────────────────────
-    ".tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));"
-    "gap:14px 18px;padding:14px 18px 8px}"
-    ".tile{padding:0}"
-    ".tile .tv2{font-size:1.45em;font-weight:650;letter-spacing:-.02em;"
-    "font-variant-numeric:tabular-nums}"
-    ".tile .tl2{font-size:10.5px;color:var(--ink3);text-transform:uppercase;"
-    "letter-spacing:.06em;margin-top:2px;font-weight:600}"
-    ".hmwrap{padding:2px 18px 16px}"
-    ".hmlbl{font-size:10.5px;color:var(--ink3);font-weight:600;text-transform:uppercase;"
-    "letter-spacing:.06em;margin:8px 0 6px}"
-    ".hm{display:grid;grid-template-columns:repeat(6,26px);gap:4px}"
-    ".hm div{width:26px;height:26px;border-radius:6px;background:var(--line-soft)}"
-
-    # ── Strategy scorecard ───────────────────────────────────────────────────
-    ".sct-wrap{padding:6px 18px 14px;overflow-x:auto}"
-    ".sct{width:100%;border-collapse:collapse;font-size:12.5px}"
-    ".sct th{text-align:left;font-size:10px;color:var(--ink3);text-transform:uppercase;"
-    "letter-spacing:.05em;font-weight:650;padding:6px 8px;"
-    "border-bottom:1px solid var(--line)}"
-    ".sct td{padding:8px;border-bottom:1px solid var(--line-soft);"
-    "font-variant-numeric:tabular-nums;white-space:nowrap}"
-    ".sct td.scn{font-weight:600}"
-    ".sct td.ok{color:var(--gain)}.sct td.bd{color:var(--loss)}"
-    ".scb{display:inline-block;padding:2px 9px;border-radius:100px;"
-    "font-size:10.5px;font-weight:650;white-space:nowrap}"
-    ".scb-ok{background:var(--gain-soft);color:var(--gain)}"
-    ".scb-wn{background:var(--warn-soft);color:var(--warn)}"
-    ".scb-p{background:var(--line-soft);color:var(--ink2)}"
-
-    # ── Segmented control ────────────────────────────────────────────────────
-    ".seg{display:inline-flex;gap:2px;background:var(--line-soft);"
-    "border:1px solid var(--line-soft);border-radius:9px;padding:2px}"
-    ".seg button,.seg a{border:0;background:transparent;font-size:12px;font-weight:600;"
-    "color:var(--ink2);padding:4px 11px;border-radius:7px;cursor:pointer;"
-    "font-family:inherit;transition:background .15s,color .15s;"
-    "text-decoration:none;display:inline-flex;align-items:center}"
-    ".seg button.on,.seg a.on{background:var(--surface);color:var(--ink);"
-    "box-shadow:0 1px 3px rgba(0,0,0,.14)}"
-
-    # ── Volatility grid — every tracked scrip charted at once ────────────────
-    # Small multiples: each tile is a bare trend-coloured sparkline (no axes, so
-    # it stays legible at the ~150px a two-up phone layout allows). Tapping one
-    # expands it in place to the full axed chart with drag-zoom, the stats
-    # readout and that scrip's agent verdict + Approve/Reject.
-    ".vg-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;"
-    "padding:12px 18px 0}"
-    ".vg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(146px,1fr));"
-    "gap:10px;padding:12px 18px 4px}"
-    # Phone: pin two columns rather than letting auto-fit decide. At 375px the
-    # track only just fits, so anything that steals a few px — a scrollbar, a
-    # wider safe-area inset — silently drops it to one column and the whole
-    # small-multiples read is gone. 1fr 1fr degrades by narrowing instead.
-    # minmax(0,...) not 1fr: a bare 1fr floors at min-content, so a long badge
-    # like "BUY · APPROVED" widens its column and the two come out uneven.
-    "@media (max-width:420px){.vg-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);"
-    "padding:10px 14px 4px;gap:8px}}"
-    ".vgt{background:var(--surface2);border:1px solid var(--line-soft);"
-    "border-radius:12px;padding:9px 10px 7px;cursor:pointer;"
-    "transition:border-color .15s,background .15s}"
-    ".vgt:hover{border-color:var(--line)}"
-    # An expanded tile takes the full row so the axed chart gets real width —
-    # grid-column:1/-1 works whatever column count auto-fit landed on.
-    ".vgt.on{grid-column:1/-1;cursor:default;background:var(--surface);"
-    "border-color:var(--accent)}"
-    # Wraps rather than ellipsising: "BUY · APPROVED" dropping to a second line
-    # is fine, truncating it to "BUY · A…" hides whether the desk already acted.
-    ".vgt-h{display:flex;align-items:center;justify-content:space-between;"
-    "gap:4px 6px;flex-wrap:wrap}"
-    ".vgt-h b{font-size:12.5px;letter-spacing:-.01em}"
-    ".vgt-n{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;margin-top:3px}"
-    ".vgt-iv{font-size:1.32em;font-weight:650;letter-spacing:-.02em;line-height:1.1;"
-    "font-variant-numeric:tabular-nums}"
-    ".vgt.on .vgt-iv{font-size:2.1em}"
-    ".vm-state{display:inline-flex;align-items:center;"
-    "font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;"
-    "padding:3px 10px;border-radius:100px}"
-    ".vm-exp{color:var(--loss);background:var(--loss-soft)}"
-    ".vm-con{color:var(--gain);background:var(--gain-soft)}"
-    ".vm-std{color:var(--ink2);background:var(--line-soft)}"
-    ".vgt-c{position:relative;margin-top:6px}"
-    ".vgt-c canvas{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}"
-    ".vgt-c canvas{display:block;width:100%;height:62px}"
-    ".vgt.on .vgt-c canvas{height:280px}"
-    "@media (max-width:640px){.vgt.on .vgt-c canvas{height:230px}}"
-    # Expanded-only block: stats, reasoning, actions.
-    ".vgt-x{display:none}"
-    ".vgt.on .vgt-x{display:block;margin-top:10px}"
-    ".vgt-x .cakv{font-size:12px}"
-    ".vgt-sum{font-size:.72em;color:var(--ink3);margin-top:8px;line-height:1.5}"
-    ".vgt-hint{font-size:.68em;color:var(--ink3);margin-top:7px}"
-    ".vm-tip{position:absolute;display:none;background:var(--ink);color:var(--bg);"
-    "font-size:11.5px;font-weight:600;padding:4px 9px;border-radius:7px;"
-    "transform:translate(-50%,-135%);pointer-events:none;white-space:nowrap;"
-    "font-variant-numeric:tabular-nums;box-shadow:0 4px 14px rgba(0,0,0,.25)}"
-    ".vm-foot{display:flex;gap:6px 18px;flex-wrap:wrap;align-items:center;"
-    "padding:10px 18px 14px;font-size:12px;color:var(--ink2)}"
-    ".vm-foot b{color:var(--ink);font-variant-numeric:tabular-nums;font-weight:600}"
-    ".vm-legend{margin-left:auto;display:flex;gap:12px;font-size:11px;color:var(--ink3)}"
-    ".vm-legend i{display:inline-block;width:14px;height:3px;border-radius:2px;"
-    "margin-right:5px;vertical-align:middle}"
-
-    # ── Ad-hoc IV probe (Markets tab card) ────────────────────────────────────
-    ".ah-form{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;"
-    "padding:0 18px 6px}"
-    ".ah-l{display:flex;flex-direction:column;gap:3px;font-size:.72em;"
-    "color:var(--ink3);letter-spacing:.02em;text-transform:uppercase;font-weight:600}"
-    ".ah-l input,.ah-l select{font:inherit;font-size:16px;padding:8px 10px;"
-    "background:var(--surface);color:var(--ink);border:1px solid var(--line);"
-    "border-radius:8px;min-width:0}"
-    ".ah-l input{min-width:180px}"
-    ".ah-hint{padding:6px 18px 12px;font-size:.68em;color:var(--ink3)}"
-    ".ah-err{margin:8px 18px 14px;padding:10px 12px;border-radius:8px;"
-    "background:rgba(220,68,68,.10);color:var(--loss-b);font-size:.78em}"
-    ".ah-prog{padding:12px 18px 16px;font-size:.82em;color:var(--ink2)}"
-    ".ah-prog .ah-el{color:var(--ink3);font-size:.85em;margin-left:6px}"
-    ".ah-stat{padding:6px 18px 8px;font-size:.78em;color:var(--ink2);line-height:1.5;"
-    "font-variant-numeric:tabular-nums}"
-    ".ah-stat b{color:var(--ink);font-weight:600}"
-    ".ah-img{display:block;width:100%;max-width:1100px;margin:6px auto 4px;"
-    "border-radius:10px;border:1px solid var(--line);background:#fff}"
-    ".ah-links{padding:6px 18px 14px;font-size:.75em}"
-    ".ah-links a{color:var(--accent);text-decoration:none;margin-right:14px}"
-    "@media (max-width:640px){.ah-l input{min-width:120px}}"
-
-    # ── Bottom tab bar — primary nav (Home/Markets/Settings/More) ─────────────
-    # Fixed on every screen size: the page lives mostly on an iPhone, so this
-    # is the main way to move around; on desktop it just reads as a slim
-    # footer nav. Frosted to match the topbar.
-    ".tabbar{position:fixed;left:0;right:0;bottom:0;z-index:100;"
-    "background:var(--glass);"
-    "backdrop-filter:saturate(180%) blur(20px);"
-    "-webkit-backdrop-filter:saturate(180%) blur(20px);"
-    "border-top:1px solid var(--line-soft);"
-    "padding-bottom:env(safe-area-inset-bottom)}"
-    ".tabbar-in{max-width:640px;margin:0 auto;display:flex}"
-    ".tb-item{flex:1;display:flex;flex-direction:column;align-items:center;"
-    "justify-content:center;gap:2px;padding:7px 4px 6px;min-height:50px;"
-    "color:var(--ink3);text-decoration:none;font-size:10px;font-weight:600;"
-    "letter-spacing:.01em}"
-    ".tb-item svg{width:22px;height:22px;stroke:currentColor;fill:none;"
-    "stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}"
-    ".tb-item.on{color:var(--accent)}"
-
-    # ── Swipe carousel — /control's 4 panels ──────────────────────────────────
-    # align-items:flex-start keeps each panel at its own natural height
-    # instead of being stretched to the tallest sibling; _SWIPE_JS then pins
-    # #swipe's own height to whichever panel is active (animated on change).
-    ".swipe{display:flex;align-items:flex-start;overflow-x:auto;overflow-y:hidden;"
-    "scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;"
-    "scrollbar-width:none;transition:height .22s cubic-bezier(.25,.46,.45,.94)}"
-    ".swipe::-webkit-scrollbar{display:none}"
-    ".panel{flex:0 0 100%;min-width:0;scroll-snap-align:start}"
-
-    # ── More panel — link-tiles to the rarely-used pages ──────────────────────
-    ".morelinks{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));"
-    "gap:10px}"
-    ".mltile{background:var(--surface);border:1px solid var(--line-soft);"
-    "border-radius:14px;padding:15px;text-decoration:none;color:var(--ink);"
-    "display:flex;flex-direction:column;gap:4px;box-shadow:var(--shadow)}"
-    ".mltile:active{background:var(--surface2)}"
-    ".mltile b{font-size:14px;font-weight:650}"
-    ".mltile span{font-size:11.5px;color:var(--ink3);line-height:1.4}"
-
-    # ── Mobile / touch — this page's primary device is an iPhone ─────────────
-    # No visual scaling here (that's the max-width:980px/640px rules above);
-    # this is purely about the page behaving like a native app on a touch
-    # screen: no accidental Safari zoom, no missed taps, no gray flash, and
-    # content that respects the notch / home-indicator safe areas.
-    "a,button,input,select,summary{-webkit-tap-highlight-color:transparent}"
-    "@media (hover:none) and (pointer:coarse){"
-    ".btn{min-height:44px;padding:11px 16px}"
-    ".btn.bfull{min-height:48px}"
-    ".fchip{min-height:36px;padding:8px 14px}"
-    ".seg button{min-height:36px;padding:8px 13px}"
-    ".tb-nav a{padding:10px 13px;min-height:44px;display:flex;align-items:center}"
-    ".mdr,.pr2{min-height:44px}"
-    ".vg-head .seg button{min-height:40px}"
-    # A whole tile is the tap target for expand/collapse, so it needs the
-    # 44px floor even though it isn't a <button>.
-    ".vgt{min-height:44px}"
-    "}"
-    "button,a.btn,.seg button,.fchip{touch-action:manipulation}"
-    ".topbar{padding-top:env(safe-area-inset-top)}"
-    ".wrap{padding-left:calc(16px + env(safe-area-inset-left));"
-    "padding-right:calc(16px + env(safe-area-inset-right));"
-    "padding-bottom:calc(84px + env(safe-area-inset-bottom))}"
-)
-
-# ── /control live script — shared by Home/Markets/Settings tabs ──────────────
-# Live positions + hero MTM (30s), summary poll → meters/pills/next-job (30s,
-# also drives the emergency-stop/paper/mode watch-and-reload), schedule-rail
-# re-marking, commodity intelligence cards with inline approve/reject (5 min),
-# and the Home intraday sparkline. Every DOM lookup is null-guarded, so a tab
-# missing some of these elements (e.g. Markets has no #pos-wrap) just no-ops
-# for that piece rather than erroring. The page seeds
-# window.__realized/__estop/__paper/__mode/__snaps first.
-_CONTROL_LIVE_JS = r"""
-<script>
-(function(){
-'use strict';
-function $(i){return document.getElementById(i)}
-function tok(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
-var MTM=null;
-function updateHero(){
-var nEl=$('hero-net');if(!nEl)return;
-var net=window.__realized+(MTM==null?0:MTM);
-nEl.innerHTML=inr(net);
-nEl.className='hero-pnl '+(net>0?'ok':(net<0?'bd':''))}
-function inr(x){if(x==null)return '—';
-var s=x>0?'+':(x<0?'−':'');
-return s+'₹'+Math.abs(Math.round(x)).toLocaleString('en-IN')}
-function num(x,d){return x==null?'—':Number(x).toFixed(d==null?1:d)}
-function esc(s){return (s==null?'':String(s)).replace(/[&<>"]/g,function(c){
-return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
-function loadPositions(){
-fetch('/commodity-agents/portfolio-greeks').then(function(r){
-if(r.status===503)throw new Error('No Kite session — live greeks unavailable');
-if(!r.ok)throw new Error('Live positions unavailable (HTTP '+r.status+')');
-return r.json()}).then(function(d){
-var w=document.getElementById('pos-wrap');if(!w)return;
-if(!d.positions.length){
-w.innerHTML='<div style="padding:13px 16px;font-size:.78em;color:#8E8E93">No open option positions.</div>';
-}else{
-var h='<table><thead><tr><th>Symbol</th><th>Side</th><th class="tr">Qty</th>'+
-'<th class="tr">Entry</th><th class="tr">LTP</th><th class="tr">P&amp;L</th>'+
-'<th class="tr">SL</th><th class="tr">Δ</th><th class="tr">Θ/day</th></tr></thead><tbody>';
-d.positions.forEach(function(p){
-var pc=p.pnl==null?'':(p.pnl>=0?' ok':' bd');
-h+='<tr><td>'+esc(p.tradingsymbol)+'</td><td>'+esc(p.side)+'</td>'+
-'<td class="tr">'+p.quantity+'</td><td class="tr">'+num(p.entry_price,2)+'</td>'+
-'<td class="tr">'+num(p.ltp,2)+'</td>'+
-'<td class="tr'+pc+'" style="font-weight:600">'+inr(p.pnl)+'</td>'+
-'<td class="tr">'+num(p.sl,2)+'</td><td class="tr">'+num(p.delta,3)+'</td>'+
-'<td class="tr">'+inr(p.theta_per_day)+'</td></tr>'});
-h+='</tbody></table>';
-var chips=Object.keys(d.straddles||{}).map(function(k){
-var g=d.straddles[k];var bad=Math.abs(g.net_delta_per_lot)>=0.2;
-return '<span class="pill '+(bad?'pr':'pg')+'">'+esc(g.underlying)+
-' straddle Δ '+(g.net_delta_per_lot>0?'+':'')+g.net_delta_per_lot+'/lot</span>'}).join(' ');
-var t=d.totals||{};var mg='';
-if(d.margins){mg=Object.keys(d.margins).map(function(seg){
-return seg+' ₹'+Math.round(d.margins[seg].net).toLocaleString('en-IN')+' free'}).join(' · ')}
-h+='<div style="padding:10px 16px 13px;font-size:.74em;color:#636366">'+
-(chips?chips+'<br>':'')+
-'Book Δ '+num(t.net_delta_units)+' · vega '+num(t.net_vega)+
-' · θ '+inr(t.net_theta_per_day)+'/day'+(mg?' · '+mg:'')+'</div>';
-w.innerHTML=h;}
-var t2=d.totals||{};
-MTM=t2.open_mtm!=null?t2.open_mtm:(d.positions.length?null:0);
-var mEl=$('hero-mtm');var tEl=$('hero-theta');
-if(tEl)tEl.innerHTML=t2.net_theta_per_day!=null?inr(t2.net_theta_per_day)+'/day':'₹0/day';
-if(mEl&&MTM!=null){mEl.innerHTML=inr(MTM);mEl.className=MTM>=0?'ok':'bd'}
-updateHero();
-}).catch(function(e){
-var m=document.getElementById('pos-msg');if(m)m.textContent=e.message;});
-}
-
-/* ── summary poll: meters, kite pill, next job, rail, updated-at ── */
-function inru(x){return '₹'+Math.abs(Math.round(x)).toLocaleString('en-IN')}
-function barCls(p){return p>=100?'bbd':(p>=60?'bwn':'bok')}
-function valCls(p){return p>=100?'bd':(p>=60?'wn':'ok')}
-function setMeter(key,cur,max,money){
-var b=$('m-'+key+'-b'),v=$('m-'+key+'-v');if(!b||!v)return;
-var p=max>0?cur/max*100:0;
-b.className='mb '+barCls(p);b.style.width=Math.min(p,100).toFixed(0)+'%';
-v.className='mv '+valCls(p);
-v.innerHTML=money?(inru(cur)+' / '+inru(max)):(cur+' / '+max)}
-function remarkRail(){
-var lis=document.querySelectorAll('.rail li[data-t]');
-var now=new Date();var nowM=now.getHours()*60+now.getMinutes();
-var nextFound=false;
-lis.forEach(function(li){
-if(li.getAttribute('data-en')!=='1')return;
-var t=parseInt(li.getAttribute('data-t'),10);
-var rs=li.querySelector('.rs');
-if(t<=nowM){li.className='r-done';if(rs)rs.innerHTML='✓'}
-else if(!nextFound){nextFound=true;li.className='r-next';if(rs)rs.innerHTML='● next'}
-else{li.className='';if(rs)rs.innerHTML='–'}})}
-function poll(){
-fetch('/api/control/summary').then(function(r){if(!r.ok)throw 0;return r.json()})
-.then(function(d){
-if(d.emergency_stop!==window.__estop||d.paper!==window.__paper||
-d.trade_mode!==window.__mode){location.reload();return}
-window.__realized=d.realized;updateHero();
-var rl=$('hero-real');if(rl){rl.innerHTML=inr(d.realized);
-rl.className=d.realized>0?'ok':(d.realized<0?'bd':'')}
-setMeter('loss',Math.round(d.today_loss),Math.round(d.max_loss),true);
-setMeter('trades',d.trades_today,d.max_trades,false);
-setMeter('pos',d.open_positions,d.max_positions,false);
-setMeter('consec',d.consec_losses,d.consec_limit,false);
-var k=$('pill-kite');if(k){k.className='pill '+(d.session_valid?'pg':'pr');
-k.innerHTML='<span class="sdot"></span>Kite '+(d.session_valid?'OK':'INVALID')}
-var nx=$('next-job');if(nx)nx.textContent=d.next_label?('next: '+d.next_label):'';
-remarkRail();
-var lut=$('lut');if(lut)lut.textContent='Updated '+new Date().toLocaleTimeString();
-}).catch(function(){})}
-
-/* commodity intelligence moved into _VOL_GRID_JS — the verdicts now ride on
-   the volatility tiles for the same scrips, so this script no longer fetches
-   /recommendations or iv-history at all. */
-
-/* ── intraday sparkline (Today card) ── */
-function daySpark(){
-var box=$('day-spark');var s=window.__snaps||[];
-if(!box||s.length<2)return;
-var w=460,h=52,vals=s.map(function(p){return p[1]});
-var min=Math.min.apply(null,vals.concat([0])),max=Math.max.apply(null,vals.concat([0]));
-if(max===min)max=min+1;
-var X=function(i){return 4+i*(w-58)/(vals.length-1)};
-var Y=function(v){return h-5-(v-min)/(max-min)*(h-10)};
-var pp=vals.map(function(v,i){return X(i).toFixed(1)+','+Y(v).toFixed(1)}).join(' ');
-var lastV=vals[vals.length-1];
-var col=lastV>=0?tok('--gain-b'):tok('--loss-b');
-var svg='<svg viewBox="0 0 '+w+' '+h+'" style="width:100%;height:'+h+'px;display:block">';
-if(min<0&&max>0)svg+='<line x1="4" y1="'+Y(0).toFixed(1)+'" x2="'+(w-54)+
-'" y2="'+Y(0).toFixed(1)+'" stroke="'+tok('--line')+'" stroke-dasharray="3 3"/>';
-svg+='<polyline points="'+pp+'" fill="none" stroke="'+col+
-'" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
-var lx=X(vals.length-1),ly=Y(lastV);
-svg+='<circle cx="'+lx.toFixed(1)+'" cy="'+ly.toFixed(1)+'" r="3" fill="'+col+'"/>';
-svg+='<text x="'+(lx+7).toFixed(1)+'" y="'+(ly+3.5).toFixed(1)+
-'" style="font-size:10px;fill:'+tok('--ink2')+'">'+inr(lastV)+'</text></svg>';
-box.innerHTML=svg}
-
-loadPositions();setInterval(loadPositions,30000);
-poll();setInterval(poll,30000);
-daySpark();remarkRail();setInterval(remarkRail,60000);
-if(window.matchMedia)
-window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',
-function(){daySpark()});
-})();
-</script>
-"""
-
-# ── /history live script — equity curve + activity-feed filters ──────────────
-# Split out of _CONTROL_LIVE_JS: these two elements moved to the History tab
-# (Performance/Scorecard/Activity review), so Home no longer needs them and
-# History doesn't need Home's positions/summary-poll/commodity-agents fetches.
-# Page seeds window.__perf first.
-_HISTORY_LIVE_JS = r"""
-<script>
-(function(){
-'use strict';
-function $(i){return document.getElementById(i)}
-function tok(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
-function inr(x){if(x==null)return '—';
-var s=x>0?'+':(x<0?'−':'');
-return s+'₹'+Math.abs(Math.round(x)).toLocaleString('en-IN')}
-
-/* ── equity curve (Performance card) ── */
-function eqChart(){
-var box=$('eq-chart');if(!box)return;
-var days=(window.__perf||{}).days||[];
-if(days.length<2){box.innerHTML='<div style="padding:0 16px 14px;font-size:.76em;'+
-'color:#8E8E93">Not enough closed trades yet — the curve appears after a few sessions.</div>';return}
-var cum=[];var c=0;
-days.forEach(function(d){c+=d[1];cum.push(c)});
-var w=560,h=180,pl=46,pr=14,pt=10,pb=20;
-var min=Math.min.apply(null,cum.concat([0])),max=Math.max.apply(null,cum.concat([0]));
-if(max===min)max=min+1;
-var X=function(i){return pl+i*(w-pl-pr)/(cum.length-1)};
-var Y=function(v){return pt+(1-(v-min)/(max-min))*(h-pt-pb)};
-var NS='http://www.w3.org/2000/svg';
-function mk(n,a){var e=document.createElementNS(NS,n);
-for(var k in a)e.setAttribute(k,a[k]);return e}
-var svg=mk('svg',{viewBox:'0 0 '+w+' '+h});
-svg.style.width='100%';svg.style.display='block';
-var ACC=tok('--accent');
-for(var i=0;i<=4;i++){
-var gv=min+(max-min)*i/4;
-svg.appendChild(mk('line',{x1:pl,y1:Y(gv),x2:w-pr,y2:Y(gv),stroke:tok('--line-soft')}));
-var t=mk('text',{x:pl-6,y:Y(gv)+3.5,'text-anchor':'end'});
-t.style.cssText='font-size:9.5px;fill:'+tok('--ink3');
-t.textContent=Math.abs(gv)>=1000?(gv/1000).toFixed(1)+'k':Math.round(gv);
-svg.appendChild(t)}
-if(min<0&&max>0)svg.appendChild(mk('line',{x1:pl,y1:Y(0),x2:w-pr,y2:Y(0),stroke:tok('--line')}));
-var line=cum.map(function(v,i){return X(i).toFixed(1)+','+Y(v).toFixed(1)}).join(' ');
-var y0=Y(Math.max(min,0));
-svg.appendChild(mk('polygon',{points:pl+','+y0+' '+line+' '+X(cum.length-1)+','+y0,
-fill:ACC,'fill-opacity':'.10'}));
-svg.appendChild(mk('polyline',{points:line,fill:'none',stroke:ACC,
-'stroke-width':2,'stroke-linejoin':'round'}));
-var li=cum.length-1;
-svg.appendChild(mk('circle',{cx:X(li),cy:Y(cum[li]),r:3.5,fill:ACC}));
-var lt=mk('text',{x:X(li)-6,y:Y(cum[li])-8,'text-anchor':'end'});
-lt.style.cssText='font-size:10.5px;font-weight:700;fill:'+tok('--ink');
-lt.textContent=inr(cum[li]);svg.appendChild(lt);
-var MO=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-[0,Math.floor(days.length/2),days.length-1].forEach(function(ix){
-var t2=mk('text',{x:X(ix),y:h-5,
-'text-anchor':ix===0?'start':(ix===days.length-1?'end':'middle')});
-t2.style.cssText='font-size:9.5px;fill:'+tok('--ink3');
-var dd=new Date(days[ix][0]);
-t2.textContent=dd.getDate()+' '+MO[dd.getMonth()];
-svg.appendChild(t2)});
-var tip=$('eq-tip');
-if(!tip){tip=document.createElement('div');tip.id='eq-tip';
-tip.style.cssText='position:fixed;pointer-events:none;background:var(--surface);'+
-'border:1px solid var(--line);border-radius:7px;padding:5px 9px;'+
-'font-size:12px;color:var(--ink);box-shadow:var(--shadow);'+
-'display:none;z-index:50;font-variant-numeric:tabular-nums';
-document.body.appendChild(tip)}
-var cross=mk('line',{y1:pt,y2:h-pb,stroke:tok('--line'),visibility:'hidden'});
-var dot=mk('circle',{r:3.5,fill:ACC,visibility:'hidden'});
-svg.appendChild(cross);svg.appendChild(dot);
-svg.addEventListener('mousemove',function(ev){
-var r=svg.getBoundingClientRect();
-var fx=(ev.clientX-r.left)/r.width*w;
-var i2=Math.round((fx-pl)/((w-pl-pr)/(cum.length-1)));
-i2=Math.max(0,Math.min(cum.length-1,i2));
-cross.setAttribute('x1',X(i2));cross.setAttribute('x2',X(i2));
-cross.setAttribute('visibility','visible');
-dot.setAttribute('cx',X(i2));dot.setAttribute('cy',Y(cum[i2]));
-dot.setAttribute('visibility','visible');
-tip.style.display='block';tip.style.left=(ev.clientX+12)+'px';
-tip.style.top=(ev.clientY-8)+'px';
-tip.innerHTML=days[i2][0]+' · day '+inr(days[i2][1])+' · cum '+inr(cum[i2])});
-svg.addEventListener('mouseleave',function(){
-cross.setAttribute('visibility','hidden');dot.setAttribute('visibility','hidden');
-tip.style.display='none'});
-box.innerHTML='';box.appendChild(svg)}
-
-/* ── activity-feed filters ── */
-document.querySelectorAll('.fchip').forEach(function(ch){
-ch.addEventListener('click',function(){
-document.querySelectorAll('.fchip').forEach(function(x){x.classList.remove('on')});
-ch.classList.add('on');
-var f=ch.getAttribute('data-f');
-document.querySelectorAll('#feed li').forEach(function(li){
-li.style.display=(f==='all'||li.getAttribute('data-k')===f)?'':'none'})})});
-
-eqChart();
-if(window.matchMedia)
-window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',function(){eqChart()});
-})();
-</script>
-"""
 
 # ── Volatility grid — every tracked scrip charted at once on /control ────────
 # Display names for the tiles; anything not listed falls back to the raw
@@ -3127,924 +2434,29 @@ _VOL_LABELS = {
     "BANKNIFTY": "Bank Nifty",
 }
 
-# Small multiples + detail-on-demand, replacing the old single-chart monitor
-# with its scrip dropdown. Every configured scrip is drawn at once as a bare
-# trend-coloured sparkline; tapping one expands it in place to the full axed
-# chart with drag-zoom, the stats readout, and that scrip's agent verdict.
-#
-# Data: /commodity-agents/{scrip}/iv-history — the LLM-free IV_SAMPLE run fires
-# every COMMODITY_AGENTS_IV_SAMPLE_MIN (5 min default) during market hours,
-# plus one richer sample per full debate cycle. Line colour comes from an
-# EMA-slope hysteresis: red while IV expands (hurts short straddles), green
-# while it contracts.
-#
-# This script also owns the commodity-agent verdicts that used to live in a
-# separate Commodity Intelligence card — same scrips, same ATM IV / VRP
-# numbers, so keeping them apart meant fetching iv-history twice per scrip.
-_VOL_GRID_JS = r"""
-<script>
-(function(){
-'use strict';
-var grid=document.getElementById('vg-grid');if(!grid)return;
-var CA='/commodity-agents';
-var MO=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-var rangeDays=parseInt(localStorage.getItem('vm-range')||'7',10);
-var cache={};    /* scrip -> {pts,at,limit} */
-var recs={};     /* scrip -> recommendation (or null) */
-var pending={};  /* recommendation id -> {action,token,lots} awaiting confirm */
-var tiles=[];
-function $(i){return document.getElementById(i)}
-function tok(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
-function esc(s){return (s==null?'':String(s)).replace(/[&<>"]/g,function(c){
-return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
-function msg(t){var e=$('vg-msg');if(e)e.textContent=t||''}
-function flash(t){msg(t);setTimeout(function(){msg('')},6000)}
-/* Only pull what the selected range can actually plot. The old single chart
-   always asked for 2000 samples; six tiles doing that on a phone is 12k rows
-   per load, and 7D of 5-min samples over a 14h MCX session is ~1200. */
-function limitFor(d){return d<=1?300:(d<=3?800:(d<=7?1600:2000))}
-
-/* ── data ───────────────────────────────────────────────────────────────── */
-function fetchSeries(scrip,cb){
-var need=limitFor(rangeDays),c=cache[scrip];
-if(c&&c.limit>=need&&Date.now()-c.at<240000){cb(c.pts);return}
-fetch(CA+'/'+scrip+'/iv-history?limit='+need)
-.then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json()})
-.then(function(d){
-var pts=(d.points||[]).map(function(p){return{
-t:new Date(p.t),iv:p.iv*100,
-rv:p.rv==null?null:p.rv*100,vrp:p.vrp==null?null:p.vrp*100}})
-.filter(function(p){return isFinite(p.iv)&&!isNaN(p.t.getTime())});
-cache[scrip]={pts:pts,at:Date.now(),limit:need};cb(pts)})
-.catch(function(){msg('IV history unavailable');cb((c&&c.pts)||[])})}
-function fetchRecs(cb){
-fetch(CA+'/recommendations').then(function(r){if(!r.ok)throw 0;return r.json()})
-.then(function(d){recs=d.recommendations||{};cb()})
-.catch(function(){recs={};cb()})}
-
-/* trend state per point: EMA slope + hysteresis -> clean runs, no flicker */
-function trendStates(pts){
-var st=new Array(pts.length).fill(0);
-if(pts.length<3)return st;
-var difs=[];for(var i=1;i<pts.length;i++)difs.push(pts[i].iv-pts[i-1].iv);
-var m=0;difs.forEach(function(d){m+=d*d});
-var thr=Math.min(.5,Math.max(.015,.45*Math.sqrt(m/difs.length)));
-var ema=0,curSt=0;
-for(var j=1;j<pts.length;j++){
-ema=.25*(pts[j].iv-pts[j-1].iv)+.75*ema;
-if(ema>thr)curSt=1;else if(ema<-thr)curSt=-1;
-st[j]=curSt}
-return st}
-function visible(all){
-if(rangeDays>=99||!all.length)return all;
-var cutoff=all[all.length-1].t.getTime()-rangeDays*86400000;
-return all.filter(function(p){return p.t.getTime()>=cutoff})}
-function fmtHM(d){var h=d.getHours(),m=d.getMinutes();
-return (h<10?'0':'')+h+':'+(m<10?'0':'')+m}
-
-/* ── drawing ────────────────────────────────────────────────────────────── */
-/* One renderer, two densities: collapsed tiles drop the axes, grid and date
-   labels entirely (at the ~150px a two-up phone grid allows, chrome would eat
-   the line), expanded tiles get the full chart the old monitor drew. */
-/* draw() = full render + a snapshot of the result, so a drag-to-zoom selection
-   repaints only snapshot + highlight per frame instead of re-rendering the
-   whole series (and rewriting the stats DOM) on every pointermove. */
-function draw(t){
-drawCore(t);
-if(!t.expanded)return;
-if(!t.bg)t.bg=document.createElement('canvas');
-t.bg.width=t.cv.width;t.bg.height=t.cv.height;
-if(t.bg.width&&t.bg.height)t.bg.getContext('2d').drawImage(t.cv,0,0)}
-function drawCore(t){
-var all=(cache[t.c]&&cache[t.c].pts)||[];
-var canvas=t.cv,ctx=t.ctx,big=t.expanded;
-var dpr=window.devicePixelRatio||1;
-var W=canvas.parentElement.clientWidth,H=canvas.clientHeight||62;
-if(W<=0)return;
-canvas.width=W*dpr;canvas.height=H*dpr;
-ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,W,H);
-/* basePts = range-filtered (trading-hours-only, no calendar gaps to plot);
-   pts = basePts further sliced to the active drag-zoom window, if any. The
-   stats always read basePts (below) so zooming into an older window never
-   makes the "current IV" reading look stale. */
-var basePts=visible(all);
-var pts=basePts;
-if(big&&t.zoom){
-var zi0=Math.max(0,Math.min(t.zoom.i0,basePts.length-1));
-var zi1=Math.max(zi0,Math.min(t.zoom.i1,basePts.length-1));
-pts=basePts.slice(zi0,zi1+1)}
-t.view={pts:pts,X:null,Y:null};
-if(pts.length<2){
-ctx.font='600 '+(big?12:10)+'px -apple-system,sans-serif';ctx.fillStyle=tok('--ink3');
-ctx.textAlign='center';ctx.textBaseline='middle';
-ctx.fillText(big?'Not enough IV samples yet':'no data',W/2,H/2);
-stats(t,all,basePts,[]);return}
-var st=trendStates(pts);
-var pad=big?{l:46,r:14,t:12,b:24}:{l:2,r:2,t:7,b:5};
-var iw=W-pad.l-pad.r,ih=H-pad.t-pad.b;
-var lo=Infinity,hi=-Infinity;
-pts.forEach(function(p){if(p.iv<lo)lo=p.iv;if(p.iv>hi)hi=p.iv});
-var span=Math.max(.6,hi-lo);lo-=span*.1;hi+=span*.1;
-/* index-based (not calendar-time-based) x-axis: every point gets equal
-   width regardless of the real gap before it, so overnight/weekend gaps
-   between trading sessions don't eat most of the chart's width. */
-var X=function(i){return pts.length>1?pad.l+i/(pts.length-1)*iw:pad.l+iw/2};
-var Y=function(v){return pad.t+(1-(v-lo)/(hi-lo))*ih};
-t.view.X=X;t.view.Y=Y;
-var cGrid=tok('--line-soft'),cInk3=tok('--ink3');
-var cGain=tok('--gain-b'),cLoss=tok('--loss-b'),cNeut=tok('--ink3');
-if(big){
-/* y grid + % labels */
-ctx.font='600 10.5px -apple-system,sans-serif';
-ctx.textAlign='right';ctx.textBaseline='middle';
-var stp=(hi-lo)>=8?2:((hi-lo)>=3?1:.5);
-for(var v=Math.ceil(lo/stp)*stp;v<=hi;v+=stp){
-var y=Y(v);
-ctx.strokeStyle=cGrid;ctx.lineWidth=1;
-ctx.beginPath();ctx.moveTo(pad.l,y);ctx.lineTo(W-pad.r,y);ctx.stroke();
-ctx.fillStyle=cInk3;
-ctx.fillText(v.toFixed(stp<1?1:0)+'%',pad.l-7,y)}
-/* x labels: hours for 1D, day starts otherwise */
-ctx.textAlign='center';ctx.textBaseline='top';ctx.fillStyle=cInk3;
-if(rangeDays<=1){
-var step=Math.max(1,Math.floor(pts.length/6));
-for(var i2=0;i2<pts.length;i2+=step)
-ctx.fillText(fmtHM(pts[i2].t),X(i2),H-pad.b+7);
-/* session-break marker: a "1D" window can still straddle two trading
-   sessions (e.g. late yesterday + early today) since there's no
-   overnight data to separate them visually otherwise */
-var lastDay1=pts[0].t.getFullYear()+'-'+pts[0].t.getMonth()+'-'+pts[0].t.getDate();
-for(var i5=1;i5<pts.length;i5++){
-var dk1=pts[i5].t.getFullYear()+'-'+pts[i5].t.getMonth()+'-'+pts[i5].t.getDate();
-if(dk1!==lastDay1){
-lastDay1=dk1;
-ctx.save();ctx.strokeStyle=cGrid;ctx.setLineDash([3,3]);
-ctx.beginPath();ctx.moveTo(X(i5),pad.t);ctx.lineTo(X(i5),H-pad.b);ctx.stroke();
-ctx.restore()}}}
-else{
-var lastDay=null,dayIdx=0;
-var skip=rangeDays>=99?2:1;
-for(var i3=0;i3<pts.length;i3++){
-var dk=pts[i3].t.getFullYear()+'-'+pts[i3].t.getMonth()+'-'+pts[i3].t.getDate();
-if(dk!==lastDay){
-lastDay=dk;dayIdx++;
-if(i3>0){ctx.strokeStyle=cGrid;
-ctx.beginPath();ctx.moveTo(X(i3),pad.t);ctx.lineTo(X(i3),H-pad.b);ctx.stroke()}
-if(dayIdx%skip===0)
-ctx.fillText(pts[i3].t.getDate()+' '+MO[pts[i3].t.getMonth()],X(i3),H-pad.b+7)}}}}
-/* one quiet area fill under the whole curve */
-ctx.beginPath();ctx.moveTo(X(0),H-pad.b);
-for(var j=0;j<pts.length;j++)ctx.lineTo(X(j),Y(pts[j].iv));
-ctx.lineTo(X(pts.length-1),H-pad.b);ctx.closePath();
-ctx.globalAlpha=.05;ctx.fillStyle=tok('--ink');ctx.fill();ctx.globalAlpha=1;
-/* trend-coloured line segments */
-function col(i){return st[i]===1?cLoss:(st[i]===-1?cGain:cNeut)}
-var i0=0;
-for(var k=1;k<=pts.length;k++){
-if(k===pts.length||col(k)!==col(i0)){
-var end=Math.min(k,pts.length-1);
-ctx.beginPath();ctx.moveTo(X(i0),Y(pts[i0].iv));
-for(var q=i0+1;q<=end;q++)ctx.lineTo(X(q),Y(pts[q].iv));
-ctx.strokeStyle=col(i0);ctx.lineWidth=big?2.2:1.7;
-ctx.lineJoin='round';ctx.lineCap='round';ctx.stroke();
-i0=k}}
-/* endpoint */
-var li=pts.length-1,lx=X(li),ly=Y(pts[li].iv),lc=col(li);
-ctx.globalAlpha=.22;
-ctx.beginPath();ctx.arc(lx,ly,big?8:5,0,Math.PI*2);ctx.fillStyle=lc;ctx.fill();
-ctx.globalAlpha=1;
-ctx.beginPath();ctx.arc(lx,ly,big?3.5:2.4,0,Math.PI*2);ctx.fillStyle=lc;ctx.fill();
-/* stats always reflect the full (unzoomed) range so "current IV" never reads
-   as stale just because the chart is zoomed into an older window */
-stats(t,all,basePts,trendStates(basePts))}
-
-function stats(t,all,pts,st){
-var r=t.r;
-function set(k,v){var e=r[k];if(e)e.textContent=v}
-if(!pts.length){
-if(r.iv)r.iv.innerHTML='&mdash;';
-if(r.state){r.state.className='vm-state vm-std';r.state.textContent='no data'}
-['open','rangev','rv','vrp'].forEach(function(k){
-var e=r[k];if(e)e.innerHTML='&mdash;'});
-return}
-var last=pts[pts.length-1];
-set('iv',last.iv.toFixed(1)+'%');
-/* reference = newest sample at least 24h old (MCX sessions span midnight) */
-var refT=last.t.getTime()-86400000,d0=0;
-for(var i=pts.length-1;i>=0;i--){if(pts[i].t.getTime()<=refT){d0=i;break}}
-var open=pts[d0].iv,delta=last.iv-open;
-var lo=Infinity,hi=-Infinity;
-all.forEach(function(p){if(p.iv<lo)lo=p.iv;if(p.iv>hi)hi=p.iv});
-set('open',open.toFixed(1)+'%');
-set('rangev',lo.toFixed(1)+' – '+hi.toFixed(1)+'%');
-set('rv',last.rv==null?'—':last.rv.toFixed(1)+'%');
-set('vrp',last.vrp==null?'—':((last.vrp>=0?'+':'−')+Math.abs(last.vrp).toFixed(1)+' pts'));
-var s=st.length?st[st.length-1]:0;
-/* A 153px two-up tile can't hold "Contracting · −6.2 pts / 24h" on one line —
-   it wraps and shoves the sparkline down. Collapsed tiles show the 24h delta
-   alone; the pill's colour already carries the trend, and pairing an arrow
-   with a signed number just reads as a double negative. Note the two can
-   legitimately disagree (green "−0.0 pts" = EMA turning up on a flat day),
-   which is exactly why the word only appears when there's room for it. */
-var dTxt=(delta>=0?'+':'−')+Math.abs(delta).toFixed(1)+' pts';
-var word=s===1?'Expanding':(s===-1?'Contracting':'Steady');
-if(r.state){
-r.state.className='vm-state '+(s===1?'vm-exp':(s===-1?'vm-con':'vm-std'));
-r.state.textContent=t.expanded?(word+' · '+dTxt+' / 24h'):dTxt}}
-
-/* ── agent verdict, folded into the tile ────────────────────────────────── */
-function badge(rec){
-if(!rec)return {cls:'pm',txt:'NO DATA'};
-if(rec.risk_vetoed)return {cls:'pa',txt:'RISK VETO'};
-var cls=rec.direction==='SELL'?'pr':(rec.direction==='BUY'?'pg':'pm');
-var txt=rec.direction==='NO_TRADE'?'NO TRADE':rec.direction;
-if(rec.status&&rec.status!=='PROPOSED')txt+=' · '+rec.status;
-return {cls:cls,txt:txt}}
-function applyRec(t){
-var rec=recs[t.c],r=t.r,b=badge(rec);
-if(r.badge){r.badge.className='pill '+b.cls;r.badge.textContent=b.txt}
-function pair(k,vk,show,val){
-var ke=r[k],ve=r[vk];if(!ke||!ve)return;
-ke.hidden=!show;ve.hidden=!show;if(show)ve.textContent=val}
-pair('confk','conf',!!(rec&&rec.confidence!=null),
-rec?Math.round(rec.confidence*100)+'%':'');
-pair('sizek','size',!!(rec&&rec.suggested_lots!=null),
-rec?rec.suggested_lots+' lot'+(rec.suggested_lots===1?'':'s'):'');
-if(r.sum)r.sum.innerHTML=(rec&&rec.reasoning_summary)?
-esc(rec.reasoning_summary.slice(0,220)):'';
-if(r.btns){
-var out='';
-/* Approve/Reject only ever render inside an expanded tile (.vgt-x is
-   display:none otherwise), so a money button is never one stray tap away
-   from a sparkline. The POST still needs a second confirming tap. */
-if(rec&&rec.status==='PROPOSED'&&!rec.risk_vetoed&&rec.direction!=='NO_TRADE'){
-out+='<button class="btn bg2" data-lots="'+(rec.suggested_lots||1)+
-'" onclick="vgDecide('+rec.id+',\'approve\',this)">Approve</button>'+
-'<button class="btn br2" onclick="vgDecide('+rec.id+
-',\'reject\',this)">Reject</button>'}
-out+='<a class="btn bm" style="text-decoration:none" href="'+CA+'/analyze?t='+
-encodeURIComponent(t.c)+'">Analyze</a>';
-r.btns.innerHTML=out}}
-window.vgDecide=function(id,action,btn){
-var body={recommendation_id:id,action:action};
-var p=pending[id];
-if(p&&p.action===action){body.confirm_token=p.token;body.lots=parseInt(p.lots,10)||1}
-fetch(CA+'/decision',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify(body)})
-.then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})})
-.then(function(res){
-if(!res.ok){flash(res.j.detail||'error');return}
-if(res.j.status==='confirm_required'){
-pending[id]={action:action,token:res.j.confirm_token,
-lots:btn.getAttribute('data-lots')||1};
-btn.textContent='CONFIRM '+action.toUpperCase();return}
-delete pending[id];
-flash(action.toUpperCase()+' recorded — '+res.j.status+
-(res.j.note?' ('+res.j.note+')':''));
-fetchRecs(function(){tiles.forEach(applyRec)})})
-.catch(function(){flash('network error')})};
-
-/* ── expand / collapse ──────────────────────────────────────────────────── */
-/* Every tile starts expanded (the full chart is the useful view); a header tap
-   collapses just that tile and is remembered in localStorage['vg-closed'].
-   Not an accordion any more — all six stack one below the other. */
-function closedSet(){try{return JSON.parse(localStorage.getItem('vg-closed')||'[]')}catch(e){return[]}}
-function setExpanded(t,on){
-if(t.expanded===on)return;
-t.expanded=on;t.zoom=null;
-t.el.classList.toggle('on',on);
-t.el.setAttribute('aria-expanded',on?'true':'false');
-/* touch-action:none while expanded — the chart owns the whole gesture and
-   decides itself (see bind(): direction lock). pan-y let iOS claim any drag
-   that drifted vertically and cancel the selection half-way. Collapsed tiles
-   leave touch alone so a horizontal swipe still moves the tab carousel. */
-t.cv.style.touchAction=on?'none':'';
-t.tip.style.display='none'}
-function setOpen(scrip,on){
-tiles.forEach(function(t){if(t.c===scrip)setExpanded(t,on)});
-var cl=tiles.filter(function(t){return!t.expanded}).map(function(t){return t.c});
-try{localStorage.setItem('vg-closed',JSON.stringify(cl))}catch(e){}
-syncReset();
-/* Redraw synchronously, not via rAF: the .on class change is already applied
-   to layout, so reading clientWidth/Height here yields the new box — while a
-   rAF callback never fires at all if the page isn't compositing, which leaves
-   the expanded tile showing its 62px sparkline bitmap stretched over 190px.
-   Panel height changes too; the ResizeObserver in _SWIPE_JS repins the
-   carousel off that. */
-tiles.forEach(function(t){draw(t)})}
-/* "Reset zoom" (and a double-tap on a chart) returns to the full range but
-   keeps the tile expanded. */
-function syncReset(){var b=$('vg-collapse');if(!b)return;
-b.style.display=tiles.some(function(t){return t.zoom})?'inline-flex':'none'}
-function resetZoom(t){t.zoom=null;draw(t);syncReset()}
-
-/* ── per-tile pointer handling (tooltip + drag-to-zoom, expanded only) ──── */
-var ZOOM_MIN_PX=10,LOCK_PX=8;
-/* momentum after a scroll-mode touch, so the page doesn't stop dead */
-var glideRaf=null;
-function stopGlide(){if(glideRaf){cancelAnimationFrame(glideRaf);glideRaf=null}}
-function glide(v){stopGlide();var last=null;
-function step(ts){if(last!==null){var dt=ts-last;window.scrollBy(0,v*dt);v*=Math.pow(.995,dt)}
-last=ts;if(Math.abs(v)>.02)glideRaf=requestAnimationFrame(step);else glideRaf=null}
-if(Math.abs(v)>.05)glideRaf=requestAnimationFrame(step)}
-function bind(t){
-function nearest(mx){
-var best=0,bd=Infinity;
-for(var i=0;i<t.view.pts.length;i++){
-var d=Math.abs(t.view.X(i)-mx);if(d<bd){bd=d;best=i}}
-return best}
-function showTip(mx){
-if(!t.view.pts.length||!t.view.X)return;
-var i=nearest(mx),p=t.view.pts[i];
-t.tip.style.display='block';
-t.tip.style.left=t.view.X(i)+'px';
-t.tip.style.top=t.view.Y(p.iv)+'px';
-t.tip.textContent=p.t.getDate()+' '+MO[p.t.getMonth()]+' '+fmtHM(p.t)+
-' · '+p.iv.toFixed(1)+'%'}
-var bandRaf=null;
-function band(x0,x1){
-/* one paint per frame, from the snapshot — never a full redraw mid-drag */
-if(bandRaf)return;
-bandRaf=requestAnimationFrame(function(){bandRaf=null;
-if(!t.drag||!t.bg)return;
-var c=t.ctx,W=t.cv.clientWidth,H=t.cv.clientHeight||240,lo=Math.min(t.drag.x0,t.drag.x1),hi=Math.max(t.drag.x0,t.drag.x1);
-c.save();c.setTransform(1,0,0,1,0,0);c.clearRect(0,0,t.cv.width,t.cv.height);c.drawImage(t.bg,0,0);c.restore();
-c.fillStyle=tok('--accent');c.globalAlpha=.14;c.fillRect(lo,0,hi-lo,H);c.globalAlpha=1;
-c.strokeStyle=tok('--accent');c.lineWidth=1;c.setLineDash([4,3]);
-c.beginPath();c.moveTo(lo,0);c.lineTo(lo,H);c.moveTo(hi,0);c.lineTo(hi,H);c.stroke();
-c.setLineDash([]);
-/* live label: the window you're about to zoom into */
-if(t.view.pts.length){var a=t.view.pts[nearest(lo)].t,b=t.view.pts[nearest(hi)].t,
-lab=a.getDate()+' '+MO[a.getMonth()]+' '+fmtHM(a)+' → '+b.getDate()+' '+MO[b.getMonth()]+' '+fmtHM(b);
-c.font='600 11px -apple-system,sans-serif';var tw=c.measureText(lab).width+12,lx=Math.min(Math.max((lo+hi)/2-tw/2,2),W-tw-2);
-c.fillStyle=tok('--surface');c.globalAlpha=.92;c.fillRect(lx,4,tw,18);c.globalAlpha=1;
-c.fillStyle=tok('--accent');c.textAlign='left';c.textBaseline='middle';c.fillText(lab,lx+6,13)}})}
-t.cv.addEventListener('pointerdown',function(ev){
-if(!t.expanded)return;
-var r=t.cv.getBoundingClientRect();
-stopGlide();
-t.drag={x0:ev.clientX-r.left,x1:ev.clientX-r.left,y0:ev.clientY,lastY:ev.clientY,lastT:ev.timeStamp||Date.now(),
-v:0,mode:null,moved:false,touch:ev.pointerType!=='mouse'};
-try{t.cv.setPointerCapture(ev.pointerId)}catch(e){}});
-t.cv.addEventListener('pointermove',function(ev){
-if(!t.expanded)return;
-var r=t.cv.getBoundingClientRect(),mx=ev.clientX-r.left;
-if(t.drag){
-var d=t.drag;
-/* Direction lock: the first ~8 px decide select (sideways) or scroll
-   (vertical) for the rest of the touch, so a finger drifting off-axis
-   can't flip a half-made selection into a scroll or vice versa. */
-if(!d.mode){var dx=Math.abs(mx-d.x0),dy=Math.abs(ev.clientY-d.y0);
-if(Math.max(dx,dy)>=LOCK_PX)d.mode=dx>=dy?'select':'scroll'}
-if(d.mode==='select'){d.x1=mx;d.moved=Math.abs(d.x1-d.x0)>ZOOM_MIN_PX;
-t.tip.style.display='none';if(d.moved)band(d.x0,d.x1);return}
-if(d.mode==='scroll'){
-if(d.touch){var now=ev.timeStamp||Date.now(),dyp=d.lastY-ev.clientY,dt=Math.max(1,now-d.lastT);
-window.scrollBy(0,dyp);d.v=.8*(dyp/dt)+.2*d.v;d.lastY=ev.clientY;d.lastT=now}
-t.tip.style.display='none';return}
-return}
-showTip(mx)});
-function endDrag(){
-if(t.drag&&t.drag.mode==='scroll'){var v=t.drag.v;t.drag=null;glide(v);return}
-if(t.drag&&t.drag.moved&&t.view.pts.length>3){
-var i0=nearest(Math.min(t.drag.x0,t.drag.x1));
-var i1=nearest(Math.max(t.drag.x0,t.drag.x1));
-if(i1-i0>=2){var base=t.zoom?t.zoom.i0:0;t.zoom={i0:base+i0,i1:base+i1}}}
-t.drag=null;draw(t);syncReset()}
-t.cv.addEventListener('dblclick',function(){if(t.expanded&&t.zoom)resetZoom(t)});
-t.cv.addEventListener('pointerup',endDrag);
-/* pointercancel = the browser took the gesture (scroll, system swipe): drop the
-   half-made selection instead of zooming into it */
-t.cv.addEventListener('pointercancel',function(){var had=t.drag&&t.drag.moved;t.drag=null;
-t.tip.style.display='none';if(had)draw(t)});
-t.cv.addEventListener('pointerleave',function(){if(!t.drag)t.tip.style.display='none'});
-/* Collapsed: the whole tile expands. Expanded: only the header collapses, so
-   dragging the chart or reaching for Approve can't fold the tile away. */
-t.el.addEventListener('click',function(ev){
-if(ev.target.closest('button,a'))return;
-if(t.expanded&&!ev.target.closest('.vgt-h'))return;
-setOpen(t.c,!t.expanded)});
-t.el.addEventListener('keydown',function(ev){
-if(ev.key!=='Enter'&&ev.key!==' ')return;
-if(ev.target!==t.el)return;
-ev.preventDefault();setOpen(t.c,!t.expanded)})}
-
-/* ── wiring ─────────────────────────────────────────────────────────────── */
-Array.prototype.forEach.call(grid.querySelectorAll('.vgt'),function(el){
-var cv=el.querySelector('[data-r="cv"]');
-var t={c:el.getAttribute('data-c'),el:el,cv:cv,ctx:cv.getContext('2d'),
-tip:el.querySelector('[data-r="tip"]'),expanded:false,zoom:null,drag:null,
-view:{pts:[],X:null,Y:null},r:{}};
-['badge','iv','state','open','rangev','rv','vrp','confk','conf','sizek','size',
-'sum','btns'].forEach(function(k){t.r[k]=el.querySelector('[data-r="'+k+'"]')});
-tiles.push(t);bind(t)});
-
-var seg=$('vg-range');
-if(seg){
-seg.querySelectorAll('button').forEach(function(b){
-b.classList.toggle('on',parseInt(b.getAttribute('data-d'),10)===rangeDays)});
-seg.addEventListener('click',function(ev){
-var b=ev.target.closest('button');if(!b)return;
-seg.querySelectorAll('button').forEach(function(x){x.classList.remove('on')});
-b.classList.add('on');
-rangeDays=parseInt(b.getAttribute('data-d'),10);
-try{localStorage.setItem('vm-range',String(rangeDays))}catch(e){}
-tiles.forEach(function(t){t.zoom=null});syncReset();
-load()})}
-var cb=$('vg-collapse');
-if(cb)cb.addEventListener('click',function(){tiles.forEach(function(t){t.zoom=null});tiles.forEach(draw);syncReset()});
-
-function load(){
-tiles.forEach(function(t){fetchSeries(t.c,function(){draw(t)})});
-fetchRecs(function(){tiles.forEach(applyRec)})}
-var raf=null;
-function redraw(){if(raf)cancelAnimationFrame(raf);
-raf=requestAnimationFrame(function(){tiles.forEach(draw)})}
-if(window.ResizeObserver)new ResizeObserver(redraw).observe(grid);
-if(window.matchMedia)
-window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change',redraw);
-
-var closed=closedSet();
-tiles.forEach(function(t){setExpanded(t,closed.indexOf(t.c)<0)});
-tiles.forEach(draw);
-load();setInterval(load,300000);
-})();
-</script>
-"""
-
-# ── Ad-hoc IV probe — poll status.json then swap in the plot ─────────────────
-# The card server-renders a placeholder div (`#adhoc-result[data-key=…]`) when
-# /control was hit with ?adhoc=<job-key>. This script polls status.json every
-# 2s and swaps in the PNG + stats when the job flips to ok. Everything is
-# scoped to that one element — no-op if the placeholder isn't present.
-_IV_ADHOC_JS = r"""
-<script>
-(function(){
-var box=document.getElementById('adhoc-result');
-if(!box)return;
-var key=box.getAttribute('data-key');
-if(!key)return;
-var t0=Date.now();
-function esc(s){var d=document.createElement('div');d.textContent=s==null?'':String(s);return d.innerHTML}
-function elap(){return Math.round((Date.now()-t0)/1000)+'s'}
-function render(j){
-  var s=j.stats||{};
-  var line='';
-  if(s.iv_median_pct!=null){
-    line='Expiry <b>'+esc(s.expiry)+'</b> &middot; Spot <b>&#8377;'+esc(s.spot_now)+'</b> &middot; '+
-         'ATM strike <b>'+esc(s.atm_strike)+'</b> &middot; '+
-         'IV median <b>'+esc(s.iv_median_pct)+'%</b> '+
-         '(min '+esc(s.iv_min_pct)+'% / max '+esc(s.iv_max_pct)+'%) &middot; '+
-         esc(s.n_iv)+' candles';
-  } else {
-    line='Expiry <b>'+esc(s.expiry||'?')+'</b> &middot; Spot <b>&#8377;'+esc(s.spot_now||'?')+'</b> &middot; '+
-         esc(s.n_candles||0)+' candles &middot; (no valid IVs — chain may be too thin)';
-  }
-  var png='/control/iv-adhoc/plot.png?key='+encodeURIComponent(key)+'&t='+Date.now();
-  var csv='/control/iv-adhoc/data.csv?key='+encodeURIComponent(key);
-  box.innerHTML=
-    '<div class="ah-stat">'+line+'</div>'+
-    (j.has_plot?'<img class="ah-img" src="'+png+'" alt="'+esc(j.symbol)+' IV plot">':'')+
-    '<div class="ah-links"><a href="'+csv+'" download>Download CSV</a>'+
-    '<a href="'+png+'" target="_blank" rel="noopener">Open plot</a></div>';
-}
-function tick(){
-  fetch('/control/iv-adhoc/status.json?key='+encodeURIComponent(key),{credentials:'same-origin'})
-    .then(function(r){return r.ok?r.json():{error:'HTTP '+r.status}})
-    .then(function(j){
-      if(j.error && !j.status){
-        box.innerHTML='<div class="ah-err">'+esc(j.error)+'</div>';return;
-      }
-      if(j.status==='ok'){render(j);return}
-      if(j.status==='error'){
-        box.innerHTML='<div class="ah-err">Fetch failed: '+esc(j.error||'unknown')+'</div>';
-        return;
-      }
-      box.innerHTML='<div class="ah-prog">Fetching <b>'+esc(j.symbol)+
-        '</b> &mdash; '+esc(j.progress||j.status)+
-        '<span class="ah-el">'+elap()+'</span></div>';
-      setTimeout(tick,2000);
-    })
-    .catch(function(){setTimeout(tick,3000)});
-}
-tick();
-})();
-</script>
-"""
-
-# ── Quick Trade panel — injected at top of /control ───────────────────────────
-_QUICK_TRADE_PANEL = """
-<div class="card" id="qt-panel">
-<div class="ct">Quick Trade &#x26A1;</div>
-<div id="qt-input-area" style="padding:16px">
-<textarea id="qt-text" rows="2" style="width:100%;font-size:17px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;resize:none;font-family:inherit;background:var(--surface2);color:var(--ink);-webkit-appearance:none;transition:border-color .2s;margin-bottom:10px;display:block" placeholder="Type or dictate your trade &#x2014; e.g. buy one lot NIFTY ATM call"></textarea>
-<div id="qt-err" style="display:none;background:var(--loss-soft);color:var(--loss);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:10px"></div>
-<button id="qt-parse-btn" class="btn bp bfull">Parse Trade</button>
-</div>
-<div id="qt-confirm" style="display:none;padding:16px;border-top:1px solid var(--line-soft)">
-<div id="qt-summary" style="font-size:17px;font-weight:600;color:var(--ink);line-height:1.5;margin-bottom:8px"></div>
-<div id="qt-confidence" style="font-size:.82em;color:var(--ink2);margin-bottom:10px"></div>
-<div id="qt-low-conf-warn" style="display:none;background:var(--warn-soft);color:var(--warn);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px">&#x26A0;&#xFE0F; Low confidence parse &#x2014; review carefully before executing</div>
-<div id="qt-double-warn" style="display:none;background:var(--loss-soft);color:var(--loss);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px">&#x26A0;&#xFE0F; EXIT / SQUARE-OFF detected &#x2014; this will close positions. Double-check.</div>
-<div id="qt-limit-info" style="display:none;background:var(--accent-soft);color:var(--accent);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px"></div>
-<div id="qt-straddle-report" style="display:none;background:var(--surface2);border:1px solid var(--line-soft);border-radius:8px;padding:10px 12px;font-size:.78em;font-family:'SF Mono',Menlo,Consolas,monospace;white-space:pre-wrap;color:var(--ink);margin-bottom:8px;line-height:1.55"></div>
-<div id="qt-straddle-warn" style="display:none;background:var(--warn-soft);color:var(--warn);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px">&#x26A0;&#xFE0F; Spread threshold exceeded &#x2014; tap Force Execute to proceed anyway, or Cancel.</div>
-<div id="qt-confirm-err" style="display:none;background:var(--loss-soft);color:var(--loss);border-radius:8px;padding:9px 12px;font-size:.82em;font-weight:500;margin-bottom:8px"></div>
-<div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
-<button id="qt-exec-btn" class="btn bg2" style="flex:1;min-width:130px;padding:14px;font-size:.9em">Execute Trade</button>
-<button id="qt-cancel-btn" class="btn bm" style="flex:1;min-width:100px;padding:14px;font-size:.9em">Cancel</button>
-</div>
-<div style="display:flex;align-items:center;justify-content:space-between;min-height:28px">
-<div id="qt-timer" style="font-size:.76em;color:var(--ink3);font-variant-numeric:tabular-nums"></div>
-<button id="qt-reparse-btn" class="btn bn" style="display:none;font-size:.76em;padding:6px 12px">Re-parse &#x21BA;</button>
-</div>
-</div>
-<div id="qt-result" style="display:none;padding:16px;border-top:1px solid var(--line-soft)"></div>
-<div style="border-top:1px solid var(--line-soft);padding:12px 16px;display:flex;align-items:center;justify-content:space-between">
-<div id="qt-channel-status" style="font-size:.8em;color:var(--ink3)">Checking channel&#x2026;</div>
-<button id="qt-toggle-channel-btn" class="btn bg2" style="font-size:.76em;padding:6px 14px;display:none">Enable Channel</button>
-</div>
-</div>
-<div class="card" id="qt-log-card">
-<div class="ct">Quick Trade Log &#x2014; This Session</div>
-<div style="overflow-x:auto">
-<table><thead><tr><th>Time</th><th>Transcript</th><th>Summary</th><th>Conf.</th><th>Action</th><th>Result</th></tr></thead>
-<tbody id="qt-log-tbody"><tr><td colspan="6" style="text-align:center;color:#aaa;font-style:italic">No activity this session</td></tr></tbody></table>
-</div>
-</div>
-<div class="card" id="qt-pending-card">
-<div class="ct">Open Limit Orders</div>
-<div style="overflow-x:auto">
-<table><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Limit &#x20B9;</th><th>Action</th></tr></thead>
-<tbody id="qt-pending-tbody"><tr><td colspan="6" style="text-align:center;color:#aaa;font-style:italic">No open limit orders</td></tr></tbody></table>
-</div>
-</div>
-<script>
-(function(){
-'use strict';
-var st={token:null,transcript:null,expiresAt:null,timer:null,log:[],straddleForce:false};
-function el(i){return document.getElementById(i);}
-
-function showErr(msg){var e=el('qt-err');e.textContent=msg;e.style.display='block';}
-function hideErr(){el('qt-err').style.display='none';}
-
-el('qt-parse-btn').addEventListener('click',parseTrade);
-el('qt-text').addEventListener('keydown',function(e){
-  if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();parseTrade();}
-});
-
-function parseTrade(){
-  var text=el('qt-text').value.trim();
-  if(!text){showErr('Please enter a trade command');return;}
-  hideErr();
-  setParseLoading(true);
-  fetch('/control/voice/proxy/transcribe',{
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({text:text})
-  }).then(function(r){
-    return r.json().then(function(d){return{ok:r.ok,status:r.status,data:d};});
-  }).then(function(res){
-    if(res.status===401){window.location='/auth/login';return;}
-    if(res.status===403){showErr('Voice channel disabled on server');return;}
-    if(!res.ok){showErr((res.data&&res.data.detail)||'Server error — please try again');return;}
-    var d=res.data;
-    st.token=d.confirmation_token;
-    st.transcript=el('qt-text').value.trim();
-    st.expiresAt=Date.now()+d.expires_in_seconds*1000;
-    showConfirm(d);
-  }).catch(function(){
-    showErr('Network error — please try again');
-  }).finally(function(){setParseLoading(false);});
-}
-
-function setParseLoading(on){
-  var b=el('qt-parse-btn');
-  b.disabled=on;b.textContent=on?'⏳ Parsing…':'Parse Trade';
-  el('qt-input-area').style.opacity=on?'0.5':'1';
-}
-
-function pausePageRefresh(){
-  var m=document.querySelector('meta[http-equiv="refresh"]');
-  if(m)m.setAttribute('content','');
-}
-function resumePageRefresh(){
-  var m=document.querySelector('meta[http-equiv="refresh"]');
-  if(m)m.setAttribute('content','120');
-}
-
-function showConfirm(d){
-  pausePageRefresh();
-  el('qt-input-area').style.display='none';
-  el('qt-summary').textContent=d.summary;
-  el('qt-confidence').textContent='Confidence: '+Math.round(d.confidence*100)+'%';
-  el('qt-low-conf-warn').style.display=d.low_confidence?'block':'none';
-  el('qt-double-warn').style.display=d.double_confirm_required?'block':'none';
-  var _li=el('qt-limit-info');
-  if(_li){var _lp=d.limit_price;if(_lp){var _ls='₹'+_lp+' limit';if(d.estimated_sl)_ls+=' · Est.SL: ₹'+d.estimated_sl;if(d.estimated_target)_ls+=' · Est.Target: ₹'+d.estimated_target;_li.textContent=_ls;_li.style.display='block';}else{_li.style.display='none';}}
-  el('qt-confirm-err').style.display='none';
-  var _sr=el('qt-straddle-report'),_sw=el('qt-straddle-warn');
-  if(_sr){if(d.straddle_report){_sr.textContent=d.straddle_report;_sr.style.display='block';}else{_sr.style.display='none';}}
-  if(_sw){_sw.style.display=(d.straddle_spread_warn?'block':'none');}
-  st.straddleForce=false;
-  var _execBtn=el('qt-exec-btn');
-  if(d.straddle_spread_warn){
-    _execBtn.textContent='Force Execute';_execBtn.style.background='#FF9500';
-    st.straddleForce=true;
-  }else{
-    _execBtn.textContent='Execute Trade';_execBtn.style.background='';
-  }
-  _execBtn.disabled=false;
-  el('qt-cancel-btn').disabled=false;
-  el('qt-reparse-btn').style.display='none';
-  el('qt-confirm').style.display='block';
-  el('qt-result').style.display='none';
-  startTimer(d.expires_in_seconds);
-}
-
-function startTimer(secs){
-  clearInterval(st.timer);
-  st.timer=setInterval(function(){
-    var rem=Math.max(0,Math.ceil((st.expiresAt-Date.now())/1000));
-    el('qt-timer').textContent=rem>0?'Expires in '+rem+'s':'Expired — please re-parse';
-    if(rem===0){
-      clearInterval(st.timer);
-      el('qt-exec-btn').disabled=true;el('qt-exec-btn').textContent='Expired';
-      el('qt-reparse-btn').style.display='inline-flex';
-      resumePageRefresh();
-    }
-  },500);
-}
-
-el('qt-exec-btn').addEventListener('click',function(){
-  if(!st.token)return;
-  setBothLoading(true);
-  fetch('/control/voice/proxy/confirm',{
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({confirmation_token:st.token,approved:true,force_spread:!!st.straddleForce})
-  }).then(function(r){
-    return r.json().then(function(d){return{ok:r.ok,status:r.status,data:d};});
-  }).then(function(res){
-    if(res.status===401){window.location='/auth/login';return;}
-    if(!res.ok){
-      var e=el('qt-confirm-err');
-      e.textContent='⚠ '+((res.data&&res.data.detail)||'Execution failed — try again');
-      e.style.display='block';return;
-    }
-    clearInterval(st.timer);
-    showResult('ok',res.data);addLog('Executed',res.data);
-    loadPendingOrders();
-    setTimeout(resetUI,3000);
-  }).catch(function(){
-    var e=el('qt-confirm-err');
-    e.textContent='⚠ Network error — please try again';e.style.display='block';
-  }).finally(function(){setBothLoading(false);});
-});
-
-el('qt-cancel-btn').addEventListener('click',function(){
-  clearInterval(st.timer);
-  if(st.token){
-    fetch('/control/voice/proxy/cancel',{
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({confirmation_token:st.token})
-    }).catch(function(){});
-  }
-  showResult('cancel',null);addLog('Cancelled',null);
-  setTimeout(resetUI,2000);
-});
-
-el('qt-reparse-btn').addEventListener('click',function(){resetUI();setTimeout(parseTrade,50);});
-
-var _toggleBtn=el('qt-toggle-channel-btn');
-if(_toggleBtn)_toggleBtn.addEventListener('click',function(){
-  fetch('/control/voice/proxy/toggle',{method:'POST',headers:{'Content-Type':'application/json'}})
-    .then(function(r){return r.ok?r.json():null;})
-    .then(function(d){if(d)updateChannelStatus(d.voice_channel_enabled);})
-    .catch(function(){});
-});
-
-function setBothLoading(on){
-  el('qt-exec-btn').disabled=on;el('qt-cancel-btn').disabled=on;
-  if(on)el('qt-exec-btn').textContent='⏳ Executing…';
-}
-
-function showResult(type,data){
-  el('qt-confirm').style.display='none';
-  var e=el('qt-result');e.style.display='block';
-  resumePageRefresh();
-  if(type==='ok'){
-    var lines=[];
-    if(data&&data.status)lines.push(data.status);
-    if(data&&data.result){
-      var r=data.result;
-      if(r.alert_id)lines.push('Alert #'+r.alert_id);
-      if(r.order_id)lines.push('Order #'+r.order_id);
-      if(r.dry_run!==undefined)lines.push(r.dry_run?'Paper 📝':'Live order');
-    }
-    e.innerHTML='<div style="background:var(--gain-soft);border-radius:10px;padding:14px;color:var(--gain);font-weight:600">'
-      +'✅ Trade Executed'
-      +(lines.length?'<div style="font-weight:400;font-size:.82em;margin-top:5px;color:var(--ink2)">'+lines.join(' · ')+'</div>':'')
-      +'</div>';
-  }else if(type==='cancel'){
-    e.innerHTML='<div style="background:var(--line-soft);border-radius:10px;padding:14px;color:var(--ink2);font-weight:500">↩ Trade Cancelled</div>';
-  }else{
-    e.innerHTML='<div style="background:var(--loss-soft);border-radius:10px;padding:14px;color:var(--loss);font-weight:500">⚠ '+(data||'Error')+'</div>';
-  }
-}
-
-function resetUI(){
-  clearInterval(st.timer);st.token=null;st.expiresAt=null;st.straddleForce=false;
-  el('qt-input-area').style.display='block';el('qt-input-area').style.opacity='1';
-  el('qt-confirm').style.display='none';el('qt-result').style.display='none';
-  var _eb=el('qt-exec-btn');_eb.disabled=false;_eb.textContent='Execute Trade';_eb.style.background='';
-  el('qt-cancel-btn').disabled=false;
-  el('qt-reparse-btn').style.display='none';
-  el('qt-confirm-err').style.display='none';
-  var _sr=el('qt-straddle-report');if(_sr)_sr.style.display='none';
-  var _sw=el('qt-straddle-warn');if(_sw)_sw.style.display='none';
-  hideErr();resumePageRefresh();
-}
-
-function addLog(action,data){
-  var summary=el('qt-summary').textContent,conf=el('qt-confidence').textContent;
-  var result='--';
-  if(data&&data.status)result=data.status;
-  st.log.unshift({
-    ts:new Date().toLocaleTimeString(),
-    transcript:(st.transcript||'').slice(0,40),
-    summary:summary.slice(0,50)+(summary.length>50?'…':''),
-    conf:conf,action:action,result:result.slice(0,30)
-  });
-  if(st.log.length>10)st.log.pop();
-  renderLog();
-}
-
-function renderLog(){
-  var tb=el('qt-log-tbody');if(!tb)return;
-  if(!st.log.length){
-    tb.innerHTML='<tr><td colspan="6" style="text-align:center;color:#aaa;font-style:italic">No activity this session</td></tr>';return;
-  }
-  tb.innerHTML=st.log.map(function(e){
-    var cls=e.action==='Executed'?'pg':e.action==='Cancelled'?'pm':'pr';
-    var esc=function(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');};
-    return '<tr>'
-      +'<td style="white-space:nowrap">'+esc(e.ts)+'</td>'
-      +'<td style="max-width:90px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(e.transcript)+'">'+esc(e.transcript)+'</td>'
-      +'<td style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc(e.summary)+'">'+esc(e.summary)+'</td>'
-      +'<td>'+esc(e.conf)+'</td>'
-      +'<td><span class="pill '+cls+'">'+e.action+'</span></td>'
-      +'<td style="max-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">'+esc(e.result)+'</td>'
-      +'</tr>';
-  }).join('');
-}
-
-function updateChannelStatus(enabled){
-  var e=el('qt-channel-status'),b=el('qt-toggle-channel-btn');if(!e)return;
-  e.textContent='Channel: '+(enabled?'🟢 Enabled':'🔴 Disabled');
-  e.style.color=enabled?'#248A3D':'#D70015';
-  if(b){b.textContent=enabled?'Disable Channel':'Enable Channel';b.style.display='inline-flex';}
-}
-
-function checkChannel(){
-  var e=el('qt-channel-status');if(!e)return;
-  fetch('/control/voice/proxy/status')
-    .then(function(r){return r.ok?r.json():null;})
-    .then(function(d){
-      if(!d){e.textContent='Channel status: unavailable';e.style.color='#8E8E93';return;}
-      updateChannelStatus(d.voice_channel_enabled);
-    }).catch(function(){e.textContent='Channel status: unavailable';e.style.color='#8E8E93';});
-}
-
-function loadPendingOrders(){
-  fetch('/control/voice/proxy/pending-orders')
-    .then(function(r){return r.ok?r.json():null;})
-    .then(function(d){if(d)renderPendingOrders(d.pending_limit_orders||[]);})
-    .catch(function(){});
-}
-function renderPendingOrders(orders){
-  var tb=el('qt-pending-tbody');if(!tb)return;
-  var esc=function(s){return String(s===null||s===undefined?'--':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');};
-  if(!orders.length){
-    tb.innerHTML='<tr><td colspan="6" style="text-align:center;color:#aaa;font-style:italic">No open limit orders</td></tr>';return;
-  }
-  tb.innerHTML=orders.map(function(o){
-    var side_cls=o.transaction_type==='BUY'?'pg':'pr';
-    var btn_lbl=o.dry_run?'Cancel (paper)':'Cancel';
-    return '<tr>'
-      +'<td style="white-space:nowrap">'+esc(o.placed_at)+'</td>'
-      +'<td style="font-weight:600">'+esc(o.tradingsymbol)+'</td>'
-      +'<td><span class="pill '+side_cls+'">'+esc(o.transaction_type)+'</span></td>'
-      +'<td class="tr">'+esc(o.quantity)+'</td>'
-      +'<td class="tr">'+esc(o.price)+'</td>'
-      +'<td><button class="btn bm" style="font-size:.72em;padding:4px 10px" onclick="window._qtCancelLimitOrder('+o.id+',this)">'+btn_lbl+'</button></td>'
-      +'</tr>';
-  }).join('');
-}
-window._qtCancelLimitOrder=function(orderId,btn){
-  btn.disabled=true;btn.textContent='Cancelling…';
-  fetch('/control/voice/proxy/cancel-order',{
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({order_id:orderId})
-  }).then(function(r){return r.json().then(function(d){return{ok:r.ok,data:d};});})
-  .then(function(res){
-    if(res.ok){loadPendingOrders();}
-    else{btn.disabled=false;btn.textContent='Error';setTimeout(function(){btn.textContent='Cancel';btn.disabled=false;},2000);}
-  }).catch(function(){btn.disabled=false;btn.textContent='Cancel';});
-};
-
-checkChannel();renderLog();loadPendingOrders();
-})();
-</script>
-"""
-
-# ── Swipe carousel — /control's 4 tabs (Home/Markets/Settings/More) ──────────
-# Panels sit side by side in #swipe (CSS scroll-snap does the touch physics —
-# momentum, rubber-banding, snapping — natively, which feels far better on
-# iOS Safari than a hand-rolled drag handler). Panels differ in height, so
-# JS keeps #swipe's own height pinned to whichever panel is active — on tab
-# click, on swipe-end, and via ResizeObserver (covers async content like the
-# live positions table changing the Home panel's height after first paint).
-# Tab bar links are plain /control#<tab> hrefs (works as a real navigation
-# from any other page); this script only intercepts the click when already
-# on /control, and restores the last-viewed tab from the URL hash or
-# sessionStorage so a toggle's page reload doesn't bounce back to Home.
-_SWIPE_JS = r"""
-<script>
-(function(){
-'use strict';
-var swipe=document.getElementById('swipe');if(!swipe)return;
-var panels=Array.prototype.slice.call(swipe.children);
-var names=panels.map(function(p){return p.id});
-var tabs=Array.prototype.slice.call(document.querySelectorAll('.tb-item[data-tab]'));
-
-function idxOf(name){var i=names.indexOf(name);return i<0?0:i}
-function activeIdx(){
-  return Math.max(0,Math.min(panels.length-1,Math.round(swipe.scrollLeft/swipe.clientWidth)));
-}
-function setHeight(i){var p=panels[i];if(p)swipe.style.height=p.scrollHeight+'px'}
-function markActive(i){
-  tabs.forEach(function(t){t.classList.toggle('on',t.getAttribute('data-tab')===names[i])});
-}
-function persist(i){
-  try{sessionStorage.setItem('zb_tab',names[i]);}catch(e){}
-  history.replaceState(null,'','#'+names[i]);
-}
-function syncTo(i){markActive(i);setHeight(i);persist(i)}
-function sync(){syncTo(activeIdx())}
-function goTo(i){swipe.scrollTo({left:i*swipe.clientWidth,behavior:'smooth'})}
-
-tabs.forEach(function(t){
-  t.addEventListener('click',function(e){
-    var i=idxOf(t.getAttribute('data-tab'));
-    if(!panels[i])return; // not on /control — let the link navigate there
-    e.preventDefault();
-    // instant feedback — tab/height/persisted-tab update immediately rather
-    // than waiting for the scroll-end handler, so a tap always feels snappy
-    // even if the scroll animation itself is slow or interrupted
-    syncTo(i);
-    goTo(i);
-  });
-});
-
-var scrollTimer=null;
-swipe.addEventListener('scroll',function(){
-  if(scrollTimer)clearTimeout(scrollTimer);
-  scrollTimer=setTimeout(sync,80);
-},{passive:true});
-
-// keep the same panel aligned across orientation change / resize
-var lastW=swipe.clientWidth;
-window.addEventListener('resize',function(){
-  var i=activeIdx();
-  if(swipe.clientWidth!==lastW){lastW=swipe.clientWidth;swipe.scrollLeft=i*swipe.clientWidth;}
-  setHeight(i);
-});
-
-if(window.ResizeObserver){
-  var ro=new ResizeObserver(function(){setHeight(activeIdx())});
-  panels.forEach(function(p){ro.observe(p)});
-}
-
-// restore last-viewed tab: URL hash wins, else last session, else Home
-var start=(location.hash||'').slice(1);
-if(names.indexOf(start)<0){
-  try{start=sessionStorage.getItem('zb_tab')||'';}catch(e){start=''}
-}
-var startIdx=names.indexOf(start)<0?0:idxOf(start);
-swipe.scrollLeft=startIdx*swipe.clientWidth;
-markActive(startIdx);
-setHeight(startIdx);
-})();
-</script>
-"""
-
 
 def _fts(ts: datetime) -> datetime:
     """Attach IST to a naive timestamp so cross-timezone comparisons are safe."""
     return ts if ts.tzinfo is not None else ts.replace(tzinfo=IST)
+
+
+def _safety_sheet(estop: bool) -> str:
+    return render.render("safety_sheet.html", estop=estop)
+
+
+# Risk-parameter overrides counted by the "N overrides" pill. Hedge tunables are
+# counted separately, per engine, on their own cards — rolling them in here made
+# the pill read 20-something and stop meaning anything.
+_RISK_OVERRIDE_KEYS: tuple[str, ...] = (
+    "max_lots", "max_daily_loss", "sl_pct", "rr_ratio", "daily_profit_target",
+    "sell_options_profit_pct", "entry_window_start", "entry_window_end",
+    "no_entry_on_expiry_day", "max_trades_per_day", "max_open_positions",
+    "capital_per_trade", "consecutive_losses_limit", "adx_threshold",
+)
+
+
+def _override_count(overrides: dict) -> int:
+    return sum(1 for k in _RISK_OVERRIDE_KEYS if overrides.get(k) is not None)
 
 
 def _status_strip(settings: Settings) -> tuple[str, str]:
@@ -4070,28 +2482,28 @@ def _status_strip(settings: Settings) -> tuple[str, str]:
     paper_label = "PAPER MODE" if paper else "LIVE TRADING"
     sess_pill = "pg" if sess_valid else "pr"
 
-    def spill(label: str, on: bool) -> str:
-        return (f"<span class='pill {'pg' if on else 'pm'}'><span class='sdot'></span>"
+    from app import switches as _sw
+
+    def spill(label: str, on: bool, key: str = "") -> str:
+        # Registry pills carry their key so switch.js can repaint them after an
+        # in-place toggle; without it the strip kept the state the page loaded
+        # with, which is the one thing an always-visible annunciator must not do.
+        attr = f" data-strip='{key}' data-strip-label='{label}'" if key else ""
+        return (f"<span class='pill {'pg' if on else 'pm'}'{attr}><span class='sdot'></span>"
                 f"{label} {'ON' if on else 'OFF'}</span>")
 
-    _ovr_keys = [
-        "max_lots", "max_daily_loss", "sl_pct", "rr_ratio", "daily_profit_target",
-        "sell_options_profit_pct", "entry_window_start", "entry_window_end",
-        "no_entry_on_expiry_day", "max_trades_per_day", "max_open_positions",
-        "capital_per_trade", "consecutive_losses_limit", "adx_threshold",
-    ]
-    n_ovr = sum(1 for k in _ovr_keys if overrides.get(k) is not None)
+    n_ovr = _override_count(overrides)
 
     strip_html = (
         "<div class='strip'>"
         + f"<span class='pill {paper_pill}'><span class='sdot'></span>{paper_label}</span>"
         + f"<span class='pill {sess_pill}' id='pill-kite'><span class='sdot'></span>Kite {'OK' if sess_valid else 'INVALID'}</span>"
         + f"<span class='pill {mode_pill}'><span class='sdot'></span>{trade_mode.replace('_', ' ')}</span>"
-        + spill("Trailing", state.is_trailing_enabled())
-        + spill("Window straddle", state.is_window_straddle_enabled())
-        + spill("NG hedge", state.is_ng_hedge_enabled(settings.NG_DELTA_HEDGE_ENABLED))
-        + spill("Defense", state.is_straddle_defense_enabled(settings.STRADDLE_DEFENSE_ENABLED))
-        + spill("Sched. straddle", settings.SCHEDULED_STRADDLE_ENABLED)
+        # Straight off the registry, so a pill can no longer disagree with the
+        # row that flipped it. The old list read SCHEDULED_STRADDLE_ENABLED
+        # from .env and kept showing OFF after the switch turned it on.
+        + "".join(spill(_sw.strip_label(s["key"]), s["on"], s["key"])
+                  for s in _sw.strip_states(settings))
         + spill("Voice", is_voice_enabled())
         + (f"<span class='pill pa'><span class='sdot'></span>{n_ovr} overrides</span>" if n_ovr else "")
         + "</div>"
@@ -4103,12 +2515,41 @@ def _status_strip(settings: Settings) -> tuple[str, str]:
     return stop_banner, strip_html
 
 
-def _activity_feed_html(session: Session) -> str:
-    """Alerts / orders / GTTs / exits / errors in the last 48h — History tab."""
-    feed_cutoff = datetime.now(IST) - timedelta(hours=48)
+_DASH = "&mdash;"
 
-    def _hesc(s: str | None) -> str:
-        return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+def _hesc(s: str | None) -> str:
+    """Escape a DB string for the hand-built markup in this module.
+
+    Templates autoescape; these routes build strings, so anything that came out
+    of the database goes through here — a tradingsymbol or a strategy_id is not
+    trusted markup just because the bot wrote it.
+
+    Quotes are escaped too: the markup in this module writes attributes in
+    single quotes, so a value carrying one would end the attribute early.
+    """
+    return ((s or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#39;"))
+
+
+def _fts_short(ts: datetime | None) -> str:
+    return ts.strftime("%m/%d %H:%M") if ts else _DASH
+
+
+def _pcls(v: float | None) -> str:
+    return "" if v is None else ("ok" if v >= 0 else "bd")
+
+
+def _rup2(v: float | None, signed: bool = False) -> str:
+    """A rupee amount to paise — the price column format the whole Book uses."""
+    if v is None:
+        return _DASH
+    return f"&#x20B9;{v:+.2f}" if signed else f"&#x20B9;{v:.2f}"
+
+
+def _activity_feed_html(session: Session) -> str:
+    """Alerts / orders / GTTs / exits / errors in the last 48h — Closed tab."""
+    feed_cutoff = datetime.now(IST) - timedelta(hours=48)
 
     feed: list[tuple[datetime, str, str]] = []
     for a in (session.query(Alert).filter(Alert.received_at >= feed_cutoff)
@@ -4345,14 +2786,22 @@ def _today_snapshots(session: Session) -> list[list]:
     ]
 
 
-def _book_seg(active_book: str) -> str:
-    """Orders/GTTs switcher — both are reached from the More panel's link-tiles."""
-    return (
-        "<div style='margin-bottom:14px'><span class='seg'>"
-        f"<a href='/orders' class='{'on' if active_book == 'orders' else ''}'>Orders</a>"
-        f"<a href='/gtts' class='{'on' if active_book == 'gtts' else ''}'>GTTs</a>"
-        "</span></div>"
-    )
+# Bottom tab bar: key, href, label, icon. The SVG is inline path data rather
+# than an icon font or a sprite sheet — four glyphs is not worth a second
+# request on a phone. Three tabs are panels inside /control and link to it by
+# hash; Book is a page of its own, which is why the href travels with the tab
+# instead of being assembled in the template.
+_TABS: tuple[tuple[str, str, str, Markup], ...] = (
+    ("home", "/control#home", "Home",
+     Markup("<path d='M4 11.5 12 4l8 7.5'/><path d='M6 10v9h12v-9'/>")),
+    ("markets", "/control#markets", "Markets",
+     Markup("<path d='M4 16l5-5 4 4 7-8'/><path d='M15 7h6v6'/>")),
+    ("settings", "/control#settings", "Settings",
+     Markup("<path d='M4 7h10M18 7h2M4 17h2M8 17h12'/>"
+            "<circle cx='16' cy='7' r='2.3'/><circle cx='6' cy='17' r='2.3'/>")),
+    ("book", "/book", "Book",
+     Markup("<path d='M5 5h14v14H5z'/><path d='M5 9.5h14M9.5 5v14'/>")),
+)
 
 
 def _shell(active: str, content: str, settings: Settings, wide: bool = False, refresh: bool = False,
@@ -4361,197 +2810,361 @@ def _shell(active: str, content: str, settings: Settings, wide: bool = False, re
 
     refresh=True adds a 120s meta-refresh; live=True shows the updated-at
     stamp without the meta refresh (the page polls its own JSON instead).
-    `active` is one of the 4 tabs (home/markets/settings/more). Home/Markets/
+    `active` is one of the 4 tabs (home/markets/settings/book). Home/Markets/
     Settings are swipeable panels *within* /control (see control_page); the
     tab bar links there as /control#<tab> so it still works — as a normal
-    page load landing on the right panel — from every other page. More is a
-    real panel too (link-tiles to Orders/GTTs/History/Alerts/Agents/Desk),
-    so those pages (and any other admin/debug page) pass active="more".
+    page load landing on the right panel — from every other page. Book is a
+    page of its own, and every remaining admin/debug page (Order Flow, Status,
+    the agent pages) passes active="book" because that is where their links
+    live.
     """
-    tabs = [
-        ("/control#home", "Home", "home",
-         "<path d='M4 11.5 12 4l8 7.5'/><path d='M6 10v9h12v-9'/>"),
-        ("/control#markets", "Markets", "markets",
-         "<path d='M4 16l5-5 4 4 7-8'/><path d='M15 7h6v6'/>"),
-        ("/control#settings", "Settings", "settings",
-         "<path d='M4 7h10M18 7h2M4 17h2M8 17h12'/><circle cx='16' cy='7' r='2.3'/><circle cx='6' cy='17' r='2.3'/>"),
-        ("/control#more", "More", "more",
-         "<circle cx='5' cy='12' r='1.8'/><circle cx='12' cy='12' r='1.8'/><circle cx='19' cy='12' r='1.8'/>"),
-    ]
-    tabbar = "<nav class='tabbar' aria-label='Primary'><div class='tabbar-in'>" + "".join(
-        f"<a href='{href}' class='tb-item{' on' if key == active else ''}' data-tab='{key}'>"
-        f"<svg viewBox='0 0 24 24'>{svg}</svg><span>{lbl}</span></a>"
-        for href, lbl, key, svg in tabs
-    ) + "</div></nav>"
     stop_banner, strip_html = _status_strip(settings)
-    wrap_cls = "wrap wrap-lg" if wide else "wrap wrap-sm"
-    refresh_meta = "<meta http-equiv='refresh' content='120'>" if refresh else ""
-    lut_html = (
-        "<span id='lut' class='tb-lut'></span>"
-        if (refresh or live) else "<span class='tb-lut'></span>"
+    return render.render(
+        "shell.html",
+        active=active,
+        tabs=_TABS,
+        wrap_cls="wrap wrap-lg" if wide else "wrap wrap-sm",
+        refresh=refresh,
+        stamp=refresh or live,
+        estop=state.is_emergency_stop(),
+        stop_banner=render.safe(stop_banner),
+        strip=render.safe(strip_html),
+        content=render.safe(content),
     )
-    lut_js = (
-        "<script>window.addEventListener('load',function(){"
-        "var e=document.getElementById('lut');"
-        "if(e)e.textContent='Updated '+new Date().toLocaleTimeString();})"
-        "</script>"
-        if (refresh or live) else ""
+
+
+# ── Inbox — the one place anything waits for a yes or no ─────────────────────
+
+def _inbox_card(session: Session) -> tuple[str, int]:
+    """The pending-decision queue, and how many rows are in it.
+
+    Every row's buttons post to the endpoint that already owns that decision —
+    `app/inbox.py` carries the transport rather than hiding it — so the audit
+    trail and the confirm tokens are unchanged. What moved is where the reader
+    finds them: a hedge proposal used to be approvable only from the Straddle
+    Defense card, a voice order only from Quick Trade, a recommendation only
+    from the agents page, and the queue you are not looking at is the one that
+    expires.
+    """
+    items = inbox.collect(session)
+    if not items:
+        return ("<div class='card'><div class='ct'>Inbox</div>"
+                "<div class='strc-e'>Nothing waiting on you.</div></div>"), 0
+
+    rows = []
+    for d in items:
+        left = _inbox_btn(d, d.approve, "approve")
+        right = _inbox_btn(d, d.reject, "reject")
+        chips = "".join(f"<span class='ibx-k'>{_hesc(k)} {_hesc(v)}</span>"
+                        for k, v in d.meta)
+        if d.expires_in_sec is not None:
+            chips += (f"<span class='ibx-k{' bd' if d.expiring else ''}'>"
+                      f"{_mmss(d.expires_in_sec)} left</span>")
+        rows.append(
+            f"<div class='ibx{' ibx-x' if d.expiring else ''}' data-key='{_hesc(d.key)}'>"
+            f"<div class='ibx-h'><span class='ibx-s'>{_hesc(d.source_label)}</span>"
+            f"<b>{_hesc(d.title)}</b>"
+            + ("<span class='pill pa'>PAPER</span>" if d.paper else "")
+            + "</div>"
+            f"<div class='ibx-d'>{_hesc(d.detail)}</div>"
+            + (f"<div class='ibx-m'>{chips}</div>" if chips else "")
+            + f"<div class='ibx-b'>{left}{right}</div></div>"
+        )
+    return ("<div class='card'><div class='ct'>Inbox"
+            f"<span class='ct-note'>{len(items)} waiting</span></div>"
+            + "".join(rows) + "</div>"), len(items)
+
+
+def _mmss(secs: int) -> str:
+    return f"{secs // 60}:{secs % 60:02d}" if secs >= 60 else f"{secs}s"
+
+
+def _inbox_btn(d: "inbox.PendingDecision", how: "inbox.Decide", kind: str) -> str:
+    """One Approve or Reject control, in whichever transport its engine speaks.
+
+    The hedge flow is a plain form so it survives with JavaScript off, the way
+    it always has. The voice and agent flows are JSON endpoints — those buttons
+    carry their payload in a data attribute and inbox.js posts it.
+    """
+    approve = kind == "approve"
+    cls = "bg2" if approve else "br2"
+    label = "Approve" if approve else "Reject"
+    if approve and d.blocked:
+        return (f"<button class='btn bm' type='button' disabled>{_hesc(d.blocked)}</button>")
+    if how.kind == "form":
+        hidden = "".join(
+            f"<input type='hidden' name='{_hesc(k)}' value='{_hesc(str(v))}'>"
+            for k, v in how.fields)
+        return (f"<form method='post' action='{how.url}' style='margin:0'>{hidden}"
+                f"<button class='btn {cls}' type='submit'>{label}</button></form>")
+    body = json.dumps(dict(how.fields))
+    return (f"<button class='btn {cls}' type='button' data-ibx='{how.url}' "
+            f"data-ibx-body='{_hesc(body)}'"
+            + (" data-ibx-confirm='1'" if how.confirm_first else "")
+            + f">{label}</button>")
+
+
+# ── /book — Positions, Orders, GTTs, Closed and Signals in one page ──────────
+#
+# These were five pages: five table vocabularies, five day-filter bars, no way
+# to ask "only CRUDEOILM", and a bottom tab whose whole job was holding links
+# to them. They are five segments of one page now. The old URLs still answer —
+# they sit in the service worker's cached shell and on the home screen of any
+# phone that installed this as an app — but they redirect here.
+
+_BOOK_SEGS: tuple[tuple[str, str], ...] = (
+    ("positions", "Positions"), ("orders", "Orders"), ("gtts", "GTTs"),
+    ("closed", "Closed"), ("signals", "Signals"),
+)
+
+_BOOK_DAYS: tuple[tuple[int, str], ...] = (
+    (1, "Today"), (3, "3D"), (7, "7D"), (0, "All"),
+)
+
+# Pages that are still their own thing, listed at the foot of the Book. They
+# used to be link-tiles on a tab of their own; three links do not earn a tab.
+_BOOK_LINKS: tuple[tuple[str, str, str], ...] = (
+    ("/payoff", "Payoff", "Live payoff curves &amp; &plusmn;3% P&amp;L tables per scrip"),
+    ("/iv", "IV Screen", "F&amp;O implied vol ranked against realised"),
+    ("/iv-hourly", "IV by Hour", "ATM IV expanding or contracting, hour by hour, last 7 sessions"),
+    ("/orderflow", "Order Flow", "Live bid&times;ask footprint from the tick stream"),
+    ("/commodity-agents/dashboard", "Agents", "Commodity AI recommendations"),
+    ("/commodity-agents/desk", "Desk", "Commodity agents trading desk"),
+)
+
+
+def _sym_underlying(sym: str | None) -> str:
+    """The underlying, read off the tradingsymbol's leading letters.
+
+    Kite tradingsymbols are <NAME><expiry><strike><CE|PE>, so everything before
+    the first digit is the name; equities have no digits and are their own
+    underlying. Read off the string rather than joined against `instruments`,
+    which would drop any symbol the daily refresh has not seen yet — a filter
+    chip that silently hides rows is worse than no chip at all.
+    """
+    if not sym:
+        return "?"
+    m = re.match(r"[A-Z&-]+", sym.upper())
+    return m.group(0) if m else sym.upper()
+
+
+def _book_unders(syms: Iterable[str | None]) -> list[str]:
+    return sorted({_sym_underlying(x) for x in syms if x})
+
+
+def _book_url(seg: str, days: int, u: str, **extra: object) -> str:
+    """A Book URL, safe to drop straight into an href.
+
+    `u` arrives from the query string and is echoed back into the day chips of
+    whatever view it filtered, so it is percent-encoded here rather than at the
+    call sites — an apostrophe in it would otherwise close the attribute these
+    URLs are written into. `seg` is whitelisted and the rest are ints.
+    """
+    q = f"/book?seg={seg}&days={days}"
+    if u:
+        q += f"&u={quote(u, safe='')}"
+    return q + "".join(f"&{k}={v}" for k, v in extra.items() if v)
+
+
+def _book_bar(seg: str, days: int, u: str, unders: list[str], count: int,
+              **extra: object) -> str:
+    """Segment switcher, day range, row count and underlying chips.
+
+    Chips are built from the rows actually in view, never from a configured
+    list, so a chip cannot offer a filter that comes back empty. Positions get
+    neither: those rows are live, and book.js builds their chips from the same
+    payload it draws them from.
+    """
+    segs = "".join(
+        f"<a href='{_book_url(k, days, u)}' class='{'on' if k == seg else ''}'>{lbl}</a>"
+        for k, lbl in _BOOK_SEGS
     )
+    bar = f"<div class='bookbar'><span class='seg'>{segs}</span></div>"
+    if seg == "positions":
+        return bar
+    day_chips = "".join(
+        f"<a href='{_book_url(seg, d, u, **extra)}' "
+        f"class='fchip{' on' if d == days else ''}'>{lbl}</a>"
+        for d, lbl in _BOOK_DAYS
+    )
+    plural = "" if count == 1 else "s"
+    out = (bar + "<div class='fchips'>" + day_chips
+           + f"<span class='bookn'>{count} row{plural}</span></div>")
+    if len(unders) > 1:
+        out += (
+            "<div class='fchips'>"
+            + f"<a href='{_book_url(seg, days, '', **extra)}' "
+            + f"class='fchip{'' if u else ' on'}'>All</a>"
+            + "".join(
+                f"<a href='{_book_url(seg, days, x, **extra)}' "
+                f"class='fchip{' on' if x == u else ''}'>{_hesc(x)}</a>"
+                for x in unders)
+            + "</div>"
+        )
+    return out
+
+
+def _book_table(title: str, headers: str, body: str, empty: str,
+                note: str = "") -> str:
+    """One card, one table, one empty state — the Book's only table shape."""
+    inner = (f"<table><thead><tr>{headers}</tr></thead><tbody>{body}</tbody></table>"
+             if body else f"<div class='strc-e'>{empty}</div>")
+    return (f"<div class='card'><div class='ct'>{title}</div>"
+            f"<div class='booktw'>{inner}</div>"
+            + (f"<div class='strc-f'>{note}</div>" if note else "")
+            + "</div>")
+
+
+def _seg_positions() -> str:
+    """Live rows, drawn by book.js from the one positions endpoint."""
     return (
-        "<!DOCTYPE html><html lang='en'><head>"
-        "<meta charset='UTF-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>"
-        "<title>ZeroBot</title>"
-        + refresh_meta +
-        "<link rel='manifest' href='/manifest.json'>"
-        "<meta name='theme-color' content='#F5F5F7' media='(prefers-color-scheme: light)'>"
-        "<meta name='theme-color' content='#0A0A0C' media='(prefers-color-scheme: dark)'>"
-        "<meta name='apple-mobile-web-app-capable' content='yes'>"
-        "<meta name='apple-mobile-web-app-status-bar-style' content='default'>"
-        "<meta name='apple-mobile-web-app-title' content='ZeroBot'>"
-        "<link rel='apple-touch-icon' href='/icon-192.png'>"
-        "<style>" + _CSS + "</style>"
-        "<script>if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js')</script>"
-        "</head><body>"
-        "<header class='topbar'><div class='tb-in'>"
-        "<span class='wordmark'><i></i>ZeroBot</span>"
-        + lut_html +
-        "<a class='tb-out' href='/auth/logout'>Sign out</a>"
-        "</div></header>"
-        + tabbar +
-        # tabbar renders before .wrap (though fixed-position, so this doesn't
-        # move it visually) so its <a data-tab> elements already exist in the
-        # DOM by the time an inline script inside `content` (_SWIPE_JS) runs
-        # and queries for them — scripts execute as the parser reaches them,
-        # and a script can't see elements that appear later in the HTML.
-        "<div class='" + wrap_cls + "'>" + stop_banner + strip_html + content + "</div>"
-        + lut_js +
-        "</body></html>"
+        "<div class='card'><div class='ct'>Open Positions"
+        "<span class='ct-note'>grouped into structures</span></div>"
+        "<div class='fchips' id='pos-chips'></div>"
+        "<div id='pos-wrap'><div id='pos-msg' class='strc-e'>"
+        "Loading live positions&hellip;</div></div></div>"
     )
 
 
-@app.get("/dashboard")
-async def dashboard(
-    session: Session = Depends(get_db_session),
-    _: None = Depends(_auth_guard),
-    settings: Settings = Depends(get_current_settings),
-    days: int = Query(default=2, ge=0),
-) -> Response:
-    q = session.query(Alert)
+def _seg_orders(session: Session, days: int, u: str) -> tuple[str, list[str], int]:
+    """Every order beside the position, the stop and the outcome it became."""
+    q = (
+        session.query(Order, Position, Gtt, ClosedTrade)
+        .outerjoin(Position, Position.order_id == Order.id)
+        .outerjoin(Gtt, Gtt.order_id == Order.id)
+        .outerjoin(ClosedTrade, ClosedTrade.position_id == Position.id)
+    )
     if days > 0:
-        q = q.filter(Alert.received_at >= datetime.now(IST) - timedelta(days=days))
-    rows = q.order_by(Alert.received_at.desc()).limit(200).all()
+        q = q.filter(Order.placed_at >= datetime.now(IST) - timedelta(days=days))
+    rows = q.order_by(Order.placed_at.desc()).limit(200).all()
+    unders = _book_unders(o.tradingsymbol for o, _p, _g, _c in rows)
+    if u:
+        rows = [r for r in rows if _sym_underlying(r[0].tradingsymbol) == u]
 
-    day_opts = [(1, "Today"), (2, "2 Days"), (7, "7 Days"), (0, "All")]
-    filters = "<div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px'>" + "".join(
-        f"<a href='/dashboard?days={d}' class='btn {'bp' if d == days else 'bm'}' "
-        f"style='text-decoration:none'>{lbl}</a>"
-        for d, lbl in day_opts
-    ) + "</div>"
+    def badge(order: Order, ct: ClosedTrade | None) -> str:
+        if ct is not None:
+            return (f"<span class='pill {'pg' if (ct.pnl or 0) >= 0 else 'pr'}'>"
+                    f"{_hesc(ct.exit_reason) or 'CLOSED'}</span>")
+        if order.status == "DRY_RUN":
+            return "<span class='pill pa'>PAPER</span>"
+        if order.status in ("PENDING", "COMPLETE"):
+            return "<span class='pill pb'>OPEN</span>"
+        return f"<span class='pill pm'>{_hesc(order.status)}</span>"
 
-    rows_html = "".join(
-        f"<tr><td>{r.id}</td><td style='font-weight:600'>{r.tv_ticker}</td><td>{r.action}</td>"
-        f"<td>{r.received_at.strftime('%m/%d %H:%M') if r.received_at else '—'}</td>"
-        f"<td><span class='pill {'pg' if r.processed else 'pa'}'>"
-        f"{'YES' if r.processed else 'PENDING'}</span></td></tr>"
+    body = ""
+    for order, pos, gtt, ct in rows:
+        pnl = ct.pnl if ct else None
+        lots = (pos.quantity // pos.lot_size) if (pos and pos.lot_size) else (order.quantity or 0)
+        body += (
+            "<tr>"
+            f"<td>{_fts_short(order.placed_at)}</td>"
+            f"<td class='bsym'>{_hesc(order.tradingsymbol)}</td>"
+            f"<td>{order.transaction_type}</td>"
+            f"<td class='tr'>{lots}</td>"
+            f"<td class='tr'>{_rup2(pos.entry_premium if pos else None)}</td>"
+            f"<td class='tr bd'>{_rup2(gtt.sl_trigger if gtt else None)}</td>"
+            f"<td class='tr ok'>{_rup2(gtt.target_trigger if gtt else None)}</td>"
+            f"<td class='tr {_pcls(pnl)}'>{_rup2(pnl, signed=True)}</td>"
+            f"<td>{badge(order, ct)}</td></tr>"
+        )
+
+    total = sum((ct.pnl or 0) for _o, _p, _g, ct in rows if ct is not None)
+    n_open = sum(1 for _o, pos, _g, ct in rows if pos is not None and ct is None)
+    n_closed = sum(1 for _o, _p, _g, ct in rows if ct is not None)
+    note = (f"Period P&amp;L <b class='{_pcls(total)}'>&#x20B9;{total:+,.0f}</b>"
+            f" &middot; open <b>{n_open}</b> &middot; closed <b>{n_closed}</b>")
+    html = _book_table(
+        "Orders",
+        "<th>Time</th><th>Symbol</th><th>Side</th><th class='tr'>Lots</th>"
+        "<th class='tr'>Entry</th><th class='tr'>SL</th><th class='tr'>Target</th>"
+        "<th class='tr'>P&amp;L</th><th>Status</th>",
+        body, "No orders in this window.", note)
+    return html, unders, len(rows)
+
+
+def _seg_gtts(session: Session, settings: Settings, days: int, u: str,
+              show_all: int) -> tuple[str, list[str], int]:
+    """GTT rows beside their live Kite status."""
+    q = session.query(Gtt).order_by(Gtt.placed_at.desc())
+    if not show_all:
+        q = q.filter(Gtt.status == "ACTIVE")
+    if days > 0:
+        q = q.filter(Gtt.placed_at >= datetime.now(IST) - timedelta(days=days))
+    rows = q.limit(200).all()
+    unders = _book_unders(g.tradingsymbol for g in rows)
+    if u:
+        rows = [g for g in rows if _sym_underlying(g.tradingsymbol) == u]
+
+    live_map: dict[int, str] = {}
+    if not _dry_run(settings):
+        try:
+            for g in get_session_manager().get_kite().get_gtts():
+                live_map[g["id"]] = g["status"]
+        except Exception as exc:
+            log.warning("book: could not fetch live GTTs from Kite: %s", exc)
+
+    def pill(status: str) -> str:
+        return "pg" if status == "ACTIVE" else ("pa" if status == "DRY_RUN" else "pr")
+
+    body = "".join(
+        "<tr>"
+        f"<td class='bsym'>{_hesc(r.tradingsymbol)}</td>"
+        f"<td class='tr bd'>{_rup2(r.sl_trigger)}</td>"
+        f"<td class='tr ok'>{_rup2(r.target_trigger)}</td>"
+        f"<td class='tr'>{_rup2(r.last_price_at_placement)}</td>"
+        f"<td><span class='pill {pill(r.status)}'>{_hesc(r.status)}</span></td>"
+        f"<td class='tc fdim'>{live_map.get(r.kite_gtt_id, 'N/A') if r.kite_gtt_id else _DASH}</td>"
+        f"<td>{_fts_short(r.placed_at)}</td></tr>"
         for r in rows
     )
-    return Response(
-        content=_shell("more",
-            filters
-            + "<div class='card'><div class='ct'>Recent Alerts</div>"
-            "<table><thead><tr><th>ID</th><th>Ticker</th><th>Action</th>"
-            "<th>Time</th><th>Processed</th></tr></thead>"
-            "<tbody>" + rows_html + "</tbody></table></div>",
-            settings,
-            wide=True,
-        ),
-        media_type="text/html",
+    flip = _book_url("gtts", days, u, show_all=(0 if show_all else 1))
+    html = _book_table(
+        "GTT / Stop-Loss Orders",
+        "<th>Symbol</th><th class='tr'>SL</th><th class='tr'>Target</th>"
+        "<th class='tr'>At placement</th><th>DB</th><th class='tc'>Kite</th><th>Placed</th>",
+        body,
+        "No GTTs in this window." if show_all else "No active GTTs in this window.",
+        "Kite column: <b>active</b> the stop is live &middot; <b>triggered</b> it fired"
+        " &middot; <b>N/A</b> not found (fired and cleaned up, or GTT_FAILED)."
+        f" <a href='{flip}'>{'Active only' if show_all else 'Show every status'}</a>",
     )
+    return html, unders, len(rows)
 
 
-@app.get("/positions")
-async def positions(
-    session: Session = Depends(get_db_session),
-    _: None = Depends(_auth_guard),
-    settings: Settings = Depends(get_current_settings),
-) -> Response:
-    rows = session.query(Position).all()
-    rows_html = "".join(
-        f"<tr><td>{r.id}</td><td style='font-weight:600'>{r.tradingsymbol}</td>"
-        f"<td class='tr'>{r.quantity}</td><td class='tr'>&#x20B9;{r.entry_premium:.2f}</td></tr>"
-        for r in rows
-    )
-    return Response(
-        content=_shell("",
-            "<div class='card'><div class='ct'>Open Positions</div>"
-            "<table><thead><tr><th>ID</th><th>Symbol</th>"
-            "<th class='tr'>Qty</th><th class='tr'>Entry Premium</th></tr></thead>"
-            "<tbody>" + rows_html + "</tbody></table></div>",
-            settings,
-            wide=True,
-        ),
-        media_type="text/html",
-    )
-
-
-@app.get("/history")
-async def history(
-    session: Session = Depends(get_db_session),
-    _: None = Depends(_auth_guard),
-    settings: Settings = Depends(get_current_settings),
-    days: int = Query(default=1, ge=0),
-) -> Response:
+def _seg_closed(session: Session, days: int,
+                u: str) -> tuple[str, list[str], int, int]:
+    """Closed trades, under the 90-day review they are the raw material for."""
     q = session.query(ClosedTrade)
     if days > 0:
         q = q.filter(ClosedTrade.closed_at >= datetime.now(IST) - timedelta(days=days))
     rows = q.order_by(ClosedTrade.closed_at.desc()).limit(200).all()
+    unders = _book_unders(r.tradingsymbol for r in rows)
+    if u:
+        rows = [r for r in rows if _sym_underlying(r.tradingsymbol) == u]
 
-    total_pnl = sum((r.pnl or 0) for r in rows if not r.dry_run)
+    total = sum((r.pnl or 0) for r in rows if not r.dry_run)
     n_paper = sum(1 for r in rows if r.dry_run)
-    pnl_vc = "ok" if total_pnl >= 0 else "bd"
-
-    day_opts = [(1, "Today"), (3, "3 Days"), (7, "7 Days"), (0, "All")]
-    filters = "<div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px'>" + "".join(
-        f"<a href='/history?days={d}' class='btn {'bp' if d == days else 'bm'}' "
-        f"style='text-decoration:none'>{lbl}</a>"
-        for d, lbl in day_opts
-    ) + "</div>"
-
-    summary = (
-        f"<div class='card' style='display:flex;gap:16px;align-items:center;padding:11px 18px;margin-bottom:14px'>"
-        f"<span style='font-size:.78em;color:#8492a6'>Period P&amp;L</span>"
-        f"<span class='mv {pnl_vc}' style='font-size:.95em'>&#x20B9;{total_pnl:+.2f}</span>"
-        + (f"<span style='font-size:.72em;color:#8492a6'>&#128221; {n_paper} paper excluded</span>" if n_paper else "")
-        + f"<span style='font-size:.78em;color:#8492a6;margin-left:auto'>{len(rows)} trade(s)</span>"
-        f"</div>"
-    )
-
-    rows_html = "".join(
-        f"<tr><td>{r.id}</td><td style='font-weight:600'>{r.tradingsymbol}"
+    body = "".join(
+        f"<tr><td>{_fts_short(r.closed_at)}</td>"
+        f"<td class='bsym'>{_hesc(r.tradingsymbol)}"
         f"{' &#128221;' if r.dry_run else ''}</td>"
-        f"<td class='tr {'ok' if (r.pnl or 0) >= 0 else 'bd'}'>&#x20B9;{(r.pnl or 0):+.2f}</td>"
-        f"<td>{r.exit_reason}</td>"
-        f"<td>{r.closed_at.strftime('%m/%d %H:%M') if r.closed_at else '—'}</td></tr>"
+        f"<td class='tr {_pcls(r.pnl or 0)}'>{_rup2(r.pnl or 0, signed=True)}</td>"
+        f"<td>{_hesc(r.exit_reason)}</td></tr>"
         for r in rows
     )
+    note = (f"Live P&amp;L <b class='{_pcls(total)}'>&#x20B9;{total:+,.0f}</b>"
+            + (f" &middot; {n_paper} paper trade(s) excluded from it" if n_paper else ""))
 
-    # ── performance review — moved here from /control so Home stays short ────
     tiles_html, hm_html, perf_days = _performance_blocks(session)
-    performance_card = (
+    review = (
         "<div class='card'><div class='ct'>Performance &mdash; 90 days</div>"
         "<div class='tiles'>" + tiles_html + "</div>"
         "<div id='eq-chart' style='padding:6px 18px 4px'></div>"
         "<div class='hmwrap'><div class='hmlbl'>Daily P&amp;L &middot; last 6 weeks"
         " &middot; rows Mon&rarr;Fri</div>" + hm_html + "</div></div>"
-    )
-    scorecard_card = (
         "<div class='card'><div class='ct'>Strategies &mdash; 90 days"
-        "<span style='margin-left:auto;text-transform:none;letter-spacing:0;"
-        f"font-weight:400;color:var(--ink3)'>scale after {_SCORE_PROVEN_DAYS} live days</span></div>"
+        f"<span class='ct-note'>scale after {_SCORE_PROVEN_DAYS} live days</span></div>"
         + _scorecard_html(session) + "</div>"
-    )
-    activity_card = (
         "<div class='card'><div class='ct'>Activity &mdash; 48h</div>"
         "<div class='fchips'>"
         "<button class='fchip on' data-f='all'>All</button>"
@@ -4562,54 +3175,130 @@ async def history(
         "<button class='fchip' data-f='err'>Errors</button>"
         "</div><ul class='feed' id='feed'>" + _activity_feed_html(session) + "</ul></div>"
     )
-    live_js = (
-        "<script>" + f"window.__perf={json.dumps({'days': perf_days})};" + "</script>"
-        + _HISTORY_LIVE_JS
+    html = _book_table(
+        "Closed Trades",
+        "<th>Closed</th><th>Symbol</th><th class='tr'>P&amp;L</th><th>Reason</th>",
+        body, "Nothing closed in this window.", note) + review
+    return html, unders, len(rows), perf_days
+
+
+def _seg_signals(session: Session, days: int, u: str) -> tuple[str, list[str], int]:
+    """The raw TradingView webhook log — what the bot was told, before it acted."""
+    q = session.query(Alert)
+    if days > 0:
+        q = q.filter(Alert.received_at >= datetime.now(IST) - timedelta(days=days))
+    rows = q.order_by(Alert.received_at.desc()).limit(200).all()
+    unders = _book_unders(a.tv_ticker for a in rows)
+    if u:
+        rows = [a for a in rows if _sym_underlying(a.tv_ticker) == u]
+    body = "".join(
+        f"<tr><td>{_fts_short(r.received_at)}</td>"
+        f"<td class='bsym'>{_hesc(r.tv_ticker)}</td><td>{_hesc(r.action)}</td>"
+        f"<td class='fdim'>{_hesc(r.strategy_id)}</td>"
+        f"<td><span class='pill {'pg' if r.processed else 'pa'}'>"
+        f"{'PROCESSED' if r.processed else 'PENDING'}</span></td></tr>"
+        for r in rows
     )
+    html = _book_table(
+        "Signals",
+        "<th>Received</th><th>Ticker</th><th>Action</th><th>Strategy</th><th>State</th>",
+        body, "No webhooks in this window.")
+    return html, unders, len(rows)
+
+
+@app.get("/api/inbox")
+async def api_inbox(
+    _: None = Depends(_auth_guard),
+    session: Session = Depends(get_db_session),
+) -> JSONResponse:
+    """Count and headlines only — the buttons are server-rendered on /control.
+
+    control-live.js polls this for the badge; a decision that arrives between
+    page loads has to show up without one, which is the whole point of a queue
+    whose rows expire in a minute.
+    """
+    items = inbox.collect(session)
+    return JSONResponse({
+        "count": len(items),
+        "expiring": sum(1 for d in items if d.expiring),
+        "items": [{"key": d.key, "source": d.source, "title": d.title,
+                   "expires_in_sec": d.expires_in_sec} for d in items],
+    })
+
+
+@app.get("/book")
+async def book_page(
+    session: Session = Depends(get_db_session),
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+    seg: str = Query(default="positions"),
+    days: int = Query(default=1, ge=0),
+    u: str = Query(default="", max_length=32),
+    show_all: int = Query(default=0, ge=0, le=1),
+) -> Response:
+    """The whole trade record, in five segments of one page."""
+    if seg not in {k for k, _lbl in _BOOK_SEGS}:
+        seg = "positions"
+    extra: dict[str, object] = {}
+    scripts = ""
+    unders: list[str] = []
+    count = 0
+
+    if seg == "orders":
+        cards, unders, count = _seg_orders(session, days, u)
+    elif seg == "gtts":
+        cards, unders, count = _seg_gtts(session, settings, days, u, show_all)
+        extra = {"show_all": show_all}
+    elif seg == "closed":
+        cards, unders, count, perf_days = _seg_closed(session, days, u)
+        scripts = ("<script>" + f"window.__perf={json.dumps({'days': perf_days})};"
+                   + "</script>" + assets.script("history-live.js"))
+    elif seg == "signals":
+        cards, unders, count = _seg_signals(session, days, u)
+    else:
+        cards = _seg_positions()
+        scripts = assets.script("book.js")
+
+    links = "<div class='morelinks'>" + "".join(
+        f"<a class='mltile' href='{href}'><b>{label}</b><span>{desc}</span></a>"
+        for href, label, desc in _BOOK_LINKS
+    ) + "</div>"
 
     return Response(
-        content=_shell("more",
-            performance_card + scorecard_card + activity_card
-            + filters + summary
-            + "<div class='card'><div class='ct'>Trade History</div>"
-            "<table><thead><tr><th>ID</th><th>Symbol</th><th class='tr'>PnL</th>"
-            "<th>Reason</th><th>Closed</th></tr></thead>"
-            "<tbody>" + rows_html + "</tbody></table></div>"
-            + live_js,
-            settings,
-            wide=True,
-            live=True,
-        ),
+        content=_shell("book",
+                       _book_bar(seg, days, u, unders, count, **extra)
+                       + cards + links + scripts,
+                       settings, wide=True, live=True),
         media_type="text/html",
     )
 
 
-_ORDERFLOW_CSS = """
-.ofwrap{overflow-x:auto;-webkit-overflow-scrolling:touch;padding:2px 0 10px}
-.ofgrid{display:flex;gap:3px;min-width:min-content;align-items:stretch}
-.ofax{position:sticky;left:0;z-index:2;background:var(--bg);display:flex;
- flex-direction:column;padding-right:4px;box-shadow:2px 0 6px -4px rgba(0,0,0,.4)}
-.ofcol{display:flex;flex-direction:column;min-width:96px}
-.ofhd{font-size:10px;color:var(--ink3);text-align:center;padding:3px 0;
- white-space:nowrap;letter-spacing:.02em}
-.ofpx{font-size:10px;color:var(--ink3);display:flex;align-items:center;
- justify-content:flex-end;font-variant-numeric:tabular-nums;padding:0 4px}
-.ofc{display:flex;align-items:center;justify-content:center;gap:4px;
- font-size:10px;font-variant-numeric:tabular-nums;border-radius:3px;
- background:var(--card);color:var(--ink3);white-space:nowrap}
-.ofc b{font-weight:600}
-.ofc .l{color:var(--bd,#ef5350)}
-.ofc .r{color:var(--ok,#26a69a)}
-.ofc.bi{background:rgba(38,166,154,.22);color:var(--ink)}
-.ofc.si{background:rgba(239,83,80,.22);color:var(--ink)}
-.ofc.poc{outline:1px solid rgba(255,179,0,.75);outline-offset:-1px}
-.ofc.e{background:transparent}
-.offt{font-size:10px;text-align:center;padding:3px 0;font-weight:600;
- font-variant-numeric:tabular-nums}
-.ofsum{display:flex;gap:14px;flex-wrap:wrap;padding:10px 18px 12px;
- font-size:12px;color:var(--ink3)}
-.ofsum b{font-variant-numeric:tabular-nums}
-"""
+# The pages the Book replaced. They stay reachable — they are in the service
+# worker's cached shell and on installed home screens — and answer 302 rather
+# than 301 so a later change of address is not cached forever in a browser.
+
+def _book_redirect(seg: str, days: int) -> RedirectResponse:
+    return RedirectResponse(_book_url(seg, days, ""), status_code=302)
+
+
+@app.get("/orders")
+async def orders_page(days: int = Query(default=1, ge=0)) -> RedirectResponse:
+    return _book_redirect("orders", days)
+
+
+@app.get("/gtts")
+async def gtts_page(days: int = Query(default=2, ge=0)) -> RedirectResponse:
+    return _book_redirect("gtts", days)
+
+
+@app.get("/history")
+async def history(days: int = Query(default=1, ge=0)) -> RedirectResponse:
+    return _book_redirect("closed", days)
+
+
+@app.get("/dashboard")
+async def dashboard(days: int = Query(default=2, ge=0)) -> RedirectResponse:
+    return _book_redirect("signals", days)
 
 
 def _of_num(v: float) -> str:
@@ -4721,7 +3410,7 @@ async def orderflow_page(
     if not enabled:
         banner = ("<div class='card' style='padding:11px 18px;margin-bottom:12px;"
                   "font-size:12px;color:var(--ink3)'>Recorder is <b>OFF</b> — no new bars "
-                  "are being written. Turn it on under Settings &rarr; Background Jobs.</div>")
+                  "are being written. Turn it on under Settings &rarr; Recording.</div>")
     else:
         banner = ""
 
@@ -4765,7 +3454,7 @@ async def orderflow_page(
     )
 
     content = (
-        "<style>" + _ORDERFLOW_CSS + "</style>"
+        assets.stylesheet("orderflow.css")
         + picker + banner
         + "<div class='card'><div class='ct'>Footprint &mdash; " + active
         + f" &middot; {settings.ORDERFLOW_BAR_SECONDS}s bars</div>"
@@ -4773,7 +3462,7 @@ async def orderflow_page(
         + lv_html
     )
     return Response(
-        content=_shell("more", content, settings, wide=True, refresh=True),
+        content=_shell("book", content, settings, wide=True, refresh=True),
         media_type="text/html",
     )
 
@@ -4908,9 +3597,9 @@ async def iv_screen_page(
             "</div></div>"
         )
 
-    content = "<style>" + _ORDERFLOW_CSS + "</style>" + picker + banner + table + skipped_html
+    content = assets.stylesheet("orderflow.css") + picker + banner + table + skipped_html
     return Response(
-        content=_shell("more", content, settings, wide=True, refresh=True),
+        content=_shell("book", content, settings, wide=True, refresh=True),
         media_type="text/html",
     )
 
@@ -5011,88 +3700,6 @@ async def iv_adhoc_csv(
     return FileResponse(job.csv_path, media_type="text/csv",
                         filename=job.csv_path.name)
 
-
-@app.get("/gtts")
-async def gtts_page(
-    session: Session = Depends(get_db_session),
-    _: None = Depends(_auth_guard),
-    settings: Settings = Depends(get_current_settings),
-    show_all: int = Query(default=0, ge=0, le=1),
-    days: int = Query(default=2, ge=0),
-) -> Response:
-    """Show GTT rows alongside live Kite status. Default: ACTIVE + last 2 days."""
-    q = session.query(Gtt).order_by(Gtt.placed_at.desc())
-    if not show_all:
-        q = q.filter(Gtt.status == "ACTIVE")
-    if days > 0:
-        q = q.filter(Gtt.placed_at >= datetime.now(IST) - timedelta(days=days))
-    rows = q.limit(100).all()
-
-    live_map: dict[int, str] = {}
-    if not _dry_run(settings):
-        try:
-            kite_client = get_session_manager().get_kite()
-            for g in kite_client.get_gtts():
-                live_map[g["id"]] = g["status"]
-        except Exception as exc:
-            log.warning("gtts_page: could not fetch live GTTs from Kite: %s", exc)
-
-    def _gtt_pill(status: str) -> str:
-        if status == "ACTIVE":
-            return "pg"
-        if status == "DRY_RUN":
-            return "pa"
-        return "pr"
-
-    rows_html = "".join(
-        "<tr>"
-        f"<td>{r.id}</td>"
-        f"<td style='font-weight:600'>{r.tradingsymbol}</td>"
-        f"<td class='tr bd'>&#x20B9;{r.sl_trigger:.2f}</td>"
-        f"<td class='tr ok'>&#x20B9;{r.target_trigger:.2f}</td>"
-        f"<td class='tr'>&#x20B9;{r.last_price_at_placement:.2f}</td>"
-        f"<td><span class='pill {_gtt_pill(r.status)}'>{r.status}</span></td>"
-        f"<td class='tc'>{r.kite_gtt_id or '—'}</td>"
-        f"<td class='tc'>{live_map.get(r.kite_gtt_id, 'N/A') if r.kite_gtt_id else '—'}</td>"
-        f"<td>{r.placed_at.strftime('%m/%d %H:%M') if r.placed_at else '—'}</td>"
-        "</tr>"
-        for r in rows
-    )
-    toggle_lbl = "Show All Statuses" if not show_all else "Active Only"
-    toggle_cls = "bm" if not show_all else "bp"
-    day_opts = [(1, "Today"), (2, "2 Days"), (7, "7 Days"), (0, "All time")]
-    day_btns = "".join(
-        f"<a href='/gtts?show_all={show_all}&days={d}' class='btn {'bp' if d == days else 'bm'}' "
-        f"style='text-decoration:none'>{lbl}</a>"
-        for d, lbl in day_opts
-    )
-    toggle_bar = (
-        f"<div style='display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:14px'>"
-        + day_btns
-        + f"<a href='/gtts?show_all={1 - show_all}&days={days}' class='btn {toggle_cls}' "
-        f"style='text-decoration:none;margin-left:auto'>{toggle_lbl}</a>"
-        + f"<span style='font-size:.78em;color:#aaa'>{len(rows)} row(s)</span></div>"
-    )
-    return Response(
-        content=_shell("more",
-            _book_seg("gtts")
-            + toggle_bar
-            + "<div class='card'><div class='ct'>GTT / Stop-Loss Orders</div>"
-            "<table><thead><tr><th>ID</th><th>Symbol</th><th class='tr'>SL Trigger</th>"
-            "<th class='tr'>Target</th><th class='tr'>Entry Price</th><th>DB Status</th>"
-            "<th class='tc'>Kite GTT ID</th><th class='tc'>Kite Live</th><th>Placed At</th>"
-            "</tr></thead><tbody>" + rows_html + "</tbody></table>"
-            "<p style='font-size:.73em;color:#aaa;margin-top:8px'>"
-            "Kite Live: <b>active</b>=SL live | <b>triggered</b>=fired | "
-            "<b>N/A</b>=not found (triggered+cleaned up or GTT_FAILED)</p></div>",
-            settings,
-            wide=True,
-            refresh=True,
-        ),
-        media_type="text/html",
-    )
-
-
 @app.get("/status")
 async def status_page(
     session: Session = Depends(get_db_session),
@@ -5130,6 +3737,7 @@ def _todays_schedule(settings: Settings) -> tuple[str, str]:
     Returns (rail_html, next_label) where next_label describes the first
     upcoming enabled job ("NATURALGAS straddle ×1 in 41m") or "" if none left.
     """
+    from app import switches as _sw
     from app.window_straddle import WINDOW_STRADDLE_CFG
 
     now = datetime.now(IST)
@@ -5159,7 +3767,9 @@ def _todays_schedule(settings: Settings) -> tuple[str, str]:
     if settings.STRADDLE_DEFENSE_PREHEDGE_TIME:
         add(settings.STRADDLE_DEFENSE_PREHEDGE_TIME, "Straddle-defense pre-hedge window",
             state.is_straddle_defense_enabled(settings.STRADDLE_DEFENSE_ENABLED), "reminder")
-    sched_on = settings.SCHEDULED_STRADDLE_ENABLED
+    # Registry, not .env: the rail used to greyed-out the 22:05 straddle all
+    # evening after the switch had turned it on for the night.
+    sched_on = _sw.is_on("scheduled_straddle", settings)
     add(settings.NG_STRADDLE_TIME,
         f"NATURALGAS straddle &times;{settings.NG_STRADDLE_QTY}", sched_on,
         f"ADX&lt;{settings.NG_STRADDLE_ADX_THRESHOLD:g} gate")
@@ -5199,8 +3809,124 @@ def _todays_schedule(settings: Settings) -> tuple[str, str]:
     return "<ul class='rail'>" + weekend + "".join(rows) + "</ul>", next_label
 
 
-def _hedge_tunable_drawers(settings: Settings) -> str:
-    """One collapsible card per hedge engine, generated from the registry.
+def _switch_rows(settings: Settings, extras: dict[str, str] | None = None) -> str:
+    """Every switch on the page, grouped, generated from `app/switches.py`.
+
+    One row shape for all fifteen: name, state pill, live subtitle, action
+    button. The rows that used to be written by hand drifted apart — some said
+    RUNNING/STOPPED, others ON/OFF, three carried a subtitle quoting a trigger
+    the engine had stopped using. Generating them means a new engine is one
+    registry entry and no markup.
+
+    `extras` injects per-switch controls that are not on/off — the defense mode
+    button, the scrip chip pickers — keyed by switch key, rendered beside the
+    action button. Keeping them out of the registry keeps HTML out of it.
+
+    A switch carrying `tunables_slug` gets that engine's thresholds as a drawer
+    directly beneath its row. They used to live in a separate "Rebalance
+    Triggers" section further down the tab, so every hedge was listed twice and
+    the two lists had to be matched up by eye.
+    """
+    from app import switches as _sw
+
+    extras = extras or {}
+    states = {s["key"]: s for s in _sw.all_states(settings)}
+    out: list[str] = []
+
+    for gkey, gtitle in _sw.GROUPS:
+        rows: list[str] = []
+        for sw in _sw.SWITCHES:
+            if sw.group != gkey:
+                continue
+            st = states[sw.key]
+            on = st["on"]
+            pill = "pg" if on else ("pr" if sw.danger else "pm")
+            # Danger switches say Start/Stop — they run something. The rest say
+            # Enable/Disable, because nothing starts ticking when you tap them.
+            action = ("Stop" if on else "Start") if sw.danger else ("Disable" if on else "Enable")
+            btn_cls = ("br2" if on else "bg2") if sw.danger else ("ba" if on else "bg2")
+            dbl = (" <span class='pill pa'>DOUBLE-HEDGING</span>"
+                   if st["conflicts"] else "")
+            warn = (
+                "<br><b>both engines on &mdash; same book hedged twice, "
+                "no shared state</b>" if st["conflicts"] else ""
+            )
+            ovr = (" <span style='color:#f0a500;font-size:.72em'>(overridden)</span>"
+                   if st["overridden"] else "")
+            rows.append(
+                f"<div class='mdr' data-switch='{sw.key}'><div class='mdl'>{sw.label}"
+                f"&ensp;<span class='pill {pill}' data-sw-pill>{st['word']}</span>{dbl}{ovr}"
+                f"<span style='font-size:.70em;color:var(--ink3)' data-sw-sub>"
+                f"&ensp;{st['subtitle']}{warn}</span></div>"
+                "<div style='display:flex;gap:6px'>"
+                + extras.get(sw.key, "")
+                + f"<form method='post' action='/api/switch/{sw.key}' "
+                  "class='swform' style='margin:0'>"
+                  f"<input type='hidden' name='on' value='{'false' if on else 'true'}'>"
+                  f"<button class='btn {btn_cls}' type='submit' data-sw-btn>{action}</button>"
+                  "</form></div></div>"
+            )
+            if sw.tunables_slug:
+                rows.append(_tunable_drawer(settings, sw.tunables_slug))
+        if rows:
+            note = _sw.GROUP_NOTES.get(gkey, "")
+            out.append(
+                f"<div class='card'><div class='ct'>{gtitle}</div>"
+                + (f"<div class='cnote'>{note}</div>" if note else "")
+                + "".join(rows) + "</div>"
+            )
+    return "".join(out)
+
+
+
+
+def _engine_extras(settings: Settings) -> dict[str, str]:
+    """Row extras for the engines that are more than on/off.
+
+    GOLDM's two fallback tiers and the fast-move guards' Mode / Reset buttons
+    are not switches of their own: each refines the engine whose row they sit
+    on, so they ride along as extras instead of becoming rows.
+    """
+    t2 = state.is_goldm_hedge_fallback_fut_enabled(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
+    t3 = state.is_goldm_hedge_fallback_buyopt_enabled(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
+
+    def _post(action: str, label: str, cls: str = "bn") -> str:
+        return (f"<form method='post' action='{action}' style='margin:0'>"
+                f"<button class='btn {cls}' type='submit'>{label}</button></form>")
+
+    return {
+        "goldm_hedge": (
+            _post("/control/goldm-hedge/fallback-fut/toggle",
+                  "T2 off" if t2 else "T2 on", "bg2" if t2 else "ba")
+            + _post("/control/goldm-hedge/fallback-buyopt/toggle",
+                    "T3 off" if t3 else "T3 on", "bg2" if t3 else "ba")
+        ),
+        "silverm_fastmove": (_post("/control/silverm-fastmove/mode", "Mode")
+                             + _post("/control/silverm-fastmove/reset", "Reset")),
+        "goldm_fastmove": (_post("/control/goldm-fastmove/mode", "Mode")
+                           + _post("/control/goldm-fastmove/reset", "Reset")),
+    }
+
+
+def _fair_exec_card(settings: Settings) -> str:
+    """Fair-price execution: read-only, because its live gate is env-only
+    (FAIR_EXEC_LIVE_ENABLED, like STRADDLE_DEFENSE_AUTO_EXECUTE)."""
+    live = bool(settings.FAIR_EXEC_LIVE_ENABLED)
+    return (
+        "<div class='card'><div class='ct'>Execution</div>"
+        f"<div class='mdr'><div class='mdl'>Fair-price orders&ensp;"
+        f"<span class='pill {'pg' if live else 'pr'}'>{'LIVE' if live else 'OFF'}</span>"
+        f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;/payoff &rarr; What-if &rarr; "
+        f"Place at fair &middot; sells fair &rarr; fair &minus;{settings.FAIR_BAND_PCT:g}%, buys up to "
+        f"+{settings.FAIR_BAND_PCT:g}% &middot; {settings.FAIR_EXEC_MAX_REPRICES} re-prices / "
+        f"{settings.FAIR_EXEC_REPRICE_SEC:g}s, then cancel &middot; set in .env "
+        "(FAIR_EXEC_LIVE_ENABLED)</span></div>"
+        "<a href='/payoff' class='btn bn' style='text-decoration:none'>Open</a></div></div>"
+    )
+
+
+def _tunable_drawer(settings: Settings, slug: str) -> str:
+    """One hedge engine's rebalance thresholds, as a drawer under its own row.
 
     Every row is `<label> <input> <unit>` in the same `pr2`/`pl`/`pi`/`pu` shape
     as the Risk Parameters drawer, so the mobile sizing (44px rows, 16px inputs —
@@ -5213,6 +3939,11 @@ def _hedge_tunable_drawers(settings: Settings) -> str:
     """
     from app import hedge_tunables
 
+    eng = hedge_tunables.get_engine(slug)
+    if eng is None:                       # registry drift — better blank than a 500
+        log.warning("[control] switch points at unknown tunables engine %r", slug)
+        return ""
+
     def _fmt(t: Any, v: float) -> str:
         """Rupees read as a prefix (₹300, ₹3,000/kg); every other unit suffixes."""
         if t.unit.startswith("&#8377;"):
@@ -5221,61 +3952,51 @@ def _hedge_tunable_drawers(settings: Settings) -> str:
             return f"{v:g}&times;"
         return f"{v:g} {t.unit}"
 
-    cards: list[str] = []
-    for eng in hedge_tunables.ENGINES:
-        vals = hedge_tunables.all_effective(settings, eng.slug)
-        n_ovr = sum(1 for t in eng.tunables if hedge_tunables.is_overridden(eng.slug, t.key))
+    vals = hedge_tunables.all_effective(settings, eng.slug)
+    n_ovr = sum(1 for t in eng.tunables if hedge_tunables.is_overridden(eng.slug, t.key))
 
-        rows: list[str] = []
-        for t in eng.tunables:
-            val = vals[t.key]
-            shown = f"{val:d}" if t.kind == "int" else f"{val:g}"
-            mark = (
-                " <span style='color:#f0a500;font-size:.72em'>(overridden)</span>"
-                if hedge_tunables.is_overridden(eng.slug, t.key) else ""
-            )
-            note = (
-                f"<div style='font-size:.68em;color:var(--ink3);line-height:1.3'>{t.note}</div>"
-                if t.note else ""
-            )
-            rows.append(
-                f"<div class='pr2'><div class='pl'>{t.label}{mark}{note}</div>"
-                f"<input class='pi' type='number' name='{t.key}' value='{shown}' "
-                f"min='{t.lo:g}' max='{t.hi:g}' step='{t.step:g}'>"
-                f"<div class='pu'>{t.unit}</div></div>"
-            )
-
-        # Summary line: the first two knobs are the ones that decide when a
-        # rebalance fires, so the card answers "what is this hedging on?" while
-        # collapsed.
-        summary = " &middot; ".join(
-            f"{t.label.lower()} <b>{_fmt(t, vals[t.key])}</b>"
-            for t in eng.tunables[:2]
+    rows: list[str] = []
+    for t in eng.tunables:
+        val = vals[t.key]
+        shown = f"{val:d}" if t.kind == "int" else f"{val:g}"
+        mark = (
+            " <span style='color:#f0a500;font-size:.72em'>(overridden)</span>"
+            if hedge_tunables.is_overridden(eng.slug, t.key) else ""
+        )
+        note = (
+            f"<div style='font-size:.68em;color:var(--ink3);line-height:1.3'>{t.note}</div>"
+            if t.note else ""
+        )
+        rows.append(
+            f"<div class='pr2'><div class='pl'>{t.label}{mark}{note}</div>"
+            f"<input class='pi' type='number' name='{t.key}' value='{shown}' "
+            f"min='{t.lo:g}' max='{t.hi:g}' step='{t.step:g}'>"
+            f"<div class='pu'>{t.unit}</div></div>"
         )
 
-        cards.append(
-            "<details class='cfgd card'><summary>"
-            + f"<div class='ct'>{eng.title}"
-            + (f"<span class='pill pa' style='margin-left:8px'>{n_ovr} overridden</span>" if n_ovr else "")
-            + "</div>"
-            + f"<div class='cfg-sum'>{summary} &middot; tap to edit</div>"
-            + f"<div class='cfg-sum' style='opacity:.75'>{eng.subtitle}</div>"
-            + "</summary>"
-            + f"<form method='post' action='/control/hedge/{eng.slug}'>"
-            + "".join(rows)
-            + "<div style='display:flex;gap:8px;padding:12px 18px 16px'>"
-            + "<button class='btn bp' type='submit' style='flex:1'>Apply</button>"
-            + "<button class='btn bm' type='submit' name='reset' value='1' style='flex:1'>Reset to .env</button>"
-            + "</div></form></details>"
-        )
+    # Summary line: the first two knobs are the ones that decide when a
+    # rebalance fires, so the drawer answers "what is this hedging on?" while
+    # collapsed — the row above it has already said whether it runs at all.
+    summary = " &middot; ".join(
+        f"{t.label.lower()} <b>{_fmt(t, vals[t.key])}</b>"
+        for t in eng.tunables[:2]
+    )
 
     return (
-        "<div class='card' style='padding-bottom:6px'><div class='ct'>Rebalance Triggers</div>"
-        "<div style='font-size:.72em;color:var(--ink3);padding:0 18px 12px;line-height:1.45'>"
-        "Edits apply from the <b>next rebalance</b> &mdash; no rebuild, no restart. "
-        "Values survive a redeploy; Reset drops back to the <code>.env</code> default."
-        "</div></div>"
-        + "".join(cards)
+        f"<details class='cfgd tuned' data-tunables='{eng.slug}'><summary>"
+        + "<div class='tuned-h'>Rebalance triggers"
+        + (f"<span class='pill pa' style='margin-left:8px'>{n_ovr} overridden</span>"
+           if n_ovr else "")
+        + "</div>"
+        + f"<div class='cfg-sum'>{summary} &middot; tap to edit</div>"
+        + f"<div class='cfg-sum tuned-sub'>{eng.subtitle}</div>"
+        + "</summary>"
+        + f"<form method='post' action='/control/hedge/{eng.slug}'>"
+        + "".join(rows)
+        + "<div style='display:flex;gap:8px;padding:12px 18px 16px'>"
+        + "<button class='btn bp' type='submit' style='flex:1'>Apply</button>"
+        + "<button class='btn bm' type='submit' name='reset' value='1' style='flex:1'>Reset to .env</button>"
+        + "</div></form></details>"
     )
 
 
@@ -5303,7 +4024,6 @@ async def control_page(
     eff_entry_start     = state.get_entry_window_start(settings.ENTRY_WINDOW_START)
     eff_entry_end       = state.get_entry_window_end(settings.ENTRY_WINDOW_END)
     eff_no_expiry       = state.get_no_entry_on_expiry_day(settings.NO_ENTRY_ON_EXPIRY_DAY)
-    eff_trailing        = state.is_trailing_enabled()
     eff_max_trades      = state.get_max_trades_per_day(settings.MAX_TRADES_PER_DAY)
     eff_max_positions   = state.get_max_open_positions(settings.MAX_OPEN_POSITIONS)
     eff_capital         = state.get_capital_per_trade(settings.CAPITAL_PER_TRADE)
@@ -5346,171 +4066,6 @@ async def control_page(
     paper_label  = "PAPER MODE" if paper else "LIVE TRADING"
     paper_lbl    = "Go LIVE" if paper else "Go PAPER"
     paper_cls    = "bg2" if paper else "ba"
-    estop_lbl    = "&#x2714; Resume Trading" if estop else "&#x26D4; Emergency Stop"
-    estop_cls    = "bg2" if estop else "br2"
-    stop_banner  = (
-        "<div class='sbanner'>&#x26D4; EMERGENCY STOP ACTIVE &mdash; No new trades will execute</div>"
-        if estop else ""
-    )
-    trail_pill  = "pg" if eff_trailing else "pr"
-    trail_label = "TRAIL ON" if eff_trailing else "TRAIL OFF"
-    trail_lbl   = "Disable Trailing" if eff_trailing else "Enable Trailing"
-    trail_cls   = "ba" if eff_trailing else "bg2"
-    ws_enabled  = state.is_window_straddle_enabled()
-    ws_pill     = "pg" if ws_enabled else "pr"
-    ws_label    = "ON" if ws_enabled else "OFF"
-    ws_lbl      = "Disable" if ws_enabled else "Enable"
-    ws_cls      = "ba" if ws_enabled else "bg2"
-    hedge_enabled = state.is_ng_hedge_enabled(settings.NG_DELTA_HEDGE_ENABLED)
-    hedge_pill    = "pg" if hedge_enabled else "pr"
-    hedge_label   = "RUNNING" if hedge_enabled else "STOPPED"
-    hedge_lbl     = "Stop"    if hedge_enabled else "Start"
-    hedge_cls     = "br2"     if hedge_enabled else "bg2"
-    crude_enabled = state.is_crude_hedge_enabled(settings.CRUDEOILM_HEDGE_ENABLED)
-    crude_pill    = "pg" if crude_enabled else "pr"
-    crude_label   = "RUNNING" if crude_enabled else "STOPPED"
-    crude_lbl     = "Stop"    if crude_enabled else "Start"
-    crude_cls     = "br2"     if crude_enabled else "bg2"
-    fmove_enabled = state.is_crudeoilm_fmove_hedge_enabled(settings.CRUDEOILM_FMOVE_HEDGE_ENABLED)
-    fmove_pill    = "pg" if fmove_enabled else "pr"
-    fmove_label   = "RUNNING" if fmove_enabled else "STOPPED"
-    fmove_lbl     = "Stop"    if fmove_enabled else "Start"
-    fmove_cls     = "br2"     if fmove_enabled else "bg2"
-    ngfm_enabled  = state.is_ng_fmove_hedge_enabled(settings.NG_FMOVE_HEDGE_ENABLED)
-    ngfm_pill     = "pg" if ngfm_enabled else "pr"
-    ngfm_label    = "RUNNING" if ngfm_enabled else "STOPPED"
-    ngfm_lbl      = "Stop"    if ngfm_enabled else "Start"
-    ngfm_cls      = "br2"     if ngfm_enabled else "bg2"
-    silverm_enabled = state.is_silverm_hedge_enabled(settings.SILVERM_HEDGE_ENABLED)
-    silverm_pill    = "pg" if silverm_enabled else "pr"
-    silverm_label   = "RUNNING" if silverm_enabled else "STOPPED"
-    silverm_lbl     = "Stop"    if silverm_enabled else "Start"
-    silverm_cls     = "br2"     if silverm_enabled else "bg2"
-    slad_enabled = state.is_silverm_ladder_enabled(settings.SILVERM_LADDER_ENABLED)
-    # Ladder is "armed" only when today matches ACTIVE_DATE; UI shows this so
-    # users see at a glance whether tonight's expiry ladder will actually fire.
-    from datetime import datetime as _dt
-    _today_s = _dt.now(IST).date().isoformat()
-    slad_armed = slad_enabled and settings.SILVERM_LADDER_ACTIVE_DATE == _today_s
-    slad_pill   = "pg" if slad_armed else ("pm" if slad_enabled else "pr")
-    slad_label  = (
-        "ARMED" if slad_armed
-        else ("ENABLED — not today" if slad_enabled else "STOPPED")
-    )
-    slad_lbl    = "Stop" if slad_enabled else "Start"
-    slad_cls    = "br2" if slad_enabled else "bg2"
-    goldm_enabled = state.is_goldm_hedge_enabled(settings.GOLDM_HEDGE_ENABLED)
-    goldm_pill   = "pg" if goldm_enabled else "pr"
-    goldm_label  = "RUNNING" if goldm_enabled else "STOPPED"
-    goldm_lbl    = "Stop" if goldm_enabled else "Start"
-    goldm_cls    = "br2" if goldm_enabled else "bg2"
-    goldm_t2_armed = state.is_goldm_hedge_fallback_fut_enabled(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
-    goldm_t3_armed = state.is_goldm_hedge_fallback_buyopt_enabled(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
-    goldm_t2_pill = "pg" if goldm_t2_armed else "pm"
-    goldm_t3_pill = "pg" if goldm_t3_armed else "pm"
-    goldm_t2_lbl  = "T2 off" if goldm_t2_armed else "T2 on"
-    goldm_t3_lbl  = "T3 off" if goldm_t3_armed else "T3 on"
-    # SILVERM fast-move guard: rolling-window ladder + δ-neutralize on breach.
-    from app.silverm_fastmove_guard import snapshot as _sfm_snap
-    sfm_enabled = state.is_silverm_fastmove_enabled(settings.SILVERM_FASTMOVE_ENABLED)
-    sfm_mode = state.get_silverm_fastmove_mode(settings.SILVERM_FASTMOVE_MODE)
-    sfm = _sfm_snap(settings)
-    def _sfm_gauge(val, thresh):
-        if val is None: return "<span style='color:var(--ink3)'>—</span>"
-        pct = abs(val)/thresh if thresh else 0
-        color = "#e05252" if pct >= 0.9 else ("#d99a2b" if pct >= 0.5 else "#5cb85c")
-        return f"<span style='color:{color}'>{val:+.0f}</span>"
-    sfm_mode_pill = "pr" if sfm_mode == "DISABLED" else ("pg" if sfm_mode == "AUTO" else "pa")
-    sfm_F = sfm.get("F_now")
-    sfm_F_lbl = f"F=₹{sfm_F:,.0f}/kg" if sfm_F is not None else "F=—"
-    sfm_gauges = (
-        f"5m: {_sfm_gauge(sfm.get('d5'), sfm['t5'])} / {sfm['t5']:.0f} &middot; "
-        f"10m: {_sfm_gauge(sfm.get('d10'), sfm['t10'])} / {sfm['t10']:.0f} &middot; "
-        f"15m: {_sfm_gauge(sfm.get('d15'), sfm['t15'])} / {sfm['t15']:.0f}"
-    )
-
-    # Fast-move guard: mode chooser + live 4-gauge snapshot from the state file.
-    from app.goldm_fastmove_guard import snapshot as _gfm_snap
-    gfm_enabled = state.is_goldm_fastmove_enabled(settings.GOLDM_FASTMOVE_ENABLED)
-    gfm_mode = state.get_goldm_fastmove_mode(settings.GOLDM_FASTMOVE_MODE)
-    gfm = _gfm_snap(settings)
-    def _gauge(val, thresh):
-        if val is None:
-            return "<span style='color:var(--ink3)'>—</span>"
-        # Show signed ₹; color by % of threshold (bidirectional).
-        pct = abs(val) / thresh if thresh else 0
-        if pct >= 0.9: color = "#e05252"
-        elif pct >= 0.5: color = "#d99a2b"
-        else: color = "#5cb85c"
-        return f"<span style='color:{color}'>{val:+.0f}</span>"
-    def _range_gauge(val, thresh):
-        pct = val / thresh if thresh else 0
-        if pct >= 0.9: color = "#e05252"
-        elif pct >= 0.5: color = "#d99a2b"
-        else: color = "#5cb85c"
-        return f"<span style='color:{color}'>{val:.0f}</span>"
-    gfm_pill = ("pr" if gfm_mode == "DISABLED" else
-                ("pg" if gfm_mode == "AUTO" else "pa"))
-    gfm_trig_pill = ("pr" if gfm.get("triggered") else "pg")
-    gfm_trig_label = (f"TRIGGERED {gfm['triggered_at'][11:19] if gfm.get('triggered_at') else ''}"
-                      if gfm.get("triggered") else "armed")
-    gfm_F = gfm.get("F_now")
-    gfm_F_lbl = f"F={gfm_F:,.0f}" if gfm_F is not None else "F=—"
-    gfm_gauges = (
-        f"5m: {_gauge(gfm.get('d5'), gfm['t5'])} / {gfm['t5']:.0f} &middot; "
-        f"10m: {_gauge(gfm.get('d10'), gfm['t10'])} / {gfm['t10']:.0f} &middot; "
-        f"15m: {_gauge(gfm.get('d15'), gfm['t15'])} / {gfm['t15']:.0f} &middot; "
-        f"range: {_range_gauge(gfm.get('range_hard', 0), gfm['t_hard'])} / {gfm['t_hard']:.0f} "
-        f"({gfm['hard_lookback_min']}m)"
-    )
-    # Job subtitles quote live trigger values, not .env — otherwise a retuned
-    # engine would keep advertising the default it no longer uses.
-    from app import hedge_tunables as _ht
-    fmove_tun   = _ht.all_effective(settings, "crudeoilm_fmove")
-    ngfm_tun    = _ht.all_effective(settings, "ng_fmove")
-    ng_band_tun = _ht.all_effective(settings, "ng")
-    roll_tun    = _ht.all_effective(settings, "ng_roll")
-    tick_tun    = _ht.all_effective(settings, "ng_tick")
-
-    def _onoff(on: bool) -> tuple[str, str, str, str]:
-        """(pill class, pill label, button label, button class) — same look as the other job rows."""
-        return ("pg", "RUNNING", "Stop", "br2") if on else ("pr", "STOPPED", "Start", "bg2")
-
-    roll_pill, roll_label, roll_lbl, roll_cls = _onoff(bool(int(roll_tun["enabled"])))
-    tick_pill, tick_label, tick_lbl, tick_cls = _onoff(bool(int(tick_tun["enabled"])))
-
-    def _wake_row(slug: str, label: str, unit: str) -> str:
-        t = _ht.all_effective(settings, slug)
-        pill, lab, btn, cls = _onoff(bool(int(t["enabled"])))
-        return (
-            f"<div class='mdr'><div class='mdl'>{label} Live-Price Wake&ensp;<span class='pill {pill}'>{lab}</span>"
-            f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;runs the {label} hedge immediately on a "
-            f"&#8377;{t['wake_move_inr']:g}{unit} F move or a price-trigger cross &middot; min gap {t['min_gap_sec']}s</span></div>"
-            f"<form method='post' action='/control/hedge-engine/{slug}/toggle' style='margin:0'>"
-            f"<button class='btn {cls}' type='submit'>{btn}</button></form></div>"
-        )
-
-    other_wake_rows = (_wake_row("crudeoilm_tick", "CRUDEOILM", "/bbl")
-                       + _wake_row("goldm_tick", "GOLDM", "/10g")
-                       + _wake_row("silverm_tick", "SILVERM", "/kg"))
-    _wc = float(ng_band_tun["widen_cap"])
-    widen_txt = f"max widening &times;{_wc:g}" if _wc > 0 else "no widening cap"
-    silverm_tun = _ht.all_effective(settings, "silverm")
-    pb_enabled    = state.is_partial_booking_enabled(settings.PARTIAL_BOOKING_ENABLED)
-    pb_pill       = "pg" if pb_enabled else "pm"
-    pb_label      = "ON" if pb_enabled else "OFF"
-    pb_lbl        = "Disable" if pb_enabled else "Enable"
-    pb_cls        = "ba" if pb_enabled else "bg2"
-    ew_enabled    = state.is_entry_wings_enabled(settings.STRADDLE_ENTRY_WINGS_ENABLED)
-    ew_pill       = "pg" if ew_enabled else "pm"
-    ew_label      = "ON" if ew_enabled else "OFF"
-    ew_lbl        = "Disable" if ew_enabled else "Enable"
-    ew_cls        = "ba" if ew_enabled else "bg2"
-    ema_enabled   = state.is_ema_analyzer_enabled(settings.EMA_ANALYZER_ENABLED)
-    ema_pill      = "pg" if ema_enabled else "pm"
-    ema_label     = "ON" if ema_enabled else "OFF"
-    ema_lbl       = "Disable" if ema_enabled else "Enable"
-    ema_cls       = "ba" if ema_enabled else "bg2"
     ema_active    = state.get_ema_analyzer_underlyings(settings.EMA_ANALYZER_UNDERLYINGS)
     ema_active_label = ", ".join(ema_active) if ema_active else "none selected"
     ema_chips = "".join(
@@ -5518,29 +4073,18 @@ async def control_page(
         "style='margin:0;display:inline-block'>"
         f"<input type='hidden' name='symbol' value='{_sym}'>"
         f"<button class='btn {'ba' if _sym in ema_active else 'bg2'}' type='submit' "
-        "style='padding:7px 12px;font-size:.78em;min-height:38px'>"
+        "style='padding:8px 12px;font-size:.78em;min-height:44px'>"
         f"{'✓ ' if _sym in ema_active else ''}{_sym}</button></form>"
         for _sym in settings.EMA_ANALYZER_ALLOWED_UNDERLYINGS
     )
 
-    ivs_enabled   = state.is_iv_scanner_enabled(settings.IV_SCANNER_ENABLED)
-    ivs_pill      = "pg" if ivs_enabled else "pm"
-    ivs_label     = "SCANNING" if ivs_enabled else "STOPPED"
-    ivs_lbl       = "Stop" if ivs_enabled else "Start"
-    ivs_cls       = "br2" if ivs_enabled else "bg2"
-
-    of_enabled    = state.is_orderflow_enabled(settings.ORDERFLOW_ENABLED)
-    of_pill       = "pg" if of_enabled else "pm"
-    of_label      = "RECORDING" if of_enabled else "STOPPED"
-    of_lbl        = "Stop" if of_enabled else "Start"
-    of_cls        = "br2" if of_enabled else "bg2"
     of_active     = state.get_orderflow_symbols(settings.ORDERFLOW_SYMBOLS)
     of_chips = "".join(
         "<form method='post' action='/control/orderflow/symbols' "
         "style='margin:0;display:inline-block'>"
         f"<input type='hidden' name='symbol' value='{_sym}'>"
         f"<button class='btn {'ba' if _sym in of_active else 'bg2'}' type='submit' "
-        "style='padding:7px 12px;font-size:.78em;min-height:38px'>"
+        "style='padding:8px 12px;font-size:.78em;min-height:44px'>"
         f"{'✓ ' if _sym in of_active else ''}{_sym}</button></form>"
         for _sym in settings.ORDERFLOW_ALLOWED_SYMBOLS
     )
@@ -5590,13 +4134,7 @@ async def control_page(
     rail_html, next_label = _todays_schedule(settings)
     snaps = _today_snapshots(session)
 
-    _ovr_keys = [
-        "max_lots", "max_daily_loss", "sl_pct", "rr_ratio", "daily_profit_target",
-        "sell_options_profit_pct", "entry_window_start", "entry_window_end",
-        "no_entry_on_expiry_day", "max_trades_per_day", "max_open_positions",
-        "capital_per_trade", "consecutive_losses_limit", "adx_threshold",
-    ]
-    n_ovr = sum(1 for k in _ovr_keys if overrides.get(k) is not None)
+    n_ovr = _override_count(overrides)
 
     sd_enabled = state.is_straddle_defense_enabled(settings.STRADDLE_DEFENSE_ENABLED)
 
@@ -5621,7 +4159,7 @@ async def control_page(
             log.warning("straddle-defense status unavailable: %s", exc)
     if not sd_enabled:
         sd_body = ("<div style='padding:13px 16px;font-size:.78em;color:#8E8E93'>"
-                   "Monitor stopped &mdash; start it under Background Jobs.</div>")
+                   "Monitor stopped &mdash; start it under Settings &rarr; Protection.</div>")
     elif not sd_rows:
         sd_body = ("<div style='padding:13px 16px;font-size:.78em;color:#8E8E93'>"
                    "Watching &mdash; no short straddles tracked today yet.</div>")
@@ -5662,24 +4200,15 @@ async def control_page(
                 exp = (h["expires_at"].astimezone(IST).strftime("%H:%M")
                        if h["expires_at"] is not None and h["expires_at"].tzinfo
                        else (h["expires_at"].strftime("%H:%M") if h["expires_at"] else "?"))
+                # Stated here, answered in the Inbox — one Approve button in the
+                # app, at the top of the same panel this card sits on.
                 sd_parts.append(
                     "<div class='mdr' style='background:var(--warn-soft)'>"
                     f"<div class='mdl'><span class='pill pa'>PROPOSED</span>"
                     f"<span style='font-size:.72em;color:var(--ink2)'>&ensp;BUY {h['ce_symbol']} + "
                     f"{h['pe_symbol']} qty {h['quantity']} &asymp; &#8377;{h['est_cost']:,.0f}"
                     f" &middot; {h['trigger']} &middot; expires {exp}</span></div>"
-                    "<div style='display:flex;gap:6px'>"
-                    "<form method='post' action='/control/straddle-defense/hedge/decision' style='margin:0'>"
-                    f"<input type='hidden' name='action_id' value='{h['id']}'>"
-                    f"<input type='hidden' name='token' value='{h['confirm_token']}'>"
-                    "<input type='hidden' name='decision' value='approve'>"
-                    f"<button class='btn bg2' type='submit' {_tt}>Approve</button></form>"
-                    "<form method='post' action='/control/straddle-defense/hedge/decision' style='margin:0'>"
-                    f"<input type='hidden' name='action_id' value='{h['id']}'>"
-                    f"<input type='hidden' name='token' value='{h['confirm_token']}'>"
-                    "<input type='hidden' name='decision' value='reject'>"
-                    "<button class='btn br2' type='submit'>Reject</button></form>"
-                    "</div></div>"
+                    "<a class='btn bn' href='#home'>Inbox</a></div>"
                 )
             else:
                 sd_parts.append(
@@ -5698,7 +4227,7 @@ async def control_page(
         + sd_body + "</div>"
     )
 
-    # ── volatility grid — one sparkline per tracked scrip (_VOL_GRID_JS) ─────
+    # ── volatility grid — one sparkline per tracked scrip (vol-grid.js) ──────
     # Tile skeletons are server-rendered so the panel has its final shape before
     # any fetch lands; JS only fills values. Driven off the configured commodity
     # list rather than a literal, so the grid can't drift from what's sampled.
@@ -5750,9 +4279,14 @@ async def control_page(
         "</span></div></div>"
     )
 
-    # ── Home panel — act now: hero, risk meters, positions, defense, trade ────
+    inbox_card, inbox_n = _inbox_card(session)
+
+    # ── Home panel — act now: inbox, hero, risk meters, positions, defense ────
+    # The Inbox leads because everything in it has a deadline; the hero is the
+    # first thing you *read*, but it is never the first thing you must answer.
     home_panel = (
         "<section class='panel' id='home'>"
+        + inbox_card
         # today hero — realised is server-rendered; MTM/theta filled by JS
         + "<div class='card'><div class='ct'>Today</div>"
         + f"<div class='hero-pnl {realized_cls}' id='hero-net'>{inr(realized)}</div>"
@@ -5784,14 +4318,18 @@ async def control_page(
         + f"<div class='mv {consec_vc}' id='m-consec-v'>{consec}&thinsp;/&thinsp;{eff_consec_limit}</div></div>"
         + "</div>"
 
-        # open positions — filled by _CONTROL_LIVE_JS from /commodity-agents/portfolio-greeks
-        + "<div class='card'><div class='ct'>Open Positions &mdash; Live Greeks</div>"
-        + "<div id='pos-wrap' style='overflow-x:auto'>"
-        + "<div id='pos-msg' style='padding:13px 18px;font-size:.78em;color:var(--ink3)'>"
-        + "Loading live positions&hellip;</div></div></div>"
+        # open positions — filled by book.js, grouped into structures. The same
+        # script draws the Book tab's Positions segment from the same endpoint,
+        # so the two surfaces cannot show different books.
+        + "<div class='card'><div class='ct'>Open Positions"
+        + "<a href='/book' class='ct-more'>Book &rsaquo;</a></div>"
+        + "<div class='fchips' id='pos-chips'></div>"
+        + "<div id='pos-wrap'>"
+        + "<div id='pos-msg' class='strc-e'>Loading live positions&hellip;</div>"
+        + "</div></div>"
 
         + sd_card
-        + _QUICK_TRADE_PANEL
+        + render.render("trade_log.html")
         + "</section>"
     )
 
@@ -5881,39 +4419,14 @@ async def control_page(
         + "<form method='post' action='/control/stock-mode/toggle' style='margin:0'>"
         + "<button class='btn bn' type='submit'>Toggle</button></form></div>"
         + f"<div class='mdr'><div class='mdl'>Paper / Live&ensp;<span class='pill {paper_pill}'>{paper_label}</span></div>"
-        + "<form method='post' action='/control/paper-mode/toggle' style='margin:0'>"
-        + f"<button class='btn {paper_cls}' type='submit'>{paper_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>Trailing SL&ensp;<span class='pill {trail_pill}'>{trail_label}</span></div>"
-        + "<form method='post' action='/control/trailing/toggle' style='margin:0'>"
-        + f"<button class='btn {trail_cls}' type='submit'>{trail_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>Window Straddle&ensp;<span class='pill {ws_pill}'>{ws_label}</span><span style='font-size:.70em;color:var(--ink3)'>&ensp;NIFTY&times;2 BNF&times;1 CO&times;5 NG&times;2</span></div>"
-        + "<form method='post' action='/control/window-straddle/toggle' style='margin:0'>"
-        + f"<button class='btn {ws_cls}' type='submit'>{ws_lbl}</button></form></div>"
-        + "<div style='margin-top:10px'><form method='post' action='/control/emergency-stop/toggle'>"
-        + f"<button class='btn bfull {estop_cls}' type='submit'>{estop_lbl}</button>"
-        + "</form></div></div>"
-
-        # defined-risk controls — deploy-small-then-scale features 3 & 4
-        + "<div class='card'><div class='ct'>Risk Controls</div>"
-        + f"<div class='mdr'><div class='mdl'>Partial Profit Booking&ensp;<span class='pill {pb_pill}'>{pb_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;books {settings.PARTIAL_BOOK_QTY_PCT*100:.0f}% of qty at "
-        + f"{settings.PARTIAL_BOOK_TRIGGER_PCT*100:.0f}% to target, remainder to breakeven</span></div>"
-        + "<form method='post' action='/control/partial-booking/toggle' style='margin:0'>"
-        + f"<button class='btn {pb_cls}' type='submit'>{pb_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>Defined-Risk Wings&ensp;<span class='pill {ew_pill}'>{ew_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;buys wings {settings.STRADDLE_ENTRY_WING_STEPS} strikes "
-        + f"OTM before every new short straddle{' (required)' if settings.STRADDLE_ENTRY_WINGS_REQUIRED else ''}</span></div>"
-        + "<form method='post' action='/control/entry-wings/toggle' style='margin:0'>"
-        + f"<button class='btn {ew_cls}' type='submit'>{ew_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>EMA Analyzer&ensp;<span class='pill {ema_pill}'>{ema_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;1-min EMA{settings.EMA_ANALYZER_FAST}/{settings.EMA_ANALYZER_SLOW} cross + slope → long "
-        + f"CE/PE, ₹{settings.EMA_ANALYZER_SL_INR:.0f} SL / ₹{settings.EMA_ANALYZER_TARGET_INR:.0f} target</span></div>"
-        + "<form method='post' action='/control/ema-analyzer/toggle' style='margin:0'>"
-        + f"<button class='btn {ema_cls}' type='submit'>{ema_lbl}</button></form></div>"
-        + "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 6px'>"
-        + f"<span style='font-size:.70em;color:var(--ink3);width:100%'>Scrips (tap to toggle) — trading: {ema_active_label}</span>"
-        + ema_chips
-        + "</div>"
+        # Not a plain submit: the route refuses a flip against an open book and
+        # wants the destination named back, so the button has to read the reply.
+        + f"<button class='btn {paper_cls}' type='button' id='paper-btn' "
+        + f"data-want='{'PAPER' if not paper else 'LIVE'}'>{paper_lbl}</button></div>"
+        # Trailing SL and Window Straddle used to sit here as well as in the
+        # generated switch groups below; the emergency stop used to sit here as
+        # well as behind the top-bar STOP, which is on every page. This card
+        # keeps only what is neither: mode, venue and paper/live.
         + "</div>"
 
         # kite session
@@ -5923,115 +4436,26 @@ async def control_page(
         + "<a href='/kite/login' class='btn bn' style='text-decoration:none'>Re-login</a></div>"
         + "</div>"
 
-        # background jobs
-        + "<div class='card'><div class='ct'>Background Jobs</div>"
-        # read-only: the live gate is env-only (like STRADDLE_DEFENSE_AUTO_EXECUTE)
-        + f"<div class='mdr'><div class='mdl'>Fair-price orders&ensp;<span class='pill {'pg' if settings.FAIR_EXEC_LIVE_ENABLED else 'pr'}'>"
-        + ("LIVE" if settings.FAIR_EXEC_LIVE_ENABLED else "OFF") + "</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;/payoff &rarr; What-if &rarr; Place at fair &middot; sells fair &rarr; fair &minus;{settings.FAIR_BAND_PCT:g}%, "
-        + f"buys up to +{settings.FAIR_BAND_PCT:g}% &middot; {settings.FAIR_EXEC_MAX_REPRICES} re-prices / {settings.FAIR_EXEC_REPRICE_SEC:g}s, then cancel &middot; set in .env (FAIR_EXEC_LIVE_ENABLED)</span></div>"
-        + "<a href='/payoff' class='btn bn' style='text-decoration:none'>Open</a></div>"
-        + f"<div class='mdr'><div class='mdl'>NG Delta Hedge&ensp;<span class='pill {hedge_pill}'>{hedge_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 2 min (odd) &middot; {widen_txt} &middot; incl. half-exit, BNF SL, straddle ladder</span></div>"
-        + "<form method='post' action='/control/ng-hedge/toggle' style='margin:0'>"
-        + f"<button class='btn {hedge_cls}' type='submit'>{hedge_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>NG F-move Hedge&ensp;<span class='pill {ngfm_pill}'>{ngfm_label}</span>"
-        + (" <span class='pill pa'>DOUBLE-HEDGING</span>" if (ngfm_enabled and hedge_enabled) else "")
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:55) &middot; SELL ATM opt on ±₹{ngfm_tun['trigger_inr']:.2f}/mmBtu F move &middot; min |δ| {ngfm_tun['min_delta_units']:g}"
-        + ("<br><b>both NG engines on — same book hedged twice, no shared state</b>" if (ngfm_enabled and hedge_enabled) else "")
-        + "</span></div>"
-        + "<form method='post' action='/control/ng-fmove-hedge/toggle' style='margin:0'>"
-        + f"<button class='btn {ngfm_cls}' type='submit'>{ngfm_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>NG Deep-ITM Roll&ensp;<span class='pill {roll_pill}'>{roll_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;first step of both NG hedges &middot; buys back losing shorts at |&delta;| &ge; {roll_tun['itm_delta']:g} &middot; ATM sell only to undo overshoot ({roll_tun['sell_rolls_per_day']}/day)</span></div>"
-        + "<form method='post' action='/control/hedge-engine/ng_roll/toggle' style='margin:0'>"
-        + f"<button class='btn {roll_cls}' type='submit'>{roll_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>NG Live-Price Wake&ensp;<span class='pill {tick_pill}'>{tick_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;runs the NG band hedge immediately on a &#8377;{tick_tun['wake_move_inr']:g} F move or an F-move trigger cross (F-move hedge 25 s later) &middot; min gap {tick_tun['min_gap_sec']}s</span></div>"
-        + "<form method='post' action='/control/hedge-engine/ng_tick/toggle' style='margin:0'>"
-        + f"<button class='btn {tick_cls}' type='submit'>{tick_lbl}</button></form></div>"
-        + other_wake_rows
-        + f"<div class='mdr'><div class='mdl'>CRUDEOILM Delta Hedge&ensp;<span class='pill {crude_pill}'>{crude_label}</span>"
-        + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 5 min (:02) &middot; band in barrels</span></div>"
-        + "<form method='post' action='/control/crude-hedge/toggle' style='margin:0'>"
-        + f"<button class='btn {crude_cls}' type='submit'>{crude_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>CRUDEOILM F-move Hedge&ensp;<span class='pill {fmove_pill}'>{fmove_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:25) &middot; SELL ATM opt on ±₹{fmove_tun['trigger_inr']:.0f} F move</span></div>"
-        + "<form method='post' action='/control/crudeoilm-fmove-hedge/toggle' style='margin:0'>"
-        + f"<button class='btn {fmove_cls}' type='submit'>{fmove_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>SILVERM Hedge&ensp;<span class='pill {silverm_pill}'>{silverm_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:30) &middot; BUY OTM wing on ±₹{silverm_tun['trigger_inr']:.0f}/kg F move &middot; residual ≤ {silverm_tun['max_residual_kg']:g}kg</span></div>"
-        + "<form method='post' action='/control/silverm-hedge/toggle' style='margin:0'>"
-        + f"<button class='btn {silverm_cls}' type='submit'>{silverm_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>SILVERM Expiry Ladder&ensp;<span class='pill {slad_pill}'>{slad_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:03) &middot; SELL 1 lot new-ATM PE(up)/CE(down) on ±₹{settings.SILVERM_LADDER_TRIGGER_INR:.0f}/kg &middot; skew skip {settings.SILVERM_LADDER_SKIP_IF_BOOK_DELTA_KG:g}kg &middot; active: {settings.SILVERM_LADDER_ACTIVE_DATE or 'unset (never fires)'}</span></div>"
-        + "<form method='post' action='/control/silverm-ladder/toggle' style='margin:0'>"
-        + f"<button class='btn {slad_cls}' type='submit'>{slad_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>SILVERM Fast-Move Guard&ensp;"
-        + f"<span class='pill {sfm_mode_pill}'>{sfm_mode}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;10s poll &middot; {sfm_F_lbl} &middot; {sfm_gauges} &middot; "
-        + f"fires {sfm.get('fires_today',0)}/{int(settings.SILVERM_FASTMOVE_MAX_FIRES_PER_DAY)} &middot; "
-        + f"AUTO=&delta;-neutralize (max {int(settings.SILVERM_FASTMOVE_MAX_LOTS)} lots, ≤{settings.SILVERM_FASTMOVE_RESIDUAL_KG:g}kg residual)</span></div>"
-        + "<div style='display:flex;gap:6px;flex-wrap:wrap'>"
-        + "<form method='post' action='/control/silverm-fastmove/mode' style='margin:0'>"
-        + "<button class='btn bn' type='submit'>Mode</button></form>"
-        + "<form method='post' action='/control/silverm-fastmove/reset' style='margin:0'>"
-        + f"<button class='btn {'ba' if sfm.get('fires_today',0)>0 else 'bg2'}' type='submit'>Reset</button></form>"
-        + "</div></div>"
-
-        + f"<div class='mdr'><div class='mdl'>GOLDM Delta Hedge&ensp;<span class='pill {goldm_pill}'>{goldm_label}</span>"
-        + f"&ensp;<span class='pill {goldm_t2_pill}'>T2 FUT</span>"
-        + f"<span class='pill {goldm_t3_pill}'>T3 BUY opt</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;every 1 min (:45) &middot; T1 SELL ATM opt on ±₹{settings.GOLDM_HEDGE_TRIGGER_INR:.0f}/10g F move &middot; min |δ| {settings.GOLDM_HEDGE_MIN_DELTA_UNITS:g} &middot; T2 SEP FUT, T3 BUY opt (ITM on expiry)</span></div>"
-        + "<div style='display:flex;gap:6px;flex-wrap:wrap'>"
-        + "<form method='post' action='/control/goldm-hedge/fallback-fut/toggle' style='margin:0'>"
-        + f"<button class='btn {'bg2' if goldm_t2_armed else 'ba'}' type='submit'>{goldm_t2_lbl}</button></form>"
-        + "<form method='post' action='/control/goldm-hedge/fallback-buyopt/toggle' style='margin:0'>"
-        + f"<button class='btn {'bg2' if goldm_t3_armed else 'ba'}' type='submit'>{goldm_t3_lbl}</button></form>"
-        + "<form method='post' action='/control/goldm-hedge/toggle' style='margin:0'>"
-        + f"<button class='btn {goldm_cls}' type='submit'>{goldm_lbl}</button></form>"
-        + "</div></div>"
-
-        + f"<div class='mdr'><div class='mdl'>GOLDM Fast-Move Guard&ensp;"
-        + f"<span class='pill {gfm_pill}'>{gfm_mode}</span>"
-        + f"<span class='pill {gfm_trig_pill}'>{gfm_trig_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;10s poll &middot; {gfm_F_lbl} &middot; {gfm_gauges} &middot; SHORTs-only squareoff on breach (AUTO)</span></div>"
-        + "<div style='display:flex;gap:6px;flex-wrap:wrap'>"
-        + "<form method='post' action='/control/goldm-fastmove/mode' style='margin:0'>"
-        + "<button class='btn bn' type='submit'>Mode</button></form>"
-        + "<form method='post' action='/control/goldm-fastmove/reset' style='margin:0'>"
-        + f"<button class='btn {'ba' if gfm.get('triggered') else 'bg2'}' type='submit'>Reset</button></form>"
-        + "</div></div>"
-        + f"<div class='mdr'><div class='mdl'>Straddle Defense&ensp;<span class='pill {'pg' if sd_enabled else 'pr'}'>{'RUNNING' if sd_enabled else 'STOPPED'}</span>"
-        + f"<span class='pill {'pa' if sd_mode != 'ALERT' else 'pm'}'>{sd_mode}</span>"
-        + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;1-min monitor &middot; drawdown+IV trigger &middot; wing hedging</span></div>"
-        + "<div style='display:flex;gap:6px'>"
-        + "<form method='post' action='/control/straddle-defense/mode' style='margin:0'>"
-        + "<button class='btn bn' type='submit'>Mode</button></form>"
-        + "<form method='post' action='/control/straddle-defense/toggle' style='margin:0'>"
-        + f"<button class='btn {'br2' if sd_enabled else 'bg2'}' type='submit'>{'Stop' if sd_enabled else 'Start'}</button></form></div></div>"
-        + f"<div class='mdr'><div class='mdl'>Order Flow Recorder&ensp;<span class='pill {of_pill}'>{of_label}</span>"
-        + f"<span style='font-size:.70em;color:var(--ink3)'>&ensp;rides the tick socket (no Kite quota) &middot; "
-        + f"{settings.ORDERFLOW_BAR_SECONDS}s footprint bars &middot; <a href='/orderflow' style='color:inherit'>view</a></span></div>"
-        + "<form method='post' action='/control/orderflow/toggle' style='margin:0'>"
-        + f"<button class='btn {of_cls}' type='submit'>{of_lbl}</button></form></div>"
-        + f"<div class='mdr'><div class='mdl'>F&amp;O IV Screener&ensp;<span class='pill {ivs_pill}'>{ivs_label}</span>"
-        + "<span style='font-size:.70em;color:var(--ink3)'>&ensp;read-only &middot; every 5 min &middot; "
-        + f"ranks {settings.IV_SCANNER_ALERT_MIN_IV_PCT:.0f}%+ IV by IV/HV20 &middot; "
-        + "<a href='/iv' style='color:inherit'>view</a></span></div>"
-        + "<form method='post' action='/control/iv-scanner/toggle' style='margin:0'>"
-        + f"<button class='btn {ivs_cls}' type='submit'>{ivs_lbl}</button></form></div>"
-        + "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 6px'>"
-        + f"<span style='font-size:.70em;color:var(--ink3);width:100%'>Recording (tap to toggle) — {', '.join(of_active) if of_active else 'none selected'}</span>"
+        # Every on/off control, generated from app/switches.py — programs,
+        # protection, hedging and recording, in that reading order. The chip
+        # pickers and the defense mode button ride along as row extras.
+        + _switch_rows(settings, extras={
+            "straddle_defense":
+                "<form method='post' action='/control/straddle-defense/mode' "
+                "style='margin:0'><button class='btn bn' type='submit'>Mode</button></form>",
+            **_engine_extras(settings),
+        })
+        + _fair_exec_card(settings)
+        + "<div class='card'><div class='ct'>Scrip selection</div>"
+        + "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:2px 14px 10px'>"
+        + f"<span style='font-size:.70em;color:var(--ink3);width:100%'>EMA analyzer &mdash; {ema_active_label}</span>"
+        + ema_chips
+        + "</div>"
+        + "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:2px 14px 12px'>"
+        + f"<span style='font-size:.70em;color:var(--ink3);width:100%'>Order flow &mdash; {', '.join(of_active) if of_active else 'none selected'} &middot; <a href='/orderflow' style='color:inherit'>view</a></span>"
         + of_chips
         + "</div>"
         + "</div>"
-
-        # rebalance triggers — one drawer per hedge engine, built from the
-        # registry in app/hedge_tunables.py. Sits directly under the job toggles
-        # because the two are read together: the toggle says whether a hedge
-        # runs, these say what makes it fire.
-        + _hedge_tunable_drawers(settings)
 
         # risk params — collapsible drawer; summary shows effective values
         + "<details class='cfgd card'><summary>"
@@ -6097,32 +4521,14 @@ async def control_page(
         + "</section>"
     )
 
-    # ── More panel — everything rarely used, one hop away ────────────────────
-    _more_links = [
-        ("/payoff", "Payoff", "Live payoff curves &amp; &plusmn;3% P&amp;L tables per scrip"),
-        ("/orders", "Orders", "Placed trades, fills, live P&amp;L per order"),
-        ("/gtts", "GTTs", "Live stop-loss / target OCO orders"),
-        ("/history", "History", "Closed trades, performance, scorecard"),
-        ("/orderflow", "Order Flow", "Live bid&times;ask footprint from the tick stream"),
-        ("/iv", "IV Screen", "F&amp;O implied vol ranked against realised"),
-        ("/iv-hourly", "IV by Hour", "ATM IV expanding or contracting, hour by hour, last 7 sessions"),
-        ("/dashboard", "Alerts", "Raw TradingView webhook log"),
-        ("/commodity-agents/dashboard", "Agents", "Commodity AI recommendations"),
-        ("/commodity-agents/desk", "Desk", "Commodity agents trading desk"),
-    ]
-    more_panel = (
-        "<section class='panel' id='more'>"
-        + "<div class='morelinks'>" + "".join(
-            f"<a class='mltile' href='{href}'><b>{label}</b><span>{desc}</span></a>"
-            for href, label, desc in _more_links
-        ) + "</div>"
-        + "</section>"
-    )
-
     swipe_html = (
         "<div class='swipe' id='swipe'>"
-        + home_panel + markets_panel + settings_panel + more_panel
+        + home_panel + markets_panel + settings_panel
         + "</div>"
+        # Fixed-position chrome for the whole carousel, not a card on one panel:
+        # the order box is one tap from Markets too, which is where you decide
+        # you want one.
+        + render.render("trade_sheet.html")
     )
 
     body = (
@@ -6134,14 +4540,17 @@ async def control_page(
         + f"window.__paper={'true' if paper else 'false'};"
         + f"window.__mode={json.dumps(trade_mode)};"
         + f"window.__snaps={json.dumps(snaps)};"
+        + f"window.__inbox={inbox_n};"
         + "</script>"
-        + _CONTROL_LIVE_JS
+        + assets.script("book.js")
+        + assets.script("control-live.js")
         + _tape_ui.TAPE_CLIENT_JS
         + _tape_ui.PAYOFF_ENGINE_JS
         + _tape_ui.HOME_TAPE_JS
-        + _VOL_GRID_JS
-        + _IV_ADHOC_JS
-        + _SWIPE_JS
+        + assets.script("vol-grid.js")
+        + assets.script("iv-adhoc.js")
+        + assets.script("switch.js")
+        + assets.script("swipe.js")
     )
     return Response(content=_shell("home", body, settings, live=True), media_type="text/html")
 
@@ -6378,7 +4787,7 @@ async def iv_hourly_page(
     settings: Settings = Depends(get_current_settings),
 ) -> Response:
     from app import iv_hourly
-    return Response(content=_shell("more", iv_hourly.page_body(), settings, wide=True),
+    return Response(content=_shell("book", iv_hourly.page_body(), settings, wide=True),
                     media_type="text/html")
 
 
@@ -6468,15 +4877,149 @@ async def control_summary(
     }
 
 
+@app.get("/api/switches")
+async def list_switches(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> dict:
+    """Every switch's live state — one read for the rows and the strip."""
+    from app import switches as _sw
+
+    return {
+        "groups": [{"key": k, "title": t} for k, t in _sw.GROUPS],
+        "switches": _sw.all_states(settings),
+    }
+
+
+@app.post("/api/switch/{key}")
+async def set_switch(
+    key: str,
+    on: bool = Form(...),
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> JSONResponse:
+    """Apply one switch by registry key.
+
+    Takes the desired state, not a flip, so a retry or a double-tap is safe.
+    The response carries the row's whole new appearance — label word, subtitle,
+    override dot, conflict warning — so the client patches one row instead of
+    reloading the page and losing the user's scroll position.
+    """
+    from app import switches as _sw
+
+    if _sw.get_switch(key) is None:
+        raise HTTPException(status_code=404, detail=f"unknown switch: {key}")
+    result = _sw.set_on(key, on, settings)
+    return JSONResponse(content=result)
+
+
+@app.post("/api/flatten")
+async def flatten_all(
+    confirm: str = Form(...),
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> JSONResponse:
+    """Cancel every active GTT and market-exit every open leg, shorts first.
+
+    The one control that has to work when the user is not at a screen they can
+    read. It reuses the EOD squareoff path rather than issuing its own orders,
+    so a leg closed here is recorded, PnL'd and dedup'd exactly like one closed
+    at 15:20 — a second exit path would be a second set of bugs.
+
+    Two things it deliberately does NOT do. It does not touch paper positions:
+    the squareoff query filters `Order.dry_run == False`, and simulated legs are
+    closed by the paper monitor at LTP. And it does not un-set emergency stop —
+    flattening is the panic button, so it turns entries OFF and leaves them off
+    until the user says otherwise.
+
+    `confirm` must be the literal FLATTEN. A mistyped URL, a replayed request or
+    a stray tap on a cached page cannot liquidate the book.
+    """
+    if confirm != "FLATTEN":
+        raise HTTPException(status_code=400, detail="confirm must be FLATTEN")
+
+    from app.scheduler import eod_squareoff_job
+
+    state.set_emergency_stop(True)
+    log.warning("[flatten] emergency stop engaged; flattening every exchange")
+
+    closed = 0
+    errors: list[str] = []
+    if _SessionFactory is None:
+        # The stop is already engaged and stays engaged — say so, rather than
+        # returning a bare 503 that leaves the user unsure what took effect.
+        log.error("[flatten] database not ready — nothing closed")
+        return JSONResponse(status_code=503, content={
+            "closed": 0, "errors": ["database not ready"],
+            "emergency_stop": True, "paper": _dry_run(settings),
+        })
+    for exchanges in (["MCX"], ["NFO", "NSE"]):
+        try:
+            closed += eod_squareoff_job(
+                _SessionFactory, exchanges, reason="FLATTEN_ALL", shorts_first=True,
+            )
+        except Exception as exc:
+            log.error("[flatten] %s failed: %s", exchanges, exc, exc_info=True)
+            errors.append(f"{'/'.join(exchanges)}: {exc}")
+
+    try:
+        from app.commodity_agents.notify import send_telegram
+        send_telegram(
+            settings,
+            f"\U0001f6d1 FLATTEN ALL via /control — {closed} leg(s) closed, "
+            "emergency stop ENGAGED"
+            + (f"\n⚠️ errors: {'; '.join(errors)}" if errors else ""),
+        )
+    except Exception as exc:
+        log.warning("[flatten] telegram notify failed: %s", exc)
+
+    return JSONResponse(content={
+        "closed": closed,
+        "errors": errors,
+        "emergency_stop": True,
+        "paper": _dry_run(settings),
+    })
+
+
 @app.post("/control/paper-mode/toggle")
 async def toggle_paper_mode(
     _: None = Depends(_auth_guard),
     settings: Settings = Depends(get_current_settings),
+    confirm: str = Form(""),
 ) -> Response:
+    """Flip PAPER/LIVE, but only against a flat broker book.
+
+    Existing rows keep the dry_run they were stamped with, so the flip does not
+    convert an open trade. What it does convert is everything placed *for* that
+    trade from here on: flip to PAPER with a live short straddle open and its
+    next defensive wing is simulated, leaving the real short legs naked. So the
+    flip is refused while any leg is open, and confirmed even when flat.
+    """
     current = _dry_run(settings)
+    try:
+        legs = open_legs(get_session_manager().get_kite())
+    except Exception as exc:
+        log.warning("paper-mode flip refused — positions() unreadable: %s", exc)
+        return JSONResponse(
+            {"ok": False, "reason": "broker_unreadable", "detail": str(exc)},
+            status_code=409,
+        )
+    if legs:
+        syms = ", ".join(sorted({str(p.get("tradingsymbol", "?")) for p in legs}))
+        log.warning("paper-mode flip refused — %d open leg(s): %s", len(legs), syms)
+        return JSONResponse(
+            {"ok": False, "reason": "not_flat", "open": len(legs), "symbols": syms},
+            status_code=409,
+        )
+    if confirm != ("PAPER" if not current else "LIVE"):
+        return JSONResponse(
+            {"ok": False, "reason": "unconfirmed",
+             "need": "PAPER" if not current else "LIVE"},
+            status_code=400,
+        )
     state.set_paper_mode(not current)
-    log.info("Paper mode toggled to %s", not current)
-    return Response(status_code=302, headers={"Location": "/control"})
+    log.warning("Paper mode toggled to %s", not current)
+    return JSONResponse({"ok": True, "paper": not current})
 
 
 @app.post("/control/emergency-stop/toggle")
@@ -6692,7 +5235,7 @@ async def toggle_ng_fmove_hedge(
     """Start/stop the NATURALGAS F-move-triggered SELL-options hedge.
 
     NG's second trigger. Distinct from /control/ng-hedge/toggle, which runs the
-    band engine (and gates half-exit, BNF SL and the straddle ladder). The two
+    band engine (and gates the half-exit and the straddle ladder). The two
     share no state, so running both hedges the same book twice — the Telegram
     line and the /control row both say so when that happens.
     """
@@ -7338,104 +5881,6 @@ async def vp_cancel_order(
     return Response(
         content=json.dumps({"status": "cancelled", "order_id": order_id}),
         media_type="application/json",
-    )
-
-
-# ── /orders — consolidated trade view ────────────────────────────────────────
-
-@app.get("/orders")
-async def orders_page(
-    session: Session = Depends(get_db_session),
-    _: None = Depends(_auth_guard),
-    settings: Settings = Depends(get_current_settings),
-    days: int = Query(default=1, ge=0),
-) -> Response:
-    q = (
-        session.query(Order, Position, Gtt, ClosedTrade)
-        .outerjoin(Position, Position.order_id == Order.id)
-        .outerjoin(Gtt, Gtt.order_id == Order.id)
-        .outerjoin(ClosedTrade, ClosedTrade.position_id == Position.id)
-    )
-    if days > 0:
-        q = q.filter(Order.placed_at >= datetime.now(IST) - timedelta(days=days))
-    rows = q.order_by(Order.placed_at.desc()).limit(200).all()
-
-    def pnl_cls(pnl):
-        if pnl is None:
-            return ""
-        return "ok" if pnl >= 0 else "bd"
-
-    def status_badge(order, ct):
-        if ct is not None:
-            reason = ct.exit_reason or "CLOSED"
-            pill_cls = "pg" if (ct.pnl or 0) >= 0 else "pr"
-            return f"<span class='pill {pill_cls}'>{reason}</span>"
-        s = order.status
-        if s == "DRY_RUN":
-            return "<span class='pill pa'>PAPER</span>"
-        if s in ("PENDING", "COMPLETE"):
-            return "<span class='pill pb'>OPEN</span>"
-        return f"<span class='pill pm'>{s}</span>"
-
-    # summary stats
-    total_pnl  = sum((ct.pnl or 0) for _, _, _, ct in rows if ct is not None)
-    open_count = sum(1 for _, pos, _, ct in rows if pos is not None and ct is None)
-    closed_count = sum(1 for _, _, _, ct in rows if ct is not None)
-    pnl_vc = "ok" if total_pnl >= 0 else "bd"
-
-    day_opts = [(1, "Today"), (3, "3 Days"), (7, "7 Days"), (0, "All")]
-    filters = "<div style='display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px'>" + "".join(
-        f"<a href='/orders?days={d}' class='btn {'bp' if d == days else 'bm'}' "
-        f"style='text-decoration:none'>{lbl}</a>"
-        for d, lbl in day_opts
-    ) + "</div>"
-
-    summary = (
-        f"<div class='card' style='display:flex;gap:16px;align-items:center;padding:11px 18px;margin-bottom:14px'>"
-        f"<span style='font-size:.78em;color:#8492a6'>Period P&amp;L</span>"
-        f"<span class='mv {pnl_vc}' style='font-size:.95em'>&#x20B9;{total_pnl:+.2f}</span>"
-        f"<span style='font-size:.78em;color:#8492a6;margin-left:auto'>"
-        f"Open: <b>{open_count}</b>&ensp;Closed: <b>{closed_count}</b></span>"
-        f"</div>"
-    )
-
-    rows_html = ""
-    for order, pos, gtt, ct in rows:
-        entry_px = f"₹{pos.entry_premium:.2f}" if pos else "—"
-        sl       = f"₹{gtt.sl_trigger:.2f}" if gtt else "—"
-        tgt      = f"₹{gtt.target_trigger:.2f}" if gtt else "—"
-        pnl_val  = ct.pnl if ct else None
-        pnl_str  = f"₹{pnl_val:+.2f}" if pnl_val is not None else "—"
-        lots     = (pos.quantity // pos.lot_size) if (pos and pos.lot_size) else (order.quantity or "—")
-        t        = order.placed_at.strftime("%m/%d %H:%M") if order.placed_at else "—"
-        rows_html += (
-            f"<tr>"
-            f"<td>{t}</td>"
-            f"<td style='font-weight:600'>{order.tradingsymbol}</td>"
-            f"<td>{order.transaction_type}</td>"
-            f"<td class='tr'>{lots}</td>"
-            f"<td class='tr'>{entry_px}</td>"
-            f"<td class='tr bd'>{sl}</td>"
-            f"<td class='tr ok'>{tgt}</td>"
-            f"<td class='tr {pnl_cls(pnl_val)}'>{pnl_str}</td>"
-            f"<td>{status_badge(order, ct)}</td>"
-            f"</tr>"
-        )
-
-    return Response(
-        content=_shell("more",
-            _book_seg("orders")
-            + filters + summary
-            + "<div class='card'><div class='ct'>Orders</div>"
-            "<table><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th class='tr'>Lots</th>"
-            "<th class='tr'>Entry</th><th class='tr'>SL</th><th class='tr'>Target</th>"
-            "<th class='tr'>P&amp;L</th><th>Status</th></tr></thead>"
-            "<tbody>" + rows_html + "</tbody></table></div>",
-            settings,
-            wide=True,
-            refresh=True,
-        ),
-        media_type="text/html",
     )
 
 

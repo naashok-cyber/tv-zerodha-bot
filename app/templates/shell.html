@@ -1,0 +1,57 @@
+{#
+  The chrome every dashboard page is served inside: topbar, panic sheet, bottom
+  tab bar, and the wrapper the route's own cards drop into.
+
+  `content`, `stop_banner` and `strip` arrive as markup the application built
+  and are marked safe by the caller; everything else here is escaped.
+#}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>ZeroBot</title>
+{% if refresh %}
+<meta http-equiv="refresh" content="120">
+{% endif %}
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#F5F5F7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0A0A0C" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="ZeroBot">
+<link rel="apple-touch-icon" href="/icon-192.png">
+{{ stylesheet('app.css') }}
+<script>if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js')</script>
+</head>
+<body>
+<header class="topbar"><div class="tb-in">
+<span class="wordmark"><i></i>ZeroBot</span>
+{# Reachable from every page, one thumb-length from the top edge. The panic
+   control is useless if it lives three taps deep on one tab. #}
+<span class="tb-lut"{% if stamp %} id="lut"{% endif %}></span>
+<button class="tb-stop" id="safety-open" type="button">STOP</button>
+<a class="tb-out" href="/auth/logout">Sign out</a>
+</div></header>
+{% include "safety_sheet.html" %}
+{# The tab bar renders before .wrap (it is fixed-position, so this costs it
+   nothing visually) so its <a data-tab> elements already exist in the DOM by
+   the time swipe.js, loaded inside `content`, runs and queries for them —
+   scripts execute as the parser reaches them, and a script cannot see elements
+   that appear later in the HTML. #}
+<nav class="tabbar" aria-label="Primary"><div class="tabbar-in">
+{% for key, href, label, icon in tabs %}
+<a href="{{ href }}" class="tb-item{% if key == active %} on{% endif %}" data-tab="{{ key }}"><svg viewBox="0 0 24 24">{{ icon }}</svg><span>{{ label }}</span></a>
+{% endfor %}
+</div></nav>
+<div class="{{ wrap_cls }}">{{ stop_banner }}{{ strip }}{{ content }}</div>
+{{ script('safety.js') }}
+{# The pending-decision badge belongs on every page: a proposal that
+   expires in ninety seconds is worth nothing if the only way to learn
+   about it is to navigate to the tab that counts them. #}
+{{ script('inbox.js') }}
+{% if stamp %}
+<script>window.addEventListener('load',function(){var e=document.getElementById('lut');if(e)e.textContent='Updated '+new Date().toLocaleTimeString();})</script>
+{% endif %}
+</body>
+</html>

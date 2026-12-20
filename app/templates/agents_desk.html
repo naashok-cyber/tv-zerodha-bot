@@ -1,0 +1,18 @@
+{# Portfolio Greeks, trade journal and LLM scorecard, inside the ZeroBot shell. #}
+{{ stylesheet('agents-desk.css') }}
+<div class="ag-desk">
+<h1>Desk
+  <span><button onclick="location.href='/commodity-agents/dashboard'">Dashboard</button>
+  <button onclick="location.href='/commodity-agents/analyze'">Analyze</button>
+  <button onclick="loadAll()" title="Refresh">&#8635;</button></span></h1>
+<div class="dim" id="upd" style="margin:-8px 0 10px"></div>
+
+<div class="card"><h2>Open positions &mdash; live Greeks</h2><div id="greeks" class="dim">loading&hellip;</div></div>
+<div class="card"><h2 style="display:flex;justify-content:space-between;align-items:center">
+Trade journal &amp; expectancy
+<button style="font-size:12px;padding:4px 10px" onclick="exportJournal()">Export CSV</button></h2>
+<div id="journal" class="dim">loading&hellip;</div></div>
+<div class="card"><h2>LLM scorecard</h2><div id="calib" class="dim">loading&hellip;</div></div>
+<div id="toast" class="hidden"></div>
+</div>
+{{ script('agents-desk.js') }}

@@ -19,6 +19,9 @@ details.txt
 .upstox_token
 .upstox_instruments_cache.json
 
+# vol desk local mirror of the VM's IV samples
+tools/vol_desk/.cache/
+
 # terraform local state
 terraform/.terraform/
 terraform/*.tfstate

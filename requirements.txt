@@ -14,6 +14,9 @@ click==8.3.3
 httptools==0.7.1
 watchfiles==1.1.1
 websockets==16.0
+# Server-side templates for the dashboard pages (app/render.py)
+jinja2==3.1.6
+markupsafe==3.0.3
 # Idempotency cache
 cachetools==7.0.6
 # Pydantic (settings + request validation)

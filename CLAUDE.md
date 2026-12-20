@@ -13,7 +13,7 @@ Production algo-trading bot: TradingView webhooks + voice commands → Zerodha K
 | `ema_analyzer.py` | `docs/claude/ema-analyzer.md` |
 | `orderflow.py`, `/orderflow`, tick-stream footprint (quote-rule classification, diagonal imbalances, why it costs no REST quota) | `docs/claude/orderflow.md` |
 | `paper_trading.py` / anything touching `dry_run` scoping | `docs/claude/paper-trading.md` |
-| `/control` UI, `_shell`, `_SWIPE_JS`, CSS, live futures tape, `/payoff` (`live_tape.py`, `payoff.py`, `tape_ui.py`) | `docs/claude/trade-desk.md` |
+| `/control` UI, `/book`, `structures.py`, `inbox.py`, `_shell`, templates, static CSS/JS, live futures tape, `/payoff` (`live_tape.py`, `payoff.py`, `tape_ui.py`) | `docs/claude/trade-desk.md` |
 | Routes, scheduled jobs, ORM models, config params, state overrides, security, auto-login, deployment | `docs/claude/reference.md` |
 
 ## Directory Map
@@ -52,6 +52,7 @@ app/
   vega_guard.py      — NG IV-episode guard: buys back shorts as IV rises; δ rebalance BUY-only while open
   itm_roll.py        — Optional rung 0 (off by default; NG + SILVERM): buy back deep-ITM losing shorts, δ-sized ATM sell only to undo overshoot
   tick_trigger.py    — Optional live-price wake per MCX book (off by default): fut ticks → run that book's hedge jobs now (2nd engine +25 s)
+  switches.py        — Registry of every on/off control (drives /control rows, strip, /api/switch)
   orderflow.py       — Tick-stream bid×ask footprint recorder (read-only; /orderflow)
   iv_scanner.py      — F&O ATM-IV screener ranked by IV/HV20 (read-only; /iv)
   live_tape.py       — Tick cache for the 6 scrips' futures (SSE to /control Home) + Telegram price alerts
@@ -64,8 +65,15 @@ app/
   webauthn_routes.py — Dashboard login (password → session cookie)
   routes/voice.py, routes/admin_voice.py — voice endpoints
   voice/             — nlu, executor, pending store, config, audit, straddle validation
+  structures.py      — Pure grouping layer: open legs → straddles/strangles (no I/O)
+  inbox.py           — One PendingDecision queue over voice/defense/agent confirmations
+  render.py          — Jinja2 environment for templates/ (autoescaped; render.safe for built markup)
+  assets.py          — content-hashed /static URLs + the immutable-cache mount
+  templates/         — shell, safety sheet, quick trade, the three agent pages
+  static/            — app.css + every page script (swipe, switch, vol-grid, control-live, agents-*)
 data/               — bot.db, access_token.enc, state_overrides.json, voice_config.json
 tests/              — pytest suite; run `pytest tests/`
+tools/vol_desk/     — local big-screen IV dashboard (`python tools/vol_desk/server.py`); mirrors VM IV samples over gcloud ssh, read-only
 docs/claude/        — deep-dive docs (see table above)
 terraform/          — GCP infrastructure
 ```
@@ -99,12 +107,14 @@ POST /webhook → AlertPayload validation → IP + HMAC check → idempotency de
 8. **Entry wings** record `HedgeAction(trigger="entry")` — that value excludes them from straddle_defense's proposals and timed unwinds.
 9. **`AlertPayload.symbol` caps at 20 chars** — long option tradingsymbols (BANKNIFTY monthly) fail validation when routed as EXIT symbols.
 10. **`STRADDLE_DEFENSE_AUTO_EXECUTE` is env-only** — the AUTO mode gate must never become a UI toggle.
-11. **/control UI**: tab bar markup renders **before** `.wrap` content in `_shell()` (inline JS can't see later DOM); `_status_strip` renders on every page.
+11. **/control UI**: tab bar markup renders **before** `.wrap` content in `_shell()` (inline JS can't see later DOM); `_status_strip` renders on every page. The safety sheet sits above the tab bar (z-index 120/121 vs 100).
 12. **Runtime overrides** live in `data/state_overrides.json` via `app/state.py` getters — check there first when behavior contradicts `.env`. Orange dot on /control = override active.
 13. **Hedge thresholds resolve per tick** via `app/hedge_tunables.py` (`/control` override → `.env` → clamped on read). Resolve once per tick with `all_effective()` and thread it through — never at scheduler-registration time, never twice in one decision.
 14. **NG and CRUDEOILM each have two hedge engines** (band + F-move) with **separate state files, cooldowns and daily counters**. Enabling both on one underlying hedges the same book twice — allowed on purpose, flagged with a `DOUBLE-HEDGING` pill on /control and in the toggle's Telegram. NG's F-move floor `NG_FMOVE_HEDGE_MIN_DELTA_UNITS=625` is one ATM lot; below it a single 1250-mmBtu lot overshoots and flips δ's sign.
-16. **Orders outside the entry→GTT flow must carry a watcher-ignored Kite tag** (`watcher.IGNORED_TAGS`, e.g. `fairexec`). The watcher books every untagged, unwatched COMPLETE order as a GTT exit of any open bot Position on that symbol — ClosedTrade + straddle paired-leg squareoff. `FAIR_EXEC_LIVE_ENABLED` is env-only, like rule 10.
 15. **F for δ comes from the future the options settle into**, never the nearest one — MCX options expire days before their contract, and the inter-month basis (439 pts / 4.5% on crude) makes a flat book read tens of units short. Use `expiry_resolver.resolve_underlying_future` / `resolve_future_for_legs`. Anything storing an F anchor or price window must also store `fut_symbol` and re-anchor when it rolls. In a **mixed-month book** never take `opts[0]`'s month: price each leg on its own month and hedge only into the front month (`silverm_delta_hedge.book_delta`).
+16. **Orders outside the entry→GTT flow must carry a watcher-ignored Kite tag** (`watcher.IGNORED_TAGS`, e.g. `fairexec`). The watcher books every untagged, unwatched COMPLETE order as a GTT exit of any open bot Position on that symbol — ClosedTrade + straddle paired-leg squareoff. `FAIR_EXEC_LIVE_ENABLED` is env-only, like rule 10.
+17. **Every on/off control comes from `app/switches.py`** — the row, the annunciator pill, the Telegram text and `POST /api/switch/{key}` are all generated from one `Switch` entry. Adding a feature toggle means adding a registry entry, never a hand-written block plus a route; anything that asks "is X on?" reads the registry or a `state` getter, never `settings.X_ENABLED` directly, or the UI and the engine drift apart. `STRADDLE_DEFENSE_AUTO_EXECUTE` stays out of the registry (see rule 10). A new override key must be added to **both** `_save_overrides` and `load_overrides_from_disk` in `app/state.py` — the NG F-move toggle was read but never written, so it reset on every deploy; `tests/test_switches.py` now compares the two key sets.
+18. **PAPER/LIVE cannot be flipped against an open book** — `POST /control/paper-mode/toggle` 409s while `kite.positions()` reports any non-zero leg, and refuses just as hard when that call fails. Existing rows keep the `dry_run` they were stamped with; what the flip changes is every hedge, wing and exit placed for them from that moment.
 
 ## Debugging quick map
 
@@ -122,3 +132,13 @@ POST /webhook → AlertPayload validation → IP + HMAC check → idempotency de
 ## Deploy
 
 Docker compose on GCP VM behind Caddy. Code changes need `docker compose build bot && docker compose up -d` — a restart alone runs the old image. `./data` volume persists DB + token + overrides.
+
+## graphify
+
+This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
+
+Rules:
+- For codebase questions, first run `graphify query "<question>"` when graphify-out/graph.json exists. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
+- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
+- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
+- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).

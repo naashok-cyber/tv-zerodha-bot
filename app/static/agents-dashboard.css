@@ -1,0 +1,41 @@
+/* Commodity Agents — the recommendations list at /commodity-agents/dashboard.
+ *
+ * Every rule is scoped to `.ag-dash` because these three pages were written as
+ * standalone documents with their own vocabulary: all three define `.row`,
+ * `.badge` and bare `button` differently, and two of them define `.chip`. Left
+ * unscoped they would overwrite each other and the dashboard's own `.card` and
+ * `.sheet`. The scope also contains the `--bg` redefinition, which would
+ * otherwise change what every app.css rule on the page paints.
+ */
+.ag-dash{--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--dim:#8b949e;
+--green:#3fb950;--red:#f85149;--amber:#d29922;--blue:#58a6ff}
+.ag-dash *{box-sizing:border-box;margin:0}
+.ag-dash{background:var(--bg);color:var(--fg);font:15px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;
+padding:12px 0;max-width:760px;margin:0 auto}
+.ag-dash h1{font-size:19px;margin:6px 0 14px;display:flex;justify-content:space-between;align-items:center}
+.ag-dash .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px}
+.ag-dash .row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.ag-dash .badge{padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600}
+.ag-dash .b-sell{background:#3d1418;color:var(--red)}.ag-dash .b-buy{background:#12261e;color:var(--green)}
+.ag-dash .b-none{background:#21262d;color:var(--dim)}.ag-dash .b-veto{background:#3a2c12;color:var(--amber)}
+.ag-dash .dim{color:var(--dim);font-size:12.5px}
+.ag-dash button,.ag-dash a.approve{background:#21262d;color:var(--fg);border:1px solid var(--border);border-radius:8px;
+padding:8px 14px;font-size:14px;cursor:pointer}
+.ag-dash button:active{opacity:.7}
+.ag-dash .approve{background:#1a7f37;border-color:#1a7f37;color:#fff;display:inline-block;text-decoration:none}
+.ag-dash input{background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--fg);
+padding:9px;width:100%;font-size:14px}
+.ag-dash pre{white-space:pre-wrap;word-break:break-word;background:var(--bg);border:1px solid var(--border);
+border-radius:8px;padding:10px;font-size:12px;max-height:50vh;overflow:auto}
+.ag-dash .overlay{position:fixed;inset:0;background:rgba(0,0,0,.7);display:flex;align-items:flex-end;z-index:110}
+.ag-dash .sheet{background:var(--card);border-radius:16px 16px 0 0;padding:16px 16px calc(66px + env(safe-area-inset-bottom));width:100%;max-width:760px;
+margin:0 auto;max-height:85vh;overflow:auto}
+.ag-dash .hidden{display:none}
+/* The page used to own the viewport. Inside the shell a fixed 50px tab bar
+   sits at the bottom edge (z-index 100), so the toast clears it and the
+   drawer stacks above it — but below the safety sheet's 121, which must
+   stay reachable over anything a page puts on screen. */
+.ag-dash #toast{position:fixed;bottom:calc(64px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:#21262d;
+border:1px solid var(--border);padding:9px 16px;border-radius:10px;font-size:13.5px;z-index:20}
+.ag-dash .paper{background:#1c2536;color:var(--blue);text-align:center;border-radius:8px;
+padding:5px;font-size:12px;margin-bottom:12px}

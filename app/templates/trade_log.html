@@ -1,0 +1,16 @@
+{# The record of what the sheet did stays on the panel: a log you have to open
+   a sheet to read is a log nobody reads. #}
+<div class="card" id="qt-log-card" hidden>
+<div class="ct">Quick Trade Log &#x2014; This Session</div>
+<div style="overflow-x:auto">
+<table><thead><tr><th>Time</th><th>Transcript</th><th>Summary</th><th>Conf.</th><th>Action</th><th>Result</th></tr></thead>
+<tbody id="qt-log-tbody"></tbody></table>
+</div>
+</div>
+<div class="card" id="qt-pending-card" hidden>
+<div class="ct">Open Limit Orders</div>
+<div style="overflow-x:auto">
+<table><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Limit &#x20B9;</th><th>Action</th></tr></thead>
+<tbody id="qt-pending-tbody"></tbody></table>
+</div>
+</div>

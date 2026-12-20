@@ -6,13 +6,16 @@ is genuinely NG-specific:
   * `build_spec()` — cadence, contract units and band bounds in mmBtu, with
     every knob resolved through `app.hedge_tunables` so a /control edit applies
     from the next rebalance without a rebuild.
-  * the three one-shot helpers that ride the same tick — half-exit, the
-    BANKNIFTY stop-loss and the straddle ladder.
+  * the one-shot helpers that ride the same tick — half-exit and the straddle
+    ladder, both NG-gated, plus the BANKNIFTY stop-loss.
 
-The BANKNIFTY stop-loss is historically gated on the NG toggle and scans the
-same `positions()` payload, so it stays here rather than moving to
-`app/bnf_delta_hedge.py` — moving it would silently change both its gate and its
-cadence.
+The BANKNIFTY stop-loss lives here because it reads the same `positions()`
+payload the NG tick already fetched, and moving it to its own cron would cost a
+second `kite.positions()` call every minute for a control that fires once. It no
+longer *answers* to the NG toggle, though: it is a stop-loss on a different
+book, and turning the gas hedge off should not disarm it. `run_one_shots()` is
+NG-gated; `maybe_bnf_stop_loss()` is called separately by the dispatcher, which
+owns the `bnf_stop_loss` switch and resolves it once per tick.
 
 Cadence: interval 2, phase 1 -> :01 :03 :05 ... :59 (odd minutes avoid :00, the
 most contended slot).
@@ -78,7 +81,7 @@ def build_spec(settings: Any) -> HedgeSpec:
 
 
 def run_one_shots(settings: Any, session: Any, kite: Any, positions: list) -> bool:
-    """Half-exit, BNF stop-loss and straddle ladder, in that order.
+    """The NG-gated one-shots: half-exit, then the straddle ladder.
 
     Returns True when the half-exit fired, which ends the whole tick — it has
     just restructured the book, so any band computed from the pre-exit positions
@@ -86,9 +89,25 @@ def run_one_shots(settings: Any, session: Any, kite: Any, positions: list) -> bo
     """
     if _maybe_half_exit(settings, session, kite, positions):
         return True
-    _maybe_bnf_stop_loss(settings, session, kite, positions)
     _maybe_straddle_ladder(settings, session, kite, positions)
     return False
+
+
+def maybe_bnf_stop_loss(settings: Any, session: Any, kite: Any, positions: list) -> bool:
+    """The BANKNIFTY stop-loss, on its own gate.
+
+    Separate from `run_one_shots` because it must survive the NG hedge being
+    switched off, and because a half-exit ending the NG tick must not skip it —
+    the half-exit only touches gas legs, so the BANKNIFTY rows in `positions`
+    are exactly as fresh as they were.
+
+    Assumes the caller already checked the switch. There is deliberately no
+    second `settings.BNF_STOP_LOSS_ENABLED` read below it: that one would still
+    be answering to `.env` after the row on /control had been switched on, and
+    a stop-loss that reports armed while quietly no-opping is worse than one
+    that is plainly off.
+    """
+    return _maybe_bnf_stop_loss(settings, session, kite, positions)
 
 
 def _maybe_half_exit(settings: Any, session: Any, kite: Any, positions: list) -> bool:
@@ -205,17 +224,19 @@ def _maybe_half_exit(settings: Any, session: Any, kite: Any, positions: list) ->
 
 def _maybe_bnf_stop_loss(settings: Any, session: Any, kite: Any, positions: list) -> bool:
     """One-shot BANKNIFTY stop-loss: when today's m2m on all BNF legs (open +
-    closed) reaches BNF_STOP_LOSS_TRIGGER (negative), BUY back ALL open BNF
-    shorts at LIMIT @ ask → escalate to MARKET. Writes a flag so it doesn't
-    repeat. Delete the flag to re-arm.
+    closed) is **<= BNF_STOP_LOSS_TRIGGER**, BUY back ALL open BNF shorts at
+    LIMIT @ ask → escalate to MARKET. Writes a flag so it doesn't repeat. Delete
+    the flag to re-arm.
+
+    The trigger is an m2m *level*, not a loss size, and the comparison is `<=`:
+    a positive value therefore fires on any day the book is not already ahead of
+    it, which is a book-closing action on a small win rather than a stop-loss.
+    Set it negative for the loss-limiting behaviour the name implies.
 
     Each tick logs total m2m + unrealised so the user can see drift even when
     the trigger hasn't fired.
     """
     from app.storage import Instrument
-
-    if not getattr(settings, "BNF_STOP_LOSS_ENABLED", False):
-        return False
 
     flag_path = settings.BNF_STOP_LOSS_FLAG_PATH
     if os.path.exists(flag_path):

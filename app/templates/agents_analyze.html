@@ -1,0 +1,24 @@
+{# Manual analysis runner, inside the ZeroBot shell. #}
+{{ stylesheet('agents-analyze.css') }}
+<div class="ag-analyze">
+<h1>Analyze a ticker
+  <span><button onclick="location.href='/commodity-agents/dashboard'">Dashboard</button>
+  <button onclick="location.href='/commodity-agents/desk'">Desk</button></span></h1>
+
+<div class="card">
+  <div class="row" id="chips"></div>
+  <div style="margin-top:10px"><input id="ticker" placeholder="or type: NIFTY, BANKNIFTY, GOLDM, SILVERM, CRUDEOILM, NATURALGAS (aliases: NG, BN, CRUDE, GOLD, SILVER)"
+    onkeydown="if(event.key==='Enter')analyze()"></div>
+  <button class="go" id="goBtn" onclick="analyze()">Analyze</button>
+  <div class="dim" id="backend" style="margin-top:8px"></div>
+</div>
+
+<div class="card hidden" id="progress">
+  <b id="progTitle">Running agents&hellip;</b>
+  <div id="stages" style="margin-top:8px"></div>
+</div>
+
+<div id="result"></div>
+<div id="toast" class="hidden"></div>
+</div>
+{{ script('agents-analyze.js') }}

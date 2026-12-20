@@ -1,6 +1,6 @@
 # Delta Hedge — multi-underlying dispatcher (`app/delta_hedge.py`)
 
-`run_delta_hedge_job` wakes **every minute** and is a dispatcher only: shared guards → **one** `kite.positions()` → one-shot helpers (half-exit / BNF SL / ladder, gated on the NG toggle) → `process_underlying` for each *due* spec. Never split into one cron per underlying: APScheduler's `max_instances` only excludes a job from itself, so two jobs would race for the 1 req/sec quote bucket and the same margin pool.
+`run_delta_hedge_job` wakes **every minute** and is a dispatcher only: shared guards → **one** `kite.positions()` → the BANKNIFTY stop-loss (own `bnf_stop_loss` switch, odd minutes) → NG's one-shots (half-exit / ladder, gated on the NG toggle) → `process_underlying` for each *due* spec. Never split into one cron per underlying: APScheduler's `max_instances` only excludes a job from itself, so two jobs would race for the 1 req/sec quote bucket and the same margin pool.
 
 ## Module layout (split Aug 2026)
 
@@ -8,12 +8,14 @@
 |---|---|
 | `app/delta_hedge.py` | the dispatcher, `_build_specs`, and back-compat re-exports |
 | `app/hedge_core.py` | the whole band engine — `process_underlying`, `_compute_band`, `_notional_band_base`, `_limit_then_market`, `HedgeSpec`, state helpers |
-| `app/ng_delta_hedge.py` | NG's `build_spec()` + the three NG-gated one-shots (half-exit, BNF stop-loss, straddle ladder) |
+| `app/ng_delta_hedge.py` | NG's `build_spec()`, the two NG-gated one-shots (half-exit, straddle ladder), and `maybe_bnf_stop_loss()` — which lives here for the shared `positions()` payload but answers to its own switch |
 | `app/crudeoilm_delta_hedge.py` | CRUDEOILM's `build_spec()` |
 
 The *code* is per scrip so thresholds, toggles and state move independently; the *tick* stays shared for the quote-bucket and margin reasons above. `app.delta_hedge` still re-exports `_limit_then_market`, `_compute_band`, `_matches_underlying` and friends — the GOLDM / SILVERM / CRUDEOILM-F-move hedgers and the test suite import them from there.
 
-The BANKNIFTY stop-loss lives in `ng_delta_hedge.py`, not `bnf_delta_hedge.py`: it has always been gated on the NG toggle and ridden the NG tick, and moving it would silently change both.
+The BANKNIFTY stop-loss lives in `ng_delta_hedge.py`, not `bnf_delta_hedge.py`, because it reads the `positions()` payload the NG tick already fetched — its own cron would cost a second broker call every minute for a control that fires once. It no longer *answers* to the NG toggle, though (Sep 2026): it is a stop-loss on a different book, and switching the gas hedge off used to disarm it silently. The dispatcher resolves `state.is_bnf_stop_loss_enabled()` once per tick, runs `maybe_bnf_stop_loss()` **first** (a firing half-exit returns early, and nothing on this tick gets to skip a stop-loss), and stays awake for it on odd minutes even when every band spec is disabled. There is deliberately no second `settings.BNF_STOP_LOSS_ENABLED` read inside the function: that one would still answer to `.env` after the `/control` row had been switched on. `tests/test_delta_hedge_dispatch.py` pins the gating.
+
+`BNF_STOP_LOSS_TRIGGER` is a **₹ m2m level, not a loss size** — the function fires when today's total BANKNIFTY m2m is `<=` it, so a positive value closes the book on a small win.
 
 Log prefixes: dispatcher-level lines (guards, cadence, `positions()` failures) are now `[hedge_dispatch]` — they used to be `[ng_hedge]` back when NG was the only book. Per-spec lines are unchanged (`[naturalgas_hedge]`, `[crudeoilm_hedge]` from `spec.prefix`), as are `[ng_halfexit]`, `[ng_ladder]` and `[bnf_sl]`.
 
@@ -94,7 +96,7 @@ Retuning a trigger used to mean editing `.env`, rebuilding the image and restart
 state override (data/state_overrides.json)  →  Settings attr (.env)  →  clamped to the registry's [lo, hi]
 ```
 
-`ENGINES` in `app/hedge_tunables.py` is the single source: the `/control` cards, the POST route and the reset action are all generated from it. Adding an underlying is one `Engine` entry, not new UI code.
+`ENGINES` in `app/hedge_tunables.py` is the single source: the `/control` drawers, the POST route and the reset action are all generated from it. Adding an underlying is one `Engine` entry, not new UI code — plus the `tunables_slug` on that underlying's `Switch`, which is what hangs the drawer under its own row instead of in a list of its own.
 
 | slug | engine | first two knobs |
 |---|---|---|

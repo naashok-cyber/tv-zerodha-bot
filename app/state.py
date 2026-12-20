@@ -57,6 +57,9 @@ _ADX_THRESHOLD_OVERRIDE: Optional[float] = None
 _ORDERFLOW_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env ORDERFLOW_ENABLED
 _ORDERFLOW_SYMBOLS_OVERRIDE: Optional[list] = None  # None = use .env ORDERFLOW_SYMBOLS
 _IV_SCANNER_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env IV_SCANNER_ENABLED
+_BNF_HEDGE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env BNF_HEDGE_ENABLED
+_BNF_STOP_LOSS_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env BNF_STOP_LOSS_ENABLED
+_SCHEDULED_STRADDLE_ENABLED_OVERRIDE: Optional[bool] = None  # None = use .env SCHEDULED_STRADDLE_ENABLED
 
 # Per-engine rebalance thresholds, keyed "<engine_slug>.<tunable_key>" — e.g.
 # "goldm.trigger_inr". A flat dict rather than a global per knob: six engines x
@@ -96,6 +99,8 @@ def _save_overrides() -> None:
         "goldm_hedge_fallback_buyopt": _GOLDM_HEDGE_FALLBACK_BUYOPT_OVERRIDE,
         "goldm_fastmove_enabled": _GOLDM_FASTMOVE_ENABLED_OVERRIDE,
         "goldm_fastmove_mode": _GOLDM_FASTMOVE_MODE_OVERRIDE,
+        "silverm_fastmove_enabled": _SILVERM_FASTMOVE_ENABLED_OVERRIDE,
+        "silverm_fastmove_mode": _SILVERM_FASTMOVE_MODE_OVERRIDE,
         "straddle_defense_enabled": _STRADDLE_DEFENSE_ENABLED_OVERRIDE,
         "straddle_defense_mode": _STRADDLE_DEFENSE_MODE_OVERRIDE,
         "partial_booking_enabled": _PARTIAL_BOOKING_ENABLED_OVERRIDE,
@@ -110,15 +115,32 @@ def _save_overrides() -> None:
         "orderflow_enabled": _ORDERFLOW_ENABLED_OVERRIDE,
         "orderflow_symbols": _ORDERFLOW_SYMBOLS_OVERRIDE,
         "iv_scanner_enabled": _IV_SCANNER_ENABLED_OVERRIDE,
+        "bnf_hedge_enabled": _BNF_HEDGE_ENABLED_OVERRIDE,
+        "bnf_stop_loss_enabled": _BNF_STOP_LOSS_ENABLED_OVERRIDE,
+        "scheduled_straddle_enabled": _SCHEDULED_STRADDLE_ENABLED_OVERRIDE,
         "hedge_tunables": dict(_HEDGE_TUNABLE_OVERRIDES),
         # SESSION_INVALID and _EMERGENCY_STOP intentionally omitted — always reset on restart
     }
+    # Write a sibling temp file and rename over the target. Writing in place
+    # left a window where a reader — or a container killed mid-write — saw
+    # truncated JSON, and a file that fails to parse silently reverts EVERY
+    # override to its .env default on the next start. os.replace is atomic on
+    # both POSIX and Windows, and the temp file shares the directory so the
+    # rename never crosses a filesystem.
+    tmp_path = f"{_OVERRIDES_PATH}.tmp"
     try:
         os.makedirs(os.path.dirname(_OVERRIDES_PATH) or ".", exist_ok=True)
-        with open(_OVERRIDES_PATH, "w", encoding="utf-8") as fh:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, _OVERRIDES_PATH)
     except Exception as exc:
         log.warning("state: failed to save overrides to %s: %s", _OVERRIDES_PATH, exc)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 
 
 def load_overrides_from_disk() -> None:
@@ -142,6 +164,8 @@ def load_overrides_from_disk() -> None:
     global _EMA_ANALYZER_ENABLED_OVERRIDE, _EMA_ANALYZER_UNDERLYINGS_OVERRIDE
     global _ORDERFLOW_ENABLED_OVERRIDE, _ORDERFLOW_SYMBOLS_OVERRIDE
     global _IV_SCANNER_ENABLED_OVERRIDE
+    global _BNF_HEDGE_ENABLED_OVERRIDE, _BNF_STOP_LOSS_ENABLED_OVERRIDE
+    global _SCHEDULED_STRADDLE_ENABLED_OVERRIDE
     global _HEDGE_TUNABLE_OVERRIDES
 
     if not os.path.exists(_OVERRIDES_PATH):
@@ -236,6 +260,12 @@ def load_overrides_from_disk() -> None:
             _ORDERFLOW_SYMBOLS_OVERRIDE = [str(x) for x in data["orderflow_symbols"]]
         if "iv_scanner_enabled" in data:
             _IV_SCANNER_ENABLED_OVERRIDE = data["iv_scanner_enabled"]
+        if "bnf_hedge_enabled" in data:
+            _BNF_HEDGE_ENABLED_OVERRIDE = data["bnf_hedge_enabled"]
+        if "bnf_stop_loss_enabled" in data:
+            _BNF_STOP_LOSS_ENABLED_OVERRIDE = data["bnf_stop_loss_enabled"]
+        if "scheduled_straddle_enabled" in data:
+            _SCHEDULED_STRADDLE_ENABLED_OVERRIDE = data["scheduled_straddle_enabled"]
         # Older overrides files predate this key — absent simply means "no
         # hedge threshold has been retuned yet", which is the correct default.
         if isinstance(data.get("hedge_tunables"), dict):
@@ -654,6 +684,13 @@ def is_silverm_fastmove_enabled(env_default: bool) -> bool:
                 if _SILVERM_FASTMOVE_ENABLED_OVERRIDE is not None else env_default)
 
 
+def set_silverm_fastmove_enabled(value: bool) -> None:
+    global _SILVERM_FASTMOVE_ENABLED_OVERRIDE
+    with _lock:
+        _SILVERM_FASTMOVE_ENABLED_OVERRIDE = value
+        _save_overrides()
+
+
 def toggle_silverm_fastmove_enabled(env_default: bool) -> bool:
     global _SILVERM_FASTMOVE_ENABLED_OVERRIDE
     with _lock:
@@ -768,6 +805,13 @@ def is_goldm_fastmove_enabled(env_default: bool) -> bool:
                 if _GOLDM_FASTMOVE_ENABLED_OVERRIDE is not None else env_default)
 
 
+def set_goldm_fastmove_enabled(value: bool) -> None:
+    global _GOLDM_FASTMOVE_ENABLED_OVERRIDE
+    with _lock:
+        _GOLDM_FASTMOVE_ENABLED_OVERRIDE = value
+        _save_overrides()
+
+
 def toggle_goldm_fastmove_enabled(env_default: bool) -> bool:
     global _GOLDM_FASTMOVE_ENABLED_OVERRIDE
     with _lock:
@@ -804,6 +848,53 @@ def cycle_goldm_fastmove_mode(env_default: str) -> str:
         _save_overrides()
         return _GOLDM_FASTMOVE_MODE_OVERRIDE
 
+
+# ── BANKNIFTY spot-based delta hedge (NSE hours) ──────────────────────────────
+
+def is_bnf_hedge_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_BNF_HEDGE_ENABLED_OVERRIDE
+                if _BNF_HEDGE_ENABLED_OVERRIDE is not None else env_default)
+
+
+def set_bnf_hedge_enabled(value: bool) -> None:
+    global _BNF_HEDGE_ENABLED_OVERRIDE
+    with _lock:
+        _BNF_HEDGE_ENABLED_OVERRIDE = value
+        _save_overrides()
+
+
+# ── BANKNIFTY one-shot stop-loss (rides the hedge tick, own gate) ────────────
+
+def is_bnf_stop_loss_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_BNF_STOP_LOSS_ENABLED_OVERRIDE
+                if _BNF_STOP_LOSS_ENABLED_OVERRIDE is not None else env_default)
+
+
+def set_bnf_stop_loss_enabled(value: bool) -> None:
+    global _BNF_STOP_LOSS_ENABLED_OVERRIDE
+    with _lock:
+        _BNF_STOP_LOSS_ENABLED_OVERRIDE = value
+        _save_overrides()
+
+
+# ── Scheduled short straddles (CRUDEOILM 22:00 / NATURALGAS 22:05) ───────────
+# The _PreciseTimer threads are registered at startup from the .env flag and
+# fire regardless; the entry path re-reads this getter, so flipping it off here
+# makes the timer a no-op without a restart.
+
+def is_scheduled_straddle_enabled(env_default: bool) -> bool:
+    with _lock:
+        return (_SCHEDULED_STRADDLE_ENABLED_OVERRIDE
+                if _SCHEDULED_STRADDLE_ENABLED_OVERRIDE is not None else env_default)
+
+
+def set_scheduled_straddle_enabled(value: bool) -> None:
+    global _SCHEDULED_STRADDLE_ENABLED_OVERRIDE
+    with _lock:
+        _SCHEDULED_STRADDLE_ENABLED_OVERRIDE = value
+        _save_overrides()
 
 # ── Partial profit booking (1-min cron) ───────────────────────────────────────
 
@@ -1194,5 +1285,9 @@ def get_all_overrides() -> dict:
             "capital_per_trade": _CAPITAL_PER_TRADE_OVERRIDE,
             "consecutive_losses_limit": _CONSECUTIVE_LOSSES_LIMIT_OVERRIDE,
             "adx_threshold": _ADX_THRESHOLD_OVERRIDE,
+            "bnf_hedge_enabled": _BNF_HEDGE_ENABLED_OVERRIDE,
+            "bnf_stop_loss_enabled": _BNF_STOP_LOSS_ENABLED_OVERRIDE,
+            "goldm_hedge_enabled": _GOLDM_HEDGE_ENABLED_OVERRIDE,
+            "scheduled_straddle_enabled": _SCHEDULED_STRADDLE_ENABLED_OVERRIDE,
             "hedge_tunables": dict(_HEDGE_TUNABLE_OVERRIDES),
         }

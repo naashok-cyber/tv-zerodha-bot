@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vol Desk</title>
+<link rel="stylesheet" href="/app.css">
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<script>window.Plotly || document.write('<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.34.0/plotly.min.js"><\/script>');</script>
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><b>Vol Desk</b><span>ATM implied volatility · live from the VM</span></div>
+  <div class="seg" id="range" role="group" aria-label="Range"></div>
+  <div class="chips" id="chips" role="group" aria-label="Scrips shown"></div>
+  <label class="tog"><input type="checkbox" id="gaps"> Hide off-hours &amp; weekends</label>
+  <div class="grow"></div>
+  <div class="sync" id="sync"><span class="dot"></span><span id="sync-text">Connecting…</span></div>
+  <button class="btn" id="sync-now" type="button">Sync now</button>
+  <button class="btn" id="theme" type="button" aria-label="Theme">Theme: system</button>
+</header>
+
+<main id="main">
+  <div class="banner" id="empty" hidden></div>
+
+  <section class="board" id="board" aria-label="Current readings"></section>
+
+  <section class="panel">
+    <div class="panel-h"><h2>Compare</h2><span class="note" id="cmp-note"></span></div>
+    <div class="cmp">
+      <figure class="card"><figcaption>ATM implied volatility <span>%</span></figcaption><div id="cmp-iv" class="chart h380"></div></figure>
+      <figure class="card"><figcaption>IV percentile rank <span>0–100 vs that scrip's recent samples</span></figcaption><div id="cmp-ivp" class="chart h380"></div></figure>
+      <figure class="card"><figcaption>Premium edge <span>ATM IV − realised vol, pts</span></figcaption><div id="cmp-vrp" class="chart h380"></div></figure>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-h"><h2>Per scrip</h2><span class="note">Own scale per chart. Click a title for the full breakdown.</span></div>
+    <div class="multiples" id="multiples"></div>
+  </section>
+
+  <section class="panel" id="detail">
+    <div class="panel-h"><h2>Detail</h2><div class="tabs" id="tabs" role="tablist"></div><span class="note" id="d-note"></span></div>
+    <div class="detail-grid">
+      <div class="card"><div id="d-stack" class="chart hstack"></div></div>
+      <aside class="side">
+        <div class="card verdict" id="d-verdict"></div>
+        <figure class="card"><figcaption>Latest smile <span id="d-smile-sub"></span></figcaption><div id="d-smile" class="chart h300"></div></figure>
+        <figure class="card"><figcaption>Short ATM straddle stress <span id="d-stress-sub"></span></figcaption><div id="d-stress" class="chart h280"></div></figure>
+        <div class="card" id="d-pos"></div>
+      </aside>
+    </div>
+    <div class="cmp two">
+      <figure class="card"><figcaption>Daily ATM IV range <span>last 30 sessions · red body = IV closed higher than it opened</span></figcaption><div id="d-candles" class="chart h380"></div></figure>
+      <figure class="card"><figcaption>Intraday IV drift <span>pts vs each session's median · last 20 sessions</span></figcaption><div id="d-heat" class="chart h380"></div></figure>
+    </div>
+    <details class="card tablev" id="d-tablev"><summary>Table view: every sample in the selected range</summary><div class="tablewrap" id="d-table"></div></details>
+  </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

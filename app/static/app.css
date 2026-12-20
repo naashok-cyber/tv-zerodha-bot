@@ -1,0 +1,614 @@
+/* ── Design tokens — light default, dark via prefers-color-scheme ───────── */
+:root{
+color-scheme:light dark;
+--bg:#F5F5F7;--surface:#FFFFFF;--surface2:#FAFAFC;
+--ink:#1D1D1F;--ink2:#6E6E73;--ink3:#A6A6AB;
+--line:rgba(0,0,0,.09);--line-soft:rgba(0,0,0,.05);
+--accent:#0071E3;--on-accent:#FFFFFF;
+--gain:#1F8A3B;--loss:#D70015;--warn:#B25000;
+--gain-b:#34C759;--loss-b:#FF3B30;--warn-b:#FF9500;
+--gain-soft:rgba(52,199,89,.13);--loss-soft:rgba(255,59,48,.10);
+--warn-soft:rgba(255,159,10,.16);--accent-soft:rgba(0,113,227,.10);
+--glass:rgba(245,245,247,.80);
+--shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(0,0,0,.05)
+}
+@media (prefers-color-scheme:dark){:root{
+--bg:#0A0A0C;--surface:#16161A;--surface2:#1D1D22;
+--ink:#F5F5F7;--ink2:#98989D;--ink3:#636368;
+--line:rgba(255,255,255,.10);--line-soft:rgba(255,255,255,.06);
+--accent:#0A84FF;--on-accent:#FFFFFF;
+--gain:#30D158;--loss:#FF453A;--warn:#FF9F0A;
+--gain-b:#30D158;--loss-b:#FF453A;--warn-b:#FF9F0A;
+--gain-soft:rgba(48,209,88,.15);--loss-soft:rgba(255,69,58,.13);
+--warn-soft:rgba(255,159,10,.15);--accent-soft:rgba(10,132,255,.14);
+--glass:rgba(10,10,12,.72);
+--shadow:0 1px 2px rgba(0,0,0,.4),0 10px 30px rgba(0,0,0,.45)
+}}
+
+/* ── Reset / base ───────────────────────────────────────────────────────── */
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','SF Pro Text',
+'Segoe UI Variable Display','Segoe UI',Roboto,Arial,sans-serif;
+background:var(--bg);color:var(--ink);min-height:100vh;font-size:15px;
+-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale
+}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+
+/* ── Topbar — single frosted sticky bar: brand + nav + meta ─────────────── */
+.topbar{
+position:sticky;top:0;z-index:100;
+background:var(--glass);
+backdrop-filter:saturate(180%) blur(20px);
+-webkit-backdrop-filter:saturate(180%) blur(20px);
+border-bottom:1px solid var(--line-soft)
+}
+.tb-in{
+max-width:1200px;margin:0 auto;display:flex;align-items:center;gap:10px;
+min-height:50px;padding:6px 20px;flex-wrap:wrap
+}
+.wordmark{font-size:15px;font-weight:700;letter-spacing:-.02em;white-space:nowrap}
+.wordmark i{display:inline-block;width:8px;height:8px;border-radius:50%;
+background:var(--accent);margin-right:7px;vertical-align:baseline;font-style:normal}
+.tb-nav{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;-ms-overflow-style:none}
+.tb-nav::-webkit-scrollbar{display:none}
+.tb-nav a{
+color:var(--ink2);text-decoration:none;padding:6px 11px;border-radius:8px;
+font-size:12.5px;font-weight:600;white-space:nowrap;letter-spacing:-.01em;
+transition:color .15s,background .15s
+}
+.tb-nav a:hover{color:var(--ink);background:var(--line-soft)}
+.tb-nav a.on{color:var(--accent);background:var(--accent-soft)}
+.tb-lut{margin-left:auto;font-size:11px;color:var(--ink3);white-space:nowrap;
+font-variant-numeric:tabular-nums}
+.tb-out{color:var(--loss);font-size:12px;font-weight:600;text-decoration:none;
+white-space:nowrap;padding:6px 4px 6px 10px}
+
+/* ── Layout ───────────────────────────────────────────────────────────────
+   Bottom padding reserves space for the fixed .tabbar (~50px tall, plus
+   the home-indicator safe area added below on touch devices) so page
+   content never sits underneath it.
+*/
+.wrap{padding:20px 20px 84px;margin:0 auto}
+.wrap-sm{max-width:640px}.wrap-lg{max-width:1024px}
+
+/* ── Cards ──────────────────────────────────────────────────────────────── */
+.card{
+background:var(--surface);border:1px solid var(--line-soft);
+border-radius:16px;margin-bottom:20px;overflow:hidden;box-shadow:var(--shadow)
+}
+@media (prefers-reduced-motion:no-preference){
+.card{animation:crise .4s cubic-bezier(.2,.7,.3,1) both}
+@keyframes crise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+}
+
+/* ── Card section header ─────────────────────────────────────────────────── */
+.ct{
+font-size:11.5px;font-weight:650;text-transform:uppercase;letter-spacing:.08em;
+color:var(--ink2);padding:14px 18px 10px;
+border-bottom:1px solid var(--line-soft);
+display:flex;align-items:center;gap:6px
+}
+
+/* ── Status pills ────────────────────────────────────────────────────────── */
+.pill{
+display:inline-flex;align-items:center;
+padding:3px 10px;border-radius:100px;
+font-size:11.5px;font-weight:600;letter-spacing:.01em;white-space:nowrap
+}
+.pg{background:var(--gain-soft);color:var(--gain)}
+.pr{background:var(--loss-soft);color:var(--loss)}
+.pa{background:var(--warn-soft);color:var(--warn)}
+.pb{background:var(--accent-soft);color:var(--accent)}
+.pm{background:var(--line-soft);color:var(--ink2)}
+.pp{background:rgba(88,86,214,.12);color:#7D7AFF}
+@media (prefers-color-scheme:light){.pp{color:#3634A3}}
+
+/* ── Progress bar rows ───────────────────────────────────────────────────── */
+.mr{display:flex;align-items:center;gap:10px;padding:11px 18px;
+border-bottom:1px solid var(--line-soft)}
+.mr:last-of-type{border-bottom:none}
+.ml{font-size:12.5px;color:var(--ink2);width:120px;flex-shrink:0;font-weight:500}
+.mw{flex:1;height:6px;background:var(--line-soft);border-radius:3px;overflow:hidden}
+.mb{height:100%;border-radius:3px;transition:width .5s cubic-bezier(.25,.46,.45,.94)}
+.mv{font-size:12.5px;font-weight:650;min-width:95px;text-align:right;
+font-variant-numeric:tabular-nums}
+
+/* ── Value colours ───────────────────────────────────────────────────────── */
+.ok{color:var(--gain)}.wn{color:var(--warn)}.bd{color:var(--loss)}
+.bok{background:var(--gain-b)}.bwn{background:var(--warn-b)}.bbd{background:var(--loss-b)}
+
+/* ── Settings rows ───────────────────────────────────────────────────────── */
+.mdr{
+display:flex;align-items:center;justify-content:space-between;gap:10px;
+padding:12px 18px;border-bottom:1px solid var(--line-soft)
+}
+.mdr:last-of-type{border-bottom:none}
+.mdl{font-size:13.5px;color:var(--ink);font-weight:500;display:flex;
+align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+
+/* ── Buttons ─────────────────────────────────────────────────────────────── */
+.btn{
+padding:8px 15px;border:1px solid transparent;border-radius:10px;
+font-size:12.5px;font-weight:600;cursor:pointer;
+transition:opacity .15s,transform .1s,background .15s;color:var(--on-accent);
+font-family:inherit;letter-spacing:-.01em;
+display:inline-flex;align-items:center;justify-content:center;white-space:nowrap
+}
+.btn:active{transform:scale(.97)}
+.btn:hover{opacity:.88}
+.bn{background:var(--surface2);border-color:var(--line);color:var(--ink)}
+.bg2{background:var(--gain-b);color:#fff}
+.br2{background:transparent;border-color:rgba(255,69,58,.5);color:var(--loss)}
+.br2:hover{background:var(--loss-soft);opacity:1}
+.ba{background:transparent;border-color:rgba(255,159,10,.55);color:var(--warn)}
+.ba:hover{background:var(--warn-soft);opacity:1}
+.bp{background:var(--accent)}
+.bm{background:var(--line-soft);color:var(--ink2)}
+.bfull{
+display:block;width:calc(100% - 36px);margin:12px 18px 16px;
+padding:13px;font-size:14px;text-align:center;border-radius:12px
+}
+
+/* ── Emergency stop banner ───────────────────────────────────────────────── */
+.sbanner{
+background:var(--loss-b);
+color:#fff;padding:14px 18px;border-radius:14px;
+font-weight:700;text-align:center;
+margin-bottom:16px;font-size:14px;letter-spacing:.01em;
+box-shadow:0 4px 16px rgba(255,59,48,.30)
+}
+
+/* ── Risk param rows ─────────────────────────────────────────────────────── */
+.pr2{display:flex;align-items:center;gap:8px;padding:10px 18px;
+border-bottom:1px solid var(--line-soft)}
+.pr2:last-of-type{border-bottom:none}
+.pl{flex:1;font-size:13px;color:var(--ink);font-weight:500}
+.pi{
+width:96px;padding:9px 10px;
+border:1px solid var(--line);border-radius:8px;
+/* 16px minimum — iOS Safari auto-zooms the page on focus of any input
+   below that, which is jarring on a page meant to live on an iPhone.
+*/
+font-size:16px;text-align:right;background:var(--surface2);color:var(--ink);
+font-family:inherit;font-variant-numeric:tabular-nums;
+transition:border-color .2s,box-shadow .2s
+}
+.pi:focus{outline:none;border-color:var(--accent);background:var(--surface);
+box-shadow:0 0 0 3px var(--accent-soft)}
+.pu{font-size:11.5px;color:var(--ink3);min-width:26px;text-align:left;white-space:nowrap}
+
+/* ── Override dot ────────────────────────────────────────────────────────── */
+.od{display:inline-block;width:6px;height:6px;border-radius:50%;
+background:var(--warn-b);margin-left:4px;vertical-align:middle}
+
+/* ── Tables ──────────────────────────────────────────────────────────────── */
+table{width:100%;border-collapse:collapse}
+th{
+font-size:10.5px;font-weight:650;text-transform:uppercase;letter-spacing:.07em;
+color:var(--ink3);padding:10px 14px;
+border-bottom:1px solid var(--line);text-align:left
+}
+td{padding:10px 14px;font-size:13px;border-bottom:1px solid var(--line-soft);
+color:var(--ink);font-variant-numeric:tabular-nums}
+tr:last-child td{border-bottom:none}
+tbody tr:hover td{background:var(--surface2)}
+.tc{text-align:center}.tr{text-align:right}
+
+/* ── Annunciator strip (system-state pills) ──────────────────────────────── */
+.strip{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}
+.strip .pill{gap:5px}
+.sdot{width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}
+#pill-kite.pr{background:var(--loss-b);color:#fff}
+
+/* ── Today hero (P&L) ────────────────────────────────────────────────────── */
+.hero-pnl{font-size:2.7em;font-weight:650;letter-spacing:-.03em;line-height:1.1;
+font-variant-numeric:tabular-nums;padding:14px 18px 2px}
+.hero-sub{display:flex;gap:6px 16px;flex-wrap:wrap;padding:4px 18px 14px;
+font-size:12.5px;color:var(--ink2)}
+.hero-sub b{font-weight:600;font-variant-numeric:tabular-nums;color:var(--ink)}
+.hero-sub b.ok{color:var(--gain)}.hero-sub b.bd{color:var(--loss)}
+
+/* ── Schedule rail ───────────────────────────────────────────────────────── */
+.rail{list-style:none}
+.rail li{display:flex;gap:10px;align-items:baseline;padding:8px 18px;
+font-size:12.5px;border-bottom:1px solid var(--line-soft)}
+.rail li:last-child{border-bottom:none}
+.rail .rt{color:var(--ink3);width:46px;flex-shrink:0;font-weight:600;
+font-variant-numeric:tabular-nums}
+.rail .re{flex:1;color:var(--ink);font-weight:500}
+.rail .rs{font-size:11.5px;color:var(--ink3);white-space:nowrap}
+.r-done .re,.r-done .rt{color:var(--ink3)}
+.r-done .rs{color:var(--gain)}
+.r-next{background:var(--accent-soft)}
+.r-next .rt,.r-next .re,.r-next .rs{color:var(--accent)}
+.r-off .re,.r-off .rt{color:var(--ink3);opacity:.6}
+
+/* One sentence under a card title, explaining the group below it. */
+.cnote{padding:0 18px 12px;font-size:11.5px;color:var(--ink3);line-height:1.5}
+.cnote b{color:var(--ink2)}
+.cnote code{font-size:.92em;background:var(--line-soft);padding:1px 4px;
+border-radius:4px}
+
+/* ── Config drawer ───────────────────────────────────────────────────────── */
+details.cfgd summary{list-style:none;cursor:pointer}
+details.cfgd summary::-webkit-details-marker{display:none}
+details.cfgd summary .ct::after{content:'\25B8';margin-left:auto;color:var(--ink3);
+transition:transform .2s}
+details.cfgd[open] summary .ct::after{transform:rotate(90deg)}
+.cfg-sum{padding:10px 18px 12px;font-size:12.5px;color:var(--ink2);line-height:1.6}
+.cfg-sum b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+details.cfgd[open] .cfg-sum{display:none}
+
+/* A drawer nested inside a settings card, hanging off the switch row above it.
+   Indented and hairlined so it reads as belonging to that row rather than as
+   the next control in the list. */
+details.tuned{border-bottom:1px solid var(--line-soft);background:var(--line-soft)}
+details.tuned:last-of-type{border-bottom:none}
+details.tuned>summary{padding:9px 18px 9px 30px;position:relative}
+details.tuned>summary::before{content:'';position:absolute;left:18px;top:14px;
+bottom:14px;width:2px;border-radius:2px;background:var(--line)}
+.tuned-h{display:flex;align-items:center;font-size:11px;font-weight:700;
+letter-spacing:.08em;text-transform:uppercase;color:var(--ink3)}
+.tuned-h::after{content:'B8';margin-left:auto;color:var(--ink3);
+transition:transform .2s}
+details.tuned[open] .tuned-h::after{transform:rotate(90deg)}
+details.tuned>summary .cfg-sum{padding:3px 0 0}
+.tuned-sub{opacity:.7}
+
+/* ── Activity feed ───────────────────────────────────────────────────────── */
+.fchips{display:flex;gap:6px;flex-wrap:wrap;padding:10px 18px 4px}
+.fchip{font-size:11.5px;font-weight:600;border-radius:100px;padding:4px 12px;
+cursor:pointer;background:var(--line-soft);color:var(--ink2);border:none;
+font-family:inherit}
+.fchip.on{background:var(--accent);color:var(--on-accent)}
+.feed{list-style:none;padding:6px 0 8px}
+.feed li{display:flex;gap:9px;align-items:baseline;padding:7px 18px;
+font-size:12.5px;border-bottom:1px solid var(--line-soft)}
+.feed li:last-child{border-bottom:none}
+.feed .ft{color:var(--ink3);width:74px;flex-shrink:0;font-variant-numeric:tabular-nums}
+.ftag{flex-shrink:0;font-size:10px;font-weight:700;letter-spacing:.04em;
+border-radius:5px;padding:1px 7px;width:48px;text-align:center}
+.ft-alert{background:var(--warn-soft);color:var(--warn)}
+.ft-order{background:var(--accent-soft);color:var(--accent)}
+.ft-gtt{background:rgba(88,86,214,.12);color:#7D7AFF}
+@media (prefers-color-scheme:light){.ft-gtt{color:#3634A3}}
+.ft-exit{background:var(--gain-soft);color:var(--gain)}
+.ft-err{background:var(--loss-soft);color:var(--loss)}
+.feed .fe{flex:1;color:var(--ink);overflow-wrap:anywhere}
+.fdim{color:var(--ink3)}
+
+/* ── Commodity intelligence — key/value + action rows ──────────────────────
+   The standalone Commodity Intelligence card is gone; these two classes are
+   reused inside an expanded volatility tile (see .vgt below), which now
+   carries the agent verdict for the same six scrips it charts.
+*/
+.cakv{display:grid;grid-template-columns:1fr auto;gap:2px 10px;font-size:11.5px;
+color:var(--ink3)}
+.cakv span:nth-child(even){color:var(--ink);text-align:right;
+font-variant-numeric:tabular-nums;font-weight:600}
+.cabtns{display:flex;gap:6px;margin-top:9px;flex-wrap:wrap}
+.cabtns .btn{padding:5px 11px;font-size:11.5px}
+
+/* ── Performance ─────────────────────────────────────────────────────────── */
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));
+gap:14px 18px;padding:14px 18px 8px}
+.tile{padding:0}
+.tile .tv2{font-size:1.45em;font-weight:650;letter-spacing:-.02em;
+font-variant-numeric:tabular-nums}
+.tile .tl2{font-size:10.5px;color:var(--ink3);text-transform:uppercase;
+letter-spacing:.06em;margin-top:2px;font-weight:600}
+.hmwrap{padding:2px 18px 16px}
+.hmlbl{font-size:10.5px;color:var(--ink3);font-weight:600;text-transform:uppercase;
+letter-spacing:.06em;margin:8px 0 6px}
+.hm{display:grid;grid-template-columns:repeat(6,26px);gap:4px}
+.hm div{width:26px;height:26px;border-radius:6px;background:var(--line-soft)}
+
+/* ── Strategy scorecard ─────────────────────────────────────────────────── */
+.sct-wrap{padding:6px 18px 14px;overflow-x:auto}
+.sct{width:100%;border-collapse:collapse;font-size:12.5px}
+.sct th{text-align:left;font-size:10px;color:var(--ink3);text-transform:uppercase;
+letter-spacing:.05em;font-weight:650;padding:6px 8px;
+border-bottom:1px solid var(--line)}
+.sct td{padding:8px;border-bottom:1px solid var(--line-soft);
+font-variant-numeric:tabular-nums;white-space:nowrap}
+.sct td.scn{font-weight:600}
+.sct td.ok{color:var(--gain)}.sct td.bd{color:var(--loss)}
+.scb{display:inline-block;padding:2px 9px;border-radius:100px;
+font-size:10.5px;font-weight:650;white-space:nowrap}
+.scb-ok{background:var(--gain-soft);color:var(--gain)}
+.scb-wn{background:var(--warn-soft);color:var(--warn)}
+.scb-p{background:var(--line-soft);color:var(--ink2)}
+
+/* ── Segmented control ──────────────────────────────────────────────────── */
+.seg{display:inline-flex;gap:2px;background:var(--line-soft);
+border:1px solid var(--line-soft);border-radius:9px;padding:2px}
+.seg button,.seg a{border:0;background:transparent;font-size:12px;font-weight:600;
+color:var(--ink2);padding:4px 11px;border-radius:7px;cursor:pointer;
+font-family:inherit;transition:background .15s,color .15s;
+text-decoration:none;display:inline-flex;align-items:center}
+.seg button.on,.seg a.on{background:var(--surface);color:var(--ink);
+box-shadow:0 1px 3px rgba(0,0,0,.14)}
+
+/* ── Volatility grid — every tracked scrip charted at once ────────────────
+   Small multiples: each tile is a bare trend-coloured sparkline (no axes, so
+   it stays legible at the ~150px a two-up phone layout allows). Tapping one
+   expands it in place to the full axed chart with drag-zoom, the stats
+   readout and that scrip's agent verdict + Approve/Reject.
+*/
+.vg-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+padding:12px 18px 0}
+.vg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(146px,1fr));
+gap:10px;padding:12px 18px 4px}
+/* Phone: pin two columns rather than letting auto-fit decide. At 375px the
+   track only just fits, so anything that steals a few px — a scrollbar, a
+   wider safe-area inset — silently drops it to one column and the whole
+   small-multiples read is gone. 1fr 1fr degrades by narrowing instead.
+   minmax(0,...) not 1fr: a bare 1fr floors at min-content, so a long badge
+   like "BUY · APPROVED" widens its column and the two come out uneven.
+*/
+@media (max-width:420px){.vg-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);
+padding:10px 14px 4px;gap:8px}}
+.vgt{background:var(--surface2);border:1px solid var(--line-soft);
+border-radius:12px;padding:9px 10px 7px;cursor:pointer;
+transition:border-color .15s,background .15s}
+.vgt:hover{border-color:var(--line)}
+/* An expanded tile takes the full row so the axed chart gets real width —
+   grid-column:1/-1 works whatever column count auto-fit landed on.
+*/
+.vgt.on{grid-column:1/-1;cursor:default;background:var(--surface);
+border-color:var(--accent)}
+/* Wraps rather than ellipsising: "BUY · APPROVED" dropping to a second line
+   is fine, truncating it to "BUY · A…" hides whether the desk already acted.
+*/
+.vgt-h{display:flex;align-items:center;justify-content:space-between;
+gap:4px 6px;flex-wrap:wrap}
+.vgt-h b{font-size:12.5px;letter-spacing:-.01em}
+.vgt-n{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;margin-top:3px}
+.vgt-iv{font-size:1.32em;font-weight:650;letter-spacing:-.02em;line-height:1.1;
+font-variant-numeric:tabular-nums}
+.vgt.on .vgt-iv{font-size:2.1em}
+.vm-state{display:inline-flex;align-items:center;
+font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;
+padding:3px 10px;border-radius:100px}
+.vm-exp{color:var(--loss);background:var(--loss-soft)}
+.vm-con{color:var(--gain);background:var(--gain-soft)}
+.vm-std{color:var(--ink2);background:var(--line-soft)}
+.vgt-c{position:relative;margin-top:6px}
+.vgt-c canvas{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.vgt-c canvas{display:block;width:100%;height:62px}
+.vgt.on .vgt-c canvas{height:280px}
+@media (max-width:640px){.vgt.on .vgt-c canvas{height:230px}}
+/* Expanded-only block: stats, reasoning, actions. */
+.vgt-x{display:none}
+.vgt.on .vgt-x{display:block;margin-top:10px}
+.vgt-x .cakv{font-size:12px}
+.vgt-sum{font-size:.72em;color:var(--ink3);margin-top:8px;line-height:1.5}
+.vgt-hint{font-size:.68em;color:var(--ink3);margin-top:7px}
+.vm-tip{position:absolute;display:none;background:var(--ink);color:var(--bg);
+font-size:11.5px;font-weight:600;padding:4px 9px;border-radius:7px;
+transform:translate(-50%,-135%);pointer-events:none;white-space:nowrap;
+font-variant-numeric:tabular-nums;box-shadow:0 4px 14px rgba(0,0,0,.25)}
+.vm-foot{display:flex;gap:6px 18px;flex-wrap:wrap;align-items:center;
+padding:10px 18px 14px;font-size:12px;color:var(--ink2)}
+.vm-foot b{color:var(--ink);font-variant-numeric:tabular-nums;font-weight:600}
+.vm-legend{margin-left:auto;display:flex;gap:12px;font-size:11px;color:var(--ink3)}
+.vm-legend i{display:inline-block;width:14px;height:3px;border-radius:2px;
+margin-right:5px;vertical-align:middle}
+
+/* ── Ad-hoc IV probe (Markets tab card) ──────────────────────────────────── */
+.ah-form{display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;padding:0 18px 6px}
+.ah-l{display:flex;flex-direction:column;gap:3px;font-size:.72em;color:var(--ink3);letter-spacing:.02em;text-transform:uppercase;font-weight:600}
+.ah-l input,.ah-l select{font:inherit;font-size:16px;padding:8px 10px;background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:8px;min-width:0}
+.ah-l input{min-width:180px}
+.ah-hint{padding:6px 18px 12px;font-size:.68em;color:var(--ink3)}
+.ah-err{margin:8px 18px 14px;padding:10px 12px;border-radius:8px;background:rgba(220,68,68,.10);color:var(--loss-b);font-size:.78em}
+.ah-prog{padding:12px 18px 16px;font-size:.82em;color:var(--ink2)}
+.ah-prog .ah-el{color:var(--ink3);font-size:.85em;margin-left:6px}
+.ah-stat{padding:6px 18px 8px;font-size:.78em;color:var(--ink2);line-height:1.5;font-variant-numeric:tabular-nums}
+.ah-stat b{color:var(--ink);font-weight:600}
+.ah-img{display:block;width:100%;max-width:1100px;margin:6px auto 4px;border-radius:10px;border:1px solid var(--line);background:#fff}
+.ah-links{padding:6px 18px 14px;font-size:.75em}
+.ah-links a{color:var(--accent);text-decoration:none;margin-right:14px}
+@media (max-width:640px){.ah-l input{min-width:120px}}
+
+/* ── Bottom tab bar — primary nav (Home/Markets/Settings/More) ─────────────
+   Fixed on every screen size: the page lives mostly on an iPhone, so this
+   is the main way to move around; on desktop it just reads as a slim
+   footer nav. Frosted to match the topbar.
+*/
+.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:100;
+background:var(--glass);
+backdrop-filter:saturate(180%) blur(20px);
+-webkit-backdrop-filter:saturate(180%) blur(20px);
+border-top:1px solid var(--line-soft);
+padding-bottom:env(safe-area-inset-bottom)}
+.tabbar-in{max-width:640px;margin:0 auto;display:flex}
+.tb-item{flex:1;display:flex;flex-direction:column;align-items:center;
+justify-content:center;gap:2px;padding:7px 4px 6px;min-height:50px;
+color:var(--ink3);text-decoration:none;font-size:10px;font-weight:600;
+letter-spacing:.01em}
+.tb-item svg{width:22px;height:22px;stroke:currentColor;fill:none;
+stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.tb-item.on{color:var(--accent)}
+
+/* ── Swipe carousel — /control's 4 panels ──────────────────────────────────
+   align-items:flex-start keeps each panel at its own natural height
+   instead of being stretched to the tallest sibling; _SWIPE_JS then pins
+   #swipe's own height to whichever panel is active (animated on change).
+*/
+.swipe{display:flex;align-items:flex-start;overflow-x:auto;overflow-y:hidden;
+scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;
+scrollbar-width:none;transition:height .22s cubic-bezier(.25,.46,.45,.94)}
+.swipe::-webkit-scrollbar{display:none}
+.panel{flex:0 0 100%;min-width:0;scroll-snap-align:start}
+
+/* ── More panel — link-tiles to the rarely-used pages ────────────────────── */
+.morelinks{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+gap:10px}
+.mltile{background:var(--surface);border:1px solid var(--line-soft);
+border-radius:14px;padding:15px;text-decoration:none;color:var(--ink);
+display:flex;flex-direction:column;gap:4px;box-shadow:var(--shadow)}
+.mltile:active{background:var(--surface2)}
+.mltile b{font-size:14px;font-weight:650}
+.mltile span{font-size:11.5px;color:var(--ink3);line-height:1.4}
+
+/* ── Mobile / touch — this page's primary device is an iPhone ─────────────
+   No visual scaling here (that's the max-width:980px/640px rules above);
+   this is purely about the page behaving like a native app on a touch
+   screen: no accidental Safari zoom, no missed taps, no gray flash, and
+   content that respects the notch / home-indicator safe areas.
+*/
+a,button,input,select,summary{-webkit-tap-highlight-color:transparent}
+@media (hover:none) and (pointer:coarse){
+.btn{min-height:44px;padding:11px 16px}
+.btn.bfull{min-height:48px}
+.fchip{min-height:36px;padding:8px 14px}
+.seg button,.seg a{min-height:36px;padding:8px 13px}
+.tb-nav a{padding:10px 13px;min-height:44px;display:flex;align-items:center}
+.mdr,.pr2{min-height:44px}
+.vg-head .seg button{min-height:40px}
+/* A whole tile is the tap target for expand/collapse, so it needs the
+   44px floor even though it isn't a <button>.
+*/
+.vgt{min-height:44px}
+}
+button,a.btn,.seg button,.fchip{touch-action:manipulation}
+.topbar{padding-top:env(safe-area-inset-top)}
+.wrap{padding-left:calc(16px + env(safe-area-inset-left));
+padding-right:calc(16px + env(safe-area-inset-right));
+padding-bottom:calc(84px + env(safe-area-inset-bottom))}
+
+/* `.tb-lut` already owns the margin-left:auto that pushes the right-hand
+   group over, so STOP only needs its own gap. 32px tall rather than the
+   44px used elsewhere: it sits in a 48px bar, and the tap target the user
+   actually needs under pressure is the full-width one inside the sheet. */
+.tb-stop{margin-right:10px;background:var(--loss-b);color:#fff;border:0;
+border-radius:8px;padding:6px 12px;font-size:11px;font-weight:700;
+letter-spacing:.06em;min-height:32px;cursor:pointer;font-family:inherit}
+/* The tab bar sits at z-index 100; a modal sheet under it loses its own
+   Close button behind the bar.
+*/
+.sheet-scrim{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:120}
+.sheet{position:fixed;left:0;right:0;bottom:0;z-index:121;
+background:var(--surface);color:var(--ink);
+border-radius:18px 18px 0 0;
+padding:8px 18px calc(20px + env(safe-area-inset-bottom));
+box-shadow:0 -8px 40px rgba(0,0,0,.35);max-width:640px;margin:0 auto}
+.sheet-grab{width:38px;height:4px;border-radius:2px;background:var(--ink3);
+opacity:.5;margin:6px auto 12px}
+.sheet-t{font-size:11px;letter-spacing:.1em;text-transform:uppercase;
+color:var(--ink3);margin-bottom:12px}
+.sheet .btn{margin-bottom:4px}
+.sheet-n{font-size:12px;line-height:1.45;color:var(--ink2);margin:0 2px 16px}
+
+/* ── Structures — one open position, however many legs it is made of ──────────
+   Deliberately not a table row. A short straddle's identity (underlying, shape,
+   expiry, credit) and its risk (MTM, how close the nearest stop is) have to
+   survive a 390px screen, and eight columns of leg detail do not. The legs are
+   still there, one tap down, in the only table on the card. */
+.strc{border-bottom:1px solid var(--line-soft);padding:12px 18px 11px}
+.strc:last-of-type{border-bottom:none}
+.strc-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.strc-h b{font-size:14px;letter-spacing:.01em}
+.strc-l{font-size:11.5px;color:var(--ink2);background:var(--line-soft);
+border-radius:5px;padding:2px 7px}
+.strc-m{margin-left:auto;font-size:15px;font-weight:700;
+font-variant-numeric:tabular-nums}
+.strc-s{font-size:11.5px;color:var(--ink3);margin-top:4px;line-height:1.5}
+.strc-risk{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px}
+.strc-r{font-size:11.5px;font-weight:600}
+.strc-d{margin-top:8px}
+.strc-d>summary{font-size:11px;font-weight:700;letter-spacing:.07em;
+text-transform:uppercase;color:var(--ink3);cursor:pointer;list-style:none;
+padding:3px 0}
+.strc-d>summary::-webkit-details-marker{display:none}
+.strc-d>summary::before{content:'\25B8 ';display:inline-block;
+transition:transform .2s;margin-right:4px}
+.strc-d[open]>summary::before{transform:rotate(90deg)}
+.strc-t{overflow-x:auto}
+.strc-t table{margin:2px 0 4px}
+.strc-t th,.strc-t td{white-space:nowrap}
+/* Bought protection reads quieter than the legs it protects — the reader is
+   looking for what is short, and a wing that shouts is a wing misread as one. */
+.strc-t tr.wingleg td{color:var(--ink3)}
+.wingmk{font-size:9.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+color:var(--accent);background:var(--accent-soft);border-radius:4px;padding:1px 5px}
+.strc-e{padding:14px 18px;font-size:12.5px;color:var(--ink3)}
+.strc-f{padding:10px 18px 13px;font-size:11.5px;color:var(--ink3);
+border-top:1px solid var(--line-soft)}
+/* A card title's trailing link — same slot the status notes use, so a title
+   never grows a second row just to hold one word. */
+.ct-more{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:400;
+color:var(--accent);text-decoration:none}
+/* The same slot again, for a title's quiet aside rather than a link. */
+.ct-note{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:400;
+color:var(--ink3)}
+
+/* ── Book — five segments of the trade record, one filter bar ────────────────
+   The segment switcher scrolls rather than wraps: five labels do not fit on a
+   390px screen at a tappable size, and a switcher that reflows to two rows
+   costs more vertical space than the table it sits above. */
+.bookbar{padding:12px 18px 2px;overflow-x:auto;-webkit-overflow-scrolling:touch;
+scrollbar-width:none}
+.bookbar::-webkit-scrollbar{display:none}
+.bookbar .seg{flex-wrap:nowrap}
+.bookbar .seg a{white-space:nowrap}
+.bookn{font-size:11.5px;color:var(--ink3);margin-left:auto;align-self:center}
+/* Day and underlying filters are links, not buttons — each one is a real URL,
+   so a filtered view can be bookmarked and the back button works. */
+a.fchip{text-decoration:none;display:inline-flex;align-items:center}
+/* Nine columns of order detail never fit a phone; the table scrolls inside the
+   card instead of the page scrolling sideways under it. */
+.booktw{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.booktw th,.booktw td{white-space:nowrap}
+.bsym{font-weight:600}
+
+/* ── Inbox — rows that expire, so they read as one urgent object ─────────────
+   Every row states its source before its subject: "Voice" and "Straddle
+   Defense" ask for the same tap but carry very different trust. */
+.ibx{padding:12px 18px;border-top:1px solid var(--line-soft)}
+.ibx:first-of-type{border-top:0}
+.ibx-x{background:var(--warn-soft)}
+.ibx-h{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:14px}
+.ibx-s{font-size:10.5px;text-transform:uppercase;letter-spacing:.05em;
+color:var(--ink3);border:1px solid var(--line);border-radius:5px;padding:2px 6px}
+.ibx-d{font-size:12.5px;color:var(--ink2);margin-top:5px;line-height:1.45}
+.ibx-m{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.ibx-k{font-size:11px;color:var(--ink3)}
+.ibx-k.bd{color:var(--loss);font-weight:600}
+/* Two full-width halves: on a phone the pair has to be hittable without aim,
+   and Approve must never sit where a scrolling thumb lands on it. */
+.ibx-b{display:flex;gap:8px;margin-top:10px}
+.ibx-b form{flex:1;display:flex}
+.ibx-b .btn{flex:1;min-height:40px;justify-content:center}
+.ibx-err{margin-top:7px;font-size:11.5px;color:var(--loss)}
+a.pill{text-decoration:none}
+/* The tab-bar count. Sits on the icon, not beside the label — the label is
+   already at the width the tab bar can spare at 375px. */
+.tb-item{position:relative}
+.tb-badge{position:absolute;top:2px;left:50%;margin-left:4px;min-width:15px;
+height:15px;padding:0 4px;border-radius:8px;background:var(--warn);color:#fff;
+font-size:9.5px;font-weight:700;font-style:normal;line-height:15px;
+text-align:center}
+.tb-badge.urg{background:var(--loss)}
+
+/* ── Trade sheet — the order box, one tap from anywhere on /control ──────────
+   The button clears the tab bar and sits on the right, where a thumb already
+   rests; the sheet it opens is the safety sheet's geometry with a scroll, so
+   the two drawers in this app behave identically. */
+.fab{position:fixed;right:14px;bottom:calc(70px + env(safe-area-inset-bottom));
+z-index:99;display:inline-flex;align-items:center;gap:7px;min-height:46px;
+padding:0 17px 0 14px;border:0;border-radius:23px;background:var(--accent);
+color:#fff;font:600 14px/1 inherit;font-family:inherit;cursor:pointer;
+box-shadow:0 6px 18px rgba(0,0,0,.28)}
+.fab:active{transform:scale(.96)}
+.fab svg{width:19px;height:19px;fill:none;stroke:#fff;stroke-width:2.2;
+stroke-linecap:round}
+/* Tall enough to hold the confirmation without hiding the Execute button,
+   capped so the scrim is always visible behind it — a sheet that fills the
+   screen reads as a page, and you stop expecting a tap outside to dismiss it. */
+.sheet-tall{max-height:86vh;overflow-y:auto;-webkit-overflow-scrolling:touch}
+/* Room for the button to float over. Scoped to pages that actually carry one,
+   and harmless where :has() is unsupported — the page keeps today's padding. */
+.wrap:has(.fab){padding-bottom:124px}

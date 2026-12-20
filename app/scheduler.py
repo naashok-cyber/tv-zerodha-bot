@@ -18,6 +18,39 @@ from app.kite_session import get_session_manager
 
 log = logging.getLogger(__name__)
 
+# Sub-minute slots for the recurring crons, as (minute, second).
+#
+# They are offset so they never land on :00 together: each runs in its own
+# scheduler thread and hits Kite's quote bucket, which is capped at 1 req/sec.
+# Firing together guarantees 429s; 5s apart leaves each job room for its own
+# internal calls, with app.orders.throttled_quote_call as the process-wide
+# backstop for whatever still overlaps.
+#
+# This table is the single source: add_job() reads it below, and /control's
+# switch subtitles quote it through cron_cadence(), so re-offsetting a job
+# cannot leave the UI advertising the slot it used to have.
+CRON_SLOTS: dict[str, tuple[str, int]] = {
+    "ng_delta_hedge":        ("*", 5),
+    "orderflow_flush":       ("*", 10),
+    "ema_analyzer":          ("*", 15),
+    "paper_monitor":         ("*", 20),
+    "crudeoilm_fmove_hedge": ("*", 25),
+    "silverm_hedge":         ("*", 30),
+    "partial_booking":       ("*", 35),
+    "bnf_delta_hedge":       ("*", 40),
+    "goldm_delta_hedge":     ("*", 45),
+    "straddle_defense":      ("*", 50),
+    "ng_fmove_hedge":        ("*", 55),
+}
+
+
+def cron_cadence(job_id: str) -> str:
+    """How a job's slot reads on /control, e.g. `every 5 min (:45)`."""
+    minute, second = CRON_SLOTS[job_id]
+    every = "every 1 min" if minute == "*" else f"every {minute.split('/')[-1]} min"
+    return f"{every} (:{second:02d})"
+
+
 _precise_timers: list["_PreciseTimer"] = []
 
 
@@ -162,24 +195,30 @@ def eod_squareoff_job(
     reason: str,
     dry_run: bool = False,
     symbols_filter: set[str] | None = None,
-) -> None:
-    """Close open positions for the given exchanges.
+    shorts_first: bool = False,
+) -> int:
+    """Close open positions for the given exchanges. Returns the count closed.
 
     symbols_filter: if provided, only close positions whose tradingsymbol is in the set
     (used by expiry_day_squareoff_job to close only today's expiring contracts).
+
+    shorts_first: exit sold legs before bought ones. Off for the EOD crons,
+    which run after the close with nothing left to protect against. On for a
+    manual flatten, where the book is live: closing a bought wing first would
+    leave its short leg naked for as long as the rest of the loop takes.
     """
     from app.storage import ClosedTrade, Gtt, Instrument, Order, Position, trade_meta_for_order
     from app.orders import cancel_gtt, square_off
 
     if dry_run:
         log.info("[scheduler] %s squareoff DRY_RUN — exchanges=%s", reason, exchanges)
-        return
+        return 0
 
     try:
         kite = get_session_manager().get_kite()
     except Exception as exc:
         log.error("[scheduler] %s squareoff: cannot get kite client: %s", reason, exc)
-        return
+        return 0
 
     now = datetime.now(IST)
     with session_factory() as session:
@@ -200,7 +239,18 @@ def eod_squareoff_job(
         open_positions = q.all()
         if not open_positions:
             log.info("[scheduler] %s squareoff: no open positions for %s", reason, exchanges)
-            return
+            return 0
+
+        if shorts_first:
+            entry_sides = {
+                oid: side for oid, side in session.query(Order.id, Order.transaction_type)
+                .filter(Order.id.in_([p.order_id for p in open_positions]))
+            }
+            open_positions.sort(
+                key=lambda p: 0 if entry_sides.get(p.order_id) == "SELL" else 1
+            )
+
+        closed = 0
 
         for position in open_positions:
             try:
@@ -263,6 +313,7 @@ def eod_squareoff_job(
                     dry_run=_sq_dry,
                 )
                 session.add(ct)
+                closed += 1
                 log.info(
                     "[scheduler] %s squareoff: %s qty=%d sq_order=%s",
                     reason, position.tradingsymbol, position.quantity, sq_id,
@@ -274,6 +325,7 @@ def eod_squareoff_job(
                 )
 
         session.commit()
+        return closed
 
 
 def expiry_day_squareoff_job(session_factory: Any, dry_run: bool = False) -> None:
@@ -579,20 +631,16 @@ def make_scheduler(
         # Job is always registered; the dispatcher checks each underlying's
         # enable flag every tick so they can be toggled live from /control.
         #
-        # The four 1-min crons below are deliberately offset by `second=` so
-        # they do not all land on :00. They run in separate scheduler threads
-        # and each hits Kite's quote bucket, which is capped at 1 req/sec —
-        # firing together guarantees 429s. 15s apart leaves each job room for
-        # its own internal calls. app.orders.throttled_quote_call is the
-        # process-wide backstop for whatever still overlaps.
+        # Sub-minute slots come from CRON_SLOTS at the top of this module —
+        # see the note there for why they are staggered.
         from app.delta_hedge import run_delta_hedge_job
         scheduler.add_job(
             run_delta_hedge_job,
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=5,
+            minute=CRON_SLOTS["ng_delta_hedge"][0],
+            second=CRON_SLOTS["ng_delta_hedge"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="ng_delta_hedge",
             misfire_grace_time=30,
@@ -618,8 +666,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=20,
+            minute=CRON_SLOTS["paper_monitor"][0],
+            second=CRON_SLOTS["paper_monitor"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="paper_monitor",
             misfire_grace_time=30,
@@ -634,8 +682,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=35,
+            minute=CRON_SLOTS["partial_booking"][0],
+            second=CRON_SLOTS["partial_booking"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="partial_booking",
             misfire_grace_time=30,
@@ -650,8 +698,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=50,
+            minute=CRON_SLOTS["straddle_defense"][0],
+            second=CRON_SLOTS["straddle_defense"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="straddle_defense",
             misfire_grace_time=30,
@@ -675,8 +723,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=15,
+            minute=CRON_SLOTS["ema_analyzer"][0],
+            second=CRON_SLOTS["ema_analyzer"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="ema_analyzer",
             misfire_grace_time=30,
@@ -712,8 +760,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=10,
+            minute=CRON_SLOTS["orderflow_flush"][0],
+            second=CRON_SLOTS["orderflow_flush"][1],
             kwargs={
                 "settings": settings,
                 "session_factory": session_factory,
@@ -808,8 +856,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-15",
-            minute="*",
-            second=40,
+            minute=CRON_SLOTS["bnf_delta_hedge"][0],
+            second=CRON_SLOTS["bnf_delta_hedge"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="bnf_delta_hedge",
             misfire_grace_time=30,
@@ -838,8 +886,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=45,
+            minute=CRON_SLOTS["goldm_delta_hedge"][0],
+            second=CRON_SLOTS["goldm_delta_hedge"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="goldm_delta_hedge",
             misfire_grace_time=30,
@@ -932,8 +980,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=25,
+            minute=CRON_SLOTS["crudeoilm_fmove_hedge"][0],
+            second=CRON_SLOTS["crudeoilm_fmove_hedge"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="crudeoilm_fmove_hedge",
             misfire_grace_time=30,
@@ -965,8 +1013,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=55,
+            minute=CRON_SLOTS["ng_fmove_hedge"][0],
+            second=CRON_SLOTS["ng_fmove_hedge"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="ng_fmove_hedge",
             misfire_grace_time=30,
@@ -998,8 +1046,8 @@ def make_scheduler(
             trigger="cron",
             day_of_week="mon-fri",
             hour="9-23",
-            minute="*",
-            second=30,
+            minute=CRON_SLOTS["silverm_hedge"][0],
+            second=CRON_SLOTS["silverm_hedge"][1],
             kwargs={"settings": settings, "session_factory": session_factory},
             id="silverm_hedge",
             misfire_grace_time=30,
@@ -1048,7 +1096,12 @@ def make_scheduler(
             settings.SILVERM_LADDER_ENABLED,
         )
 
-    if settings.SCHEDULED_STRADDLE_ENABLED and session_factory is not None:
+    # Registered unconditionally so the /control switch can arm the straddle
+    # without a restart: the timer wakes, run_scheduled_straddle re-reads
+    # state.is_scheduled_straddle_enabled and returns immediately when off.
+    # The squareoff must register either way — it is what closes a straddle
+    # opened while the switch was on, and it no-ops when nothing is open.
+    if session_factory is not None:
         from app.scheduled_straddle import run_scheduled_straddle, squareoff_scheduled_straddles
 
         ng_h, ng_m = _parse_hhmm(settings.NG_STRADDLE_TIME)
@@ -1065,10 +1118,12 @@ def make_scheduler(
         ng_timer.start()
         _precise_timers.append(ng_timer)
         log.info(
-            "[scheduler] NATURALGAS straddle (PreciseTimer) at %s IST (%d lots, ADX<%s gate)",
+            "[scheduler] NATURALGAS straddle (PreciseTimer) at %s IST (%d lots, ADX<%s gate, "
+            "enabled=%s — .env default, live-controllable at /control)",
             settings.NG_STRADDLE_TIME,
             settings.NG_STRADDLE_QTY,
             settings.NG_STRADDLE_ADX_THRESHOLD,
+            settings.SCHEDULED_STRADDLE_ENABLED,
         )
 
         sq_h, sq_m = _parse_hhmm(settings.STRADDLE_SQUAREOFF_TIME)
