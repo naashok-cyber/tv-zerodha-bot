@@ -699,8 +699,26 @@ def process_underlying(
     """Evaluate (and possibly hedge) one underlying.
 
     Returns "HEDGED", "DEFERRED" (wanted to hedge but another underlying had
-    the slot) or "IDLE".
+    the slot) or "IDLE". Every tick's inputs and outcome go to the Guardian
+    shadow (app/guardian/band.py) as `<slug>_band`.
     """
+    from app import guardian
+    trace: dict = {"outcome": "exception"}
+    try:
+        return _process_traced(spec, settings, session_factory, kite, positions, now,
+                               all_state, allow_orders, trace)
+    finally:
+        guardian.shadow(band_book(spec), trace, settings)
+
+
+def band_book(spec: HedgeSpec) -> str:
+    """Guardian book name: `ng_band`, `crudeoilm_band` (that slug already ends in it)."""
+    return spec.slug if spec.slug.endswith("_band") else f"{spec.slug}_band"
+
+
+def _process_traced(spec: HedgeSpec, settings: Any, session_factory: Any, kite: Any,
+                    positions: list, now: datetime, all_state: dict, allow_orders: bool,
+                    trace: dict) -> str:
     from app import feed_health
     from app.config import IST
     from app.expiry_resolver import resolve_underlying_future
@@ -711,6 +729,7 @@ def process_underlying(
     hedge_state = _spec_state(all_state, spec)
     hedge_state["carryover"] = False   # consumed by being run
     all_state[spec.state_key] = hedge_state
+    trace.update(now=now, allow_orders=allow_orders)
 
     ng_legs = [
         p for p in positions
@@ -727,8 +746,10 @@ def process_underlying(
         and _matches_underlying(p.get("tradingsymbol") or "", spec.name)
         and (p["tradingsymbol"]).endswith("FUT")
     ]
+    trace.update(legs=len(ng_legs) + len(ng_futures), opts=len(ng_legs))
     if not ng_legs and not ng_futures:
         log.debug("%s no open legs — nothing to hedge", spec.prefix)
+        trace["outcome"] = "no_legs"
         return "IDLE"
 
     with session_factory() as session:
@@ -736,12 +757,14 @@ def process_underlying(
         # If only futures are open (no options), there's no delta drift to chase.
         if not ng_legs:
             log.debug("%s only futures positions (no options) — nothing to rebalance", spec.prefix)
+            trace["outcome"] = "no_options"
             return "IDLE"
         sample = session.query(Instrument).filter_by(
             tradingsymbol=ng_legs[0]["tradingsymbol"]
         ).first()
         if sample is None or sample.expiry is None:
             log.warning("%s no instrument row for %s — skipping", spec.prefix, ng_legs[0]["tradingsymbol"])
+            trace["outcome"] = "no_instrument"
             return "IDLE"
         opt_expiry = sample.expiry
 
@@ -752,6 +775,7 @@ def process_underlying(
         )
         if futures is None:
             log.warning("%s no futures instrument — skipping", spec.prefix)
+            trace["outcome"] = "no_future"
             return "IDLE"
         fut_full = f"{spec.exchange}:{futures.tradingsymbol}"
         from app import tick_trigger
@@ -764,6 +788,7 @@ def process_underlying(
             ltp_resp = throttled_quote_call(kite.quote, [fut_full] + leg_fulls)
         except Exception as exc:
             log.warning("%s kite.quote() failed: %s", spec.prefix, exc)
+            trace["outcome"] = "quote_failed"
             return "IDLE"
 
         # δ computed off a stale F is δ at a price that no longer exists, and
@@ -771,7 +796,9 @@ def process_underlying(
         feed = feed_health.assess(
             settings, ltp_resp.get(fut_full) or {}, hedge_state, now, spec.prefix
         )
+        trace["feed_live"] = feed.live
         if not feed.live:
+            trace["outcome"] = "feed_dead"
             return "IDLE"
         F = feed.F
 
@@ -780,11 +807,13 @@ def process_underlying(
         expiry_dt = datetime.combine(opt_expiry, dtime(exp_h, exp_m), tzinfo=IST)
         T = (expiry_dt - now).total_seconds() / 31_557_600.0
         min_t = float(getattr(settings, "NG_HEDGE_MIN_T_YEARS", 1.0 / 365))
+        trace.update(T=T, min_t=min_t)
         if T <= min_t:
             log.info(
                 "%s T=%.4fy (<%.4fy min) — skipping hedge near expiry",
                 spec.prefix, T, min_t,
             )
+            trace["outcome"] = "near_expiry"
             return "IDLE"
 
         lot_mult = spec.lot_units
@@ -874,6 +903,7 @@ def process_underlying(
 
         if not per_leg:
             log.warning("%s no leg deltas computed — skipping", spec.prefix)
+            trace["outcome"] = "no_priced_legs"
             return "IDLE"
 
         # ── Band: base (ADX regime) x book size x δ direction x escalation ───
@@ -926,6 +956,29 @@ def process_underlying(
             "F": F, "fut": futures.tradingsymbol, "at": now.isoformat(timespec="seconds"),
         }
 
+        trace.update(
+            total_delta=total_delta, band=threshold, n_lots=n_lots, trend=trend,
+            velocity=velocity_confirms, raw_base=_raw_base, adx_mult=_adx_mult,
+            hedges_today=int(hedge_state.get("hedges_today", 0)),
+            last_hedge_at=hedge_state.get("last_hedge_at"),
+            p={
+                "ref_lots": spec.ref_lots, "band_min": spec.band_min, "band_max": spec.band_max,
+                "widen_cap": spec.widen_cap, "cooldown_min": int(spec.cooldown_min),
+                "exponent": getattr(settings, "NG_HEDGE_BAND_EXPONENT", None),
+                "adverse": getattr(settings, "NG_HEDGE_ADVERSE_MULT", None),
+                "favourable": getattr(settings, "NG_HEDGE_FAVOURABLE_MULT", None),
+                "escalation": getattr(settings, "NG_HEDGE_ESCALATION_PCT", None),
+                "freeze_min": getattr(settings, "NG_HEDGE_FREEZE_BEFORE_MIN", 0),
+                "squareoff": getattr(settings, "STRADDLE_SQUAREOFF_TIME", None),
+                "freeze_bypass": getattr(settings, "NG_HEDGE_FREEZE_BYPASS_MULT", None),
+                "cooldown_bypass": getattr(settings, "NG_HEDGE_COOLDOWN_BYPASS_MULT", None),
+                "reversion_skip": bool(getattr(settings, "NG_HEDGE_REVERSION_SKIP", False)),
+                "reversion_override": getattr(settings, "NG_HEDGE_REVERSION_OVERRIDE_MULT", None),
+                "pre_pct": _PRE_HEDGE_DELTA_PCT, "both_pct": _PRE_HEDGE_BOTH_PCT,
+                "imb_thresh": _PRE_HEDGE_IMBALANCE_THRESH, "roll": spec.roll is not None,
+            },
+        )
+
         # ── Circuit breakers ─────────────────────────────────────────────────
         # Freeze near the squareoff: paying a round-trip spread on delta that
         # gets flattened in a few minutes is pure cost.
@@ -945,6 +998,7 @@ def process_underlying(
                         spec.prefix, freeze_min, settings.STRADDLE_SQUAREOFF_TIME,
                         total_delta, threshold,
                     )
+                    trace["outcome"] = "freeze"
                     return "IDLE"
             except ValueError:
                 log.warning("%s [FREEZE] bad STRADDLE_SQUAREOFF_TIME=%r — skipping freeze check",
@@ -961,12 +1015,15 @@ def process_underlying(
                 total_delta=total_delta, band=threshold, now=now,
                 allow_orders=allow_orders,
             )
+            trace.update(vega_result=vg_result, episode_live=episode_live)
             if vg_result == "HEDGED":
                 hedge_state["last_hedge_at"] = now.isoformat()
                 _save_hedge_state(settings, all_state)
+                trace["outcome"] = "vega_hedged"
                 return "HEDGED"
             if vg_result == "DEFERRED":
                 hedge_state["carryover"] = True
+                trace["outcome"] = "vega_deferred"
                 return "DEFERRED"
 
         # Cooldown: one rebalance, then let the move develop before reassessing.
@@ -986,6 +1043,7 @@ def process_underlying(
                     "%s [COOLDOWN] last hedge %.1f min ago (< %d) — holding (δ=%+.0f, band=±%.0f)",
                     spec.prefix, since, cooldown_min, total_delta, threshold,
                 )
+                trace["outcome"] = "cooldown"
                 return "IDLE"
 
         # Opt-in reversion skip: don't trade into a move that is already fading.
@@ -1000,6 +1058,7 @@ def process_underlying(
                 "%s [REVERSION] |δ| shrinking on its own — holding (δ=%+.0f, band=±%.0f)",
                 spec.prefix, total_delta, threshold,
             )
+            trace["outcome"] = "reversion"
             return "IDLE"
 
         # Pre-hedge: act before a full breach when the drift is confirmed as
@@ -1009,6 +1068,7 @@ def process_underlying(
         effective_threshold = threshold
         if abs(total_delta) > _PRE_HEDGE_DELTA_PCT * threshold:
             imbalance = _get_futures_imbalance(kite, fut_full)
+            trace["imbalance"] = imbalance
             # Long δ → need to sell CE: bad if bids dominating (price rising)
             # Short δ → need to sell PE: bad if asks dominating (price falling)
             imbalance_confirms = imbalance is not None and (
@@ -1046,6 +1106,7 @@ def process_underlying(
                 )
 
         if abs(total_delta) <= effective_threshold:
+            trace["outcome"] = "inside_band"
             return "IDLE"
 
         # Single-hedge-per-tick arbitration: another underlying already placed
@@ -1058,6 +1119,7 @@ def process_underlying(
                 "took this tick's hedge slot — will re-run next minute",
                 spec.prefix, total_delta, threshold,
             )
+            trace["outcome"] = "deferred"
             return "DEFERRED"
 
         if episode_live:
@@ -1071,6 +1133,7 @@ def process_underlying(
                 hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
                 hedge_state["last_hedge_at"] = now.isoformat()
                 _save_hedge_state(settings, all_state)
+            trace["outcome"] = "vega_rebalance"
             return res
 
         # First rung: roll deep-ITM losing shorts instead of adding new ones.
@@ -1085,11 +1148,13 @@ def process_underlying(
                 prefix=spec.prefix, now=now,
             )
             if rr is not None and rr.dry_run:
+                trace["outcome"] = "roll_dry_run"
                 return "IDLE"
             if rr is not None and rr.ok:
                 hedge_state["hedges_today"] = int(hedge_state.get("hedges_today", 0)) + 1
                 hedge_state["last_hedge_at"] = now.isoformat()
                 _save_hedge_state(settings, all_state)
+                trace["outcome"] = "hedged:roll"
                 return "HEDGED"
             # None (nothing deep ITM) or every buy-back failed → normal ladder.
 
@@ -1099,6 +1164,7 @@ def process_underlying(
         if not candidates:
             log.warning("%s no existing %s legs to add to — skipping (|δ|=%.0f)",
                         spec.prefix, side, abs(total_delta))
+            trace["outcome"] = "no_side_legs"
             return "IDLE"
         # Nearest-ATM existing leg (smallest |strike − F|)
         candidates.sort(key=lambda x: abs(float(x[1].strike) - F))
@@ -1275,6 +1341,7 @@ def process_underlying(
                 f"  net δ before: {total_delta:+.0f} mmBtu\n"
                 f"  net δ after (est): {projected_delta:+.0f} mmBtu",
             )
+            trace["outcome"] = "dry_run"
             return "IDLE"
 
         # Primary attempt: SELL the deficit-side option (earns premium).
@@ -1491,6 +1558,7 @@ def process_underlying(
                 f"Tried: SELL → BUY opp → futures. All blocked or rejected. "
                 f"Please add margin or hedge manually.",
             )
+            trace["outcome"] = "all_failed"
             return "IDLE"
 
         # Record the hedge: arms the cooldown and widens the band for the rest
@@ -1538,6 +1606,7 @@ def process_underlying(
             f"  hedge #{hedge_state['hedges_today']} today\n"
             f"  order_id: {oid}",
         )
+        trace["outcome"] = "hedged:ladder"
         return "HEDGED"
 
 

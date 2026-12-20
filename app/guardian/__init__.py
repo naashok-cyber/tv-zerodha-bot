@@ -53,20 +53,24 @@ class Intent:
 _DATA_FAILURES = frozenset({
     "kite_unavailable", "positions_failed", "no_future", "f_fetch_failed",
     "f_invalid", "ltp_failed", "no_instrument", "no_priced_legs", "exception",
+    "quote_failed",
 })
+# The band engine handed the tick to vega_guard (its own rule, not yet ported).
+_DELEGATED = frozenset({"vega_hedged", "vega_deferred", "vega_rebalance"})
 _HOLDS = frozenset({
     "disabled", "estop", "session_invalid", "no_legs", "no_options", "feed_dead",
     "freeze", "daily_cap", "cooldown", "below_trigger", "near_expiry", "vega_guard",
+    "inside_band", "reversion", "deferred",
 })
 _ADVANCES = frozenset({"near_neutral", "reverting"})
 # Outcomes where the engine decided to hedge but placed nothing for a reason
 # that is execution, not policy: paper mode, or a roll that only logged.
-_HEDGE_NOT_PLACED = frozenset({"dry_run", "roll_dry_run", "all_failed"})
+_HEDGE_NOT_PLACED = frozenset({"dry_run", "roll_dry_run", "all_failed", "no_side_legs"})
 
 
 def _old_intent(outcome: str) -> tuple[str, str, str | None]:
     """(action, reason, executed tier) for what the old engine did."""
-    if outcome in _DATA_FAILURES:
+    if outcome in _DATA_FAILURES or outcome in _DELEGATED:
         return "UNKNOWN", outcome, None
     if outcome in _HOLDS:
         return "HOLD", outcome, None
@@ -99,10 +103,12 @@ def compare(new: Intent, outcome: str) -> tuple[str, str]:
 def _rules() -> dict[str, Callable[[dict], Intent]]:
     from functools import partial
 
-    from app.guardian import fmove, goldm
+    from app.guardian import band, fmove, goldm
     rules: dict[str, Callable[[dict], Intent]] = {
         book: partial(fmove.decide, spec) for book, spec in fmove.SPECS.items()}
     rules["goldm"] = goldm.decide          # its own module, so a test can swap it
+    rules["ng_band"] = band.decide
+    rules["crudeoilm_band"] = band.decide
     return rules
 
 
@@ -233,4 +239,5 @@ def report(days: int = 10) -> dict:
         streak = b["sessions"][-b["clean_streak"]:] if b["clean_streak"] else []
         b["ready"] = b["clean_streak"] >= 5 and any(s["decisions"] for s in streak)
     return {"books": books,
-            "cutover_order": ["goldm", "silverm", "crudeoilm_fmove", "ng_fmove"]}
+            "cutover_order": ["goldm", "silverm", "crudeoilm_fmove", "crudeoilm_band",
+                              "ng_fmove", "ng_band"]}
