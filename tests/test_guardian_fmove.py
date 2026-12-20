@@ -157,7 +157,7 @@ def test_crude_paper_mode_counts_as_the_same_decision(crude):
 def silver(tmp_path, monkeypatch):
     cfg = Settings(SECRET_KEY="x" * 32, SILVERM_HEDGE_ENABLED=True, DRY_RUN=False,
                    SILVERM_HEDGE_STATE_PATH=str(tmp_path / "s.json"),
-                   NG_HEDGE_FREEZE_BEFORE_MIN=0)
+                   SILVERM_HEDGE_FREEZE_BEFORE_MIN=0)    # its own key since Dec 2026
     sym = "SILVERM26FEB90000CE"
     factory = _factory([(sym, "SILVERM", "CE", 90000.0)])
     px = {"F": 90_000.0}
