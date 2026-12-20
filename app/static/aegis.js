@@ -18,7 +18,8 @@
   const kfmt = (v) => v == null ? '—' : (Math.abs(v) >= 1000 ? signed(v / 1000, 1) + 'K' : signed(v));
 
   const S = { tab: 'now', summary: null, books: null, inbox: null, tape: {}, auto: null,
-              book: null, volScrip: 'NATURALGAS', what: null, horizon: 'today' };
+              book: null, volScrip: 'NATURALGAS', what: null, horizon: 'today',
+              settings: null, limits: [], schedAll: false };
 
   // ── fetch ──────────────────────────────────────────────────────────────────
   async function getJSON(url) {
@@ -28,10 +29,18 @@
     return r.json();
   }
   async function post(url, body, json) {
-    const opt = { method: 'POST', credentials: 'same-origin' };
+    // The /control form routes answer 302 → /control. Following it would
+    // re-render the whole desk for nothing and report a failure if that page
+    // broke, so a redirect is taken as the success it is.
+    const opt = { method: 'POST', credentials: 'same-origin', redirect: 'manual' };
     if (json) { opt.headers = { 'Content-Type': 'application/json' }; opt.body = JSON.stringify(body); }
     else if (body) { opt.body = new URLSearchParams(body); }
     const r = await fetch(url, opt);
+    if (r.type === 'opaqueredirect') {
+      // ...unless it was the login guard bouncing an expired session.
+      await getJSON('/api/me');                     // sends the page to /login and throws if so
+      return null;
+    }
     let data = null;
     try { data = await r.json(); } catch (_) { /* redirects and empty bodies */ }
     if (!r.ok) throw new Error((data && (data.error || data.detail)) || ('HTTP ' + r.status));
@@ -52,7 +61,7 @@
     render();
     if (tab === 'vol') loadVol();
     if (tab === 'autopilot') loadAuto();
-    if (tab === 'books' && S.book) loadTimeline(S.book);
+    if (tab === 'books') { if (S.book) loadTimeline(S.book); booksShell(); loadActivity(); loadFairJobs(); }
   }
   $$('.tabbar button').forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
 
@@ -64,9 +73,12 @@
 
   // ── data loops ─────────────────────────────────────────────────────────────
   async function refresh() {
-    const [sum, books, inbox] = await Promise.allSettled([
-      getJSON('/api/control/summary'), getJSON('/api/payoff/books.json'), getJSON('/api/inbox')]);
+    const [sum, books, inbox, sett, lim] = await Promise.allSettled([
+      getJSON('/api/control/summary'), getJSON('/api/payoff/books.json'), getJSON('/api/app/inbox'),
+      getJSON('/api/app/settings'), getJSON('/control/voice/proxy/pending-orders')]);
     if (sum.status === 'fulfilled') S.summary = sum.value;
+    if (sett.status === 'fulfilled') { S.settings = sett.value; if (S.tab === 'autopilot') paintSettingsTiles(); }
+    if (lim.status === 'fulfilled') S.limits = lim.value.pending_limit_orders || [];
     if (books.status === 'fulfilled') S.books = books.value; else S.booksError = String(books.reason);
     if (inbox.status === 'fulfilled') S.inbox = inbox.value;
     const stop = S.summary && S.summary.emergency_stop;
@@ -96,6 +108,10 @@
       $$('[data-live-f]').forEach((el) => {
         const f = tapeF(el.dataset.liveF);
         if (f) el.textContent = f.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+      });
+      $$('[data-live-c]').forEach((el) => {
+        const r = S.tape[el.dataset.liveC] || {}, c = chg(r.fut || r.spot);
+        if (c != null) { el.textContent = signed(c, 2) + '%'; el.className = 'vt-d num ' + cls(c); }
       });
     };
   }
@@ -136,7 +152,6 @@
     const realised = sm.realized || 0;
     const total = realised + openPnl;
     const lossUsed = sm.max_loss ? Math.min(100, 100 * (sm.today_loss || 0) / sm.max_loss) : 0;
-    const items = (S.inbox && S.inbox.items) || [];
     el.innerHTML = `
       <div class="card hero">
         <div class="muted small">Day P&amp;L · all books</div>
@@ -148,12 +163,8 @@
           <div class="stat"><span>Loss cap</span><b class="num">${Math.round(lossUsed)}%</b></div>
         </div>
       </div>
-      ${items.map((d) => `
-        <div class="card needs">
-          <div class="kicker">NEEDS YOU · ${esc(d.source).toUpperCase()}${d.expires_in_sec ? ' · ' + Math.ceil(d.expires_in_sec / 60) + ' min' : ''}</div>
-          <div style="margin:6px 0 10px">${esc(d.title)}</div>
-          <a class="btn primary" href="/control#inbox" style="display:inline-flex;align-items:center;text-decoration:none">Review</a>
-        </div>`).join('')}
+      ${inboxCards()}
+      <div class="h2">Markets</div>${marketTiles()}
       <div class="h2">Books</div>
       ${books.length ? books.map(([name, b]) => bookRow(name, b)).join('')
         : `<div class="card empty">${S.booksError ? 'Positions unavailable — ' + esc(S.booksError) : 'No open books.'}</div>`}
@@ -162,8 +173,15 @@
         <div class="row"><span>Trades</span><b class="num">${sm.trades_today ?? '—'} / ${sm.max_trades ?? '—'}</b></div>
         <div class="row"><span>Open positions</span><b class="num">${sm.open_positions ?? '—'} / ${sm.max_positions ?? '—'}</b></div>
         <div class="row"><span>Consecutive SLs</span><b class="num">${sm.consec_losses ?? '—'} / ${sm.consec_limit ?? '—'}</b></div>
-      </div>`;
+        ${sessionRow()}
+      </div>
+      ${limitCard()}
+      ${scheduleCard()}`;
     $$('.book', el).forEach((b) => b.addEventListener('click', () => { S.book = b.dataset.book; S.what = null; go('books'); }));
+    $$('[data-mkt]', el).forEach((b) => b.addEventListener('click', () => openMarket(b.dataset.mkt)));
+    wireInbox(el); wireLimits(el);
+    const more = $('#sched-more', el);
+    if (more) more.addEventListener('click', () => { S.schedAll = !S.schedAll; renderNow(); });
   }
   function bookRow(name, b) {
     const g = b.greeks || {};
@@ -180,8 +198,18 @@
   }
 
   // ── BOOKS ──────────────────────────────────────────────────────────────────
+  function booksShell() {
+    const tab = $('#tab-books');
+    if (!$('#books-main', tab)) {
+      tab.innerHTML = `<div id="books-main"></div><div id="fair-jobs"></div>
+        <a class="btn wide link-btn" href="/payoff">What-if builder, roll ideas &amp; margin →</a>
+        <div id="books-act"></div><div style="height:64px"></div>`;
+      loadActivity(); loadFairJobs();
+    }
+    return $('#books-main', tab);
+  }
   function renderBooks() {
-    const el = $('#tab-books');
+    const el = booksShell();
     const books = openBooks();
     if (!books.length) { el.innerHTML = '<div class="h1">Books</div><div class="card empty">No open books.</div>'; return; }
     if (!S.book || !books.find(([n]) => n === S.book)) S.book = books[0][0];
@@ -217,15 +245,20 @@
           <div class="stat"><span>Γ</span><b class="num">${g.gamma != null ? signed(g.gamma, 3) : '—'}</b></div>
         </div>
       </div>
+      ${moveTable(b)}
       <div class="h2">Legs</div>
       <div class="card">${b.legs.map((l) => `<div class="leg">
           <span class="${l.qty < 0 ? 'side-s' : 'side-b'}">${l.qty < 0 ? 'SELL' : 'BUY'} ${Math.abs(l.qty)}</span>
           <span>${esc(l.sym)}<div class="muted small num">avg ${l.avg != null ? l.avg.toFixed(2) : '—'} · mark ${l.mark != null ? l.mark.toFixed(2) : '—'}${l.iv ? ' · IV ' + (l.iv * 100).toFixed(1) + '%' : ''}</div></span>
-          <b class="num ${cls(l.units * (l.mark - (l.avg || 0)))}">${signed(l.units * (l.mark - (l.avg || 0)))}</b></div>`).join('')}
-        <a class="btn wide" style="display:flex;align-items:center;justify-content:center;text-decoration:none" href="/payoff">Adjust at fair price →</a></div>
+          <span class="right"><b class="num ${cls(l.units * (l.mark - (l.avg || 0)))}">${signed(l.units * (l.mark - (l.avg || 0)))}</b>
+            ${/(CE|PE)$/.test(l.sym || '') && l.qty ? `<div><button class="btn mini" data-close-leg="${esc(l.sym)}" aria-label="Close ${esc(l.sym)} at fair price">Close</button></div>` : ''}</span></div>`).join('')}</div>
       <div class="h2">Timeline</div>
       <div class="card" id="timeline"><div class="muted small">Loading…</div></div>`;
     bindChips(el);
+    $$('[data-close-leg]', el).forEach((x) => x.addEventListener('click', () => {
+      const leg = b.legs.find((l) => l.sym === x.dataset.closeLeg);
+      if (leg) closeAtFair(leg);
+    }));
     $$('[data-h]', el).forEach((x) => x.addEventListener('click', () => { S.horizon = x.dataset.h; renderBooks(); loadTimeline(S.book); }));
     $('#what', el).addEventListener('input', (e) => { S.what = +e.target.value; renderBooks(); loadTimeline(S.book, true); });
     loadTimeline(S.book, true);
@@ -345,7 +378,9 @@
     el.innerHTML = `<div class="h1">Volatility</div><div class="muted small">ATM implied vol · sampled every 5 min · no quote cost</div>
       <div class="vt-grid">${tiles}</div>
       <div id="vol-chart"><div class="card empty">Loading…</div></div>
-      <div id="vol-body"></div>`;
+      <div id="vol-body"></div><div id="vol-screen"></div>${probeCard()}
+      <a class="btn wide link-btn" href="/iv-hourly">Full IV-by-hour page →</a><div style="height:64px"></div>`;
+    wireProbe(el); loadScreener();
     $$('[data-v]', el).forEach((b) => b.addEventListener('click', () => { S.volScrip = b.dataset.v; loadVol(); }));
     VOL.forEach(([k]) => ivSeries(k).then((all) => paintTile(k, all)).catch(() => {}));
     renderIvChart();
@@ -441,8 +476,9 @@
         <div class="stat"><span>Range</span><b class="num">${rlo.toFixed(1)}–${rhi.toFixed(1)}%</b></div>
         <div class="stat"><span>Realised vol</span><b class="num">${last.rv == null ? '—' : last.rv.toFixed(1) + '%'}</b></div>
         <div class="stat"><span>IV − RV</span><b class="num">${sg(last.vrp, ' pts')}</b></div>
-      </div></div>`;
+      </div><div id="ivc-agent"></div></div>`;
     wireRange(box);
+    agentCard(scrip);
     // scrub: nearest sample under the finger
     const svg = $('#ivc-svg'), read = $('#ivc-read'), cx = $('#ivc-x'), dot = $('#ivc-dot');
     const at = (ev) => {
@@ -512,7 +548,8 @@
   const knobs = (t) => (t ? t.items.filter((x) => x.unit !== '1/0') : []);
   S.thrOpen = S.thrOpen || {};
   async function loadAuto() {
-    try { S.auto = await getJSON('/api/app/autopilot'); S.autoError = null; } catch (err) { S.autoError = err.message; }
+    const [a] = await Promise.allSettled([getJSON('/api/app/autopilot'), S.settings ? null : loadSettings()]);
+    if (a.status === 'fulfilled') { S.auto = a.value; S.autoError = null; } else S.autoError = a.reason.message;
     renderAuto();
     if (S.scrip && !$('#scrip-sheet').hidden) renderScrip();
   }
@@ -532,7 +569,8 @@
     el.innerHTML = `<div class="h1">Autopilot</div>
       <div class="muted">Tap a scrip to see and change everything it runs.</div>
       <input class="search" id="auto-q" type="search" placeholder="Find a setting — e.g. trigger, roll, wake" value="${esc(S.autoQ || '')}" autocomplete="off">
-      <div id="auto-body"></div><div style="height:64px"></div>`;
+      <div id="auto-body"></div><div id="auto-settings"></div><div style="height:64px"></div>`;
+    paintSettingsTiles();
     const q = $('#auto-q', el);
     q.addEventListener('input', () => { S.autoQ = q.value; renderAutoBody(); });
     if (had) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); }
@@ -616,6 +654,7 @@
     $$('[data-uncut]', body).forEach((b) => b.addEventListener('click', () => cut(b.dataset.uncut, false)));
     $$('[data-thr]', body).forEach((b) => b.addEventListener('click', () => { S.thrOpen[b.dataset.thr] = !S.thrOpen[b.dataset.thr]; renderScrip(); }));
     $$('.stepper', body).forEach(wireStepper);
+    $$('[data-extra]', body).forEach((b) => b.addEventListener('click', () => runExtra(b.dataset.extra, +b.dataset.i)));
     $$('[data-save]', body).forEach((b) => b.addEventListener('click', () => saveThr(b.dataset.save, b.closest('.eng'))));
     $$('[data-reset]', body).forEach((b) => b.addEventListener('click', () => resetThr(b.dataset.reset)));
   }
@@ -627,6 +666,7 @@
     return `<div class="eng${s.on ? ' is-on' : ''}" id="eng-${esc(s.key)}">
       <div class="eng-head"><div><div class="t">${esc(short(s))}</div><div class="s">${esc(txt(s.subtitle))}</div></div>${toggle(s)}</div>
       ${s.conflicts && s.conflicts.length ? `<div class="note warn small">Runs alongside ${esc(s.conflicts.join(', '))}.</div>` : ''}
+      ${extrasHtml(s)}
       ${t ? `<button class="thr" data-thr="${esc(s.key)}" aria-expanded="${open}">
           <span>${items.slice(0, 2).map((x) => `${esc(txt(x.label))} <b>${esc(fmtVal(x, x.value))}</b>`).join(' · ')}${nOvr ? ` <span class="warn small">· ${nOvr} changed</span>` : ''}</span>
           <span class="chev">${open ? '⌃' : '⌄'}</span></button>
@@ -749,6 +789,480 @@
   $('#ask-form').addEventListener('submit', (e) => { e.preventDefault(); const v = $('#ask-input').value.trim(); if (v) { $('#ask-input').value = ''; ask(v); } });
   $$('#ask-chips [data-q]').forEach((c) => c.addEventListener('click', () => ask(c.dataset.q)));
 
+  // ── the rest of the classic desk ───────────────────────────────────────────
+  // Everything /control did that the four tabs did not: inbox answers, live
+  // futures, limit orders, schedule, session, the ±3% table, close-at-fair,
+  // events, order history, the IV screener and probe, agent verdicts, risk
+  // limits, scrip pickers and PAPER/LIVE. TradingView-only pieces (trade mode,
+  // stock mode, the webhook Signals log) stay on the classic desk.
+  const SCRIP_LABEL = { NATURALGAS: 'Natural Gas', CRUDEOILM: 'Crude Oil M', GOLDM: 'Gold M', SILVERM: 'Silver M', NIFTY: 'Nifty', BANKNIFTY: 'Bank Nifty' };
+  const SCRIPS6 = Object.keys(SCRIP_LABEL);
+  const fmtN = (v, d) => v == null || isNaN(v) ? '—' : Number(v).toLocaleString('en-IN', { maximumFractionDigits: d == null ? 2 : d });
+  const hhmm = (iso) => { if (!iso) return '—'; const d = new Date(iso); return isNaN(d) ? String(iso).slice(11, 16) : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  const dmy = (iso) => { if (!iso) return '—'; const d = new Date(iso); return isNaN(d) ? String(iso).slice(0, 10) : `${d.getDate()} ${MO[d.getMonth()]} ${hhmm(iso)}`; };
+
+  // a full-height sheet for whatever needs room
+  function openInfo(title, sub, html, wire) {
+    $('#info-body').innerHTML = `<div class="sheet-head scrip-head"><div><div class="nm">${esc(title)}</div>${sub ? `<div class="muted small">${sub}</div>` : ''}</div>
+      <button class="icon-btn" data-close aria-label="Close">&times;</button></div>${html}`;
+    $('#info-sheet').hidden = false;
+    if (wire) wire($('#info-body'));
+  }
+
+  // ── inbox: answer in place ──
+  async function answer(d, which, btn) {
+    const how = d && d[which];
+    if (!how) return;
+    if (which === 'approve' && d.blocked) { toast(d.blocked); return; }
+    if (which === 'approve' && !confirm(`Approve: ${d.title}?`)) return;
+    btn.disabled = true;
+    try {
+      const body = Object.assign({}, how.fields || {});
+      if (how.kind === 'json') {
+        let r = await post(how.url, body, true);
+        if (how.confirm_first && r && r.confirm_token) { body.confirm_token = r.confirm_token; r = await post(how.url, body, true); }
+      } else {
+        await post(how.url, body);
+      }
+      toast(which === 'approve' ? 'Approved' : 'Rejected');
+    } catch (err) { toast('Not sent: ' + err.message); btn.disabled = false; return; }
+    refresh();
+  }
+  function inboxCards() {
+    const items = (S.inbox && S.inbox.items) || [];
+    return items.map((d, i) => `<div class="card needs">
+      <div class="kicker">NEEDS YOU · ${esc(d.source).toUpperCase()}${d.paper ? ' · PAPER' : ''}${d.expires_in_sec ? ' · ' + Math.ceil(d.expires_in_sec / 60) + ' min' : ''}</div>
+      <div style="margin:6px 0 4px;font-weight:600">${esc(d.title)}</div>
+      ${d.detail ? `<div class="muted small" style="margin-bottom:10px">${esc(d.detail)}</div>` : ''}
+      ${d.blocked ? `<div class="warn small" style="margin-bottom:8px">${esc(d.blocked)}</div>` : ''}
+      <div class="btn-row">${d.approve ? `<button class="btn primary" data-ibx="${i}" data-w="approve"${d.blocked ? ' disabled' : ''}>Approve</button>` : ''}
+        ${d.reject ? `<button class="btn" data-ibx="${i}" data-w="reject">Reject</button>` : ''}</div></div>`).join('');
+  }
+  function wireInbox(el) {
+    const items = (S.inbox && S.inbox.items) || [];
+    $$('[data-ibx]', el).forEach((b) => b.addEventListener('click', () => answer(items[+b.dataset.ibx], b.dataset.w, b)));
+  }
+
+  // ── markets: six live futures ──
+  function chg(q) { return q && q.ltp && q.close ? 100 * (q.ltp / q.close - 1) : null; }
+  function marketTiles() {
+    return `<div class="mkt-grid">${SCRIPS6.map((k) => {
+      const r = S.tape[k] || {}, q = r.fut || r.spot || {}, c = chg(q);
+      return `<button class="mkt" data-mkt="${k}"><span class="vt-n">${VOL_SHORT[k]}${r.open === false ? ' · shut' : ''}</span>
+        <span class="mkt-p num" data-live-f="${k}">${q.ltp ? fmtN(q.ltp) : '—'}</span>
+        <span class="vt-d num ${cls(c)}" data-live-c="${k}">${c == null ? '&nbsp;' : signed(c, 2) + '%'}</span></button>`;
+    }).join('')}</div>`;
+  }
+  let _meta = null, _metaAt = 0;
+  async function tapeMeta() {
+    if (_meta && Date.now() - _metaAt < 60000) return _meta;
+    _meta = await getJSON('/api/tape/meta.json'); _metaAt = Date.now();
+    return _meta;
+  }
+  async function openMarket(k) {
+    const sub = 'live from the tick stream · no quote cost';
+    openInfo(SCRIP_LABEL[k], sub, '<div class="card empty">Loading…</div>');
+    let m = {};
+    try { m = await tapeMeta(); } catch (err) { m = {}; }
+    const r = S.tape[k] || {}, q = r.fut || r.spot || {}, c = (m.contracts || {})[k] || {};
+    const iv = (m.iv || {})[k], of = (m.orderflow || {})[k], hg = (m.hedge || {})[k], evs = (m.events || {})[k] || [];
+    const eng = hg && hg.engines ? Object.entries(hg.engines).filter(([, v]) => v).map(([n]) => n) : [];
+    const html = `
+      <div class="card"><div class="muted small">${esc(c.fut || q.symbol || '')}${c.fut_expiry ? ' · exp ' + esc(c.fut_expiry) : ''}</div>
+        <div class="ivc-now"><span class="big num">${q.ltp ? fmtN(q.ltp) : '—'}</span><span class="num ${cls(chg(q))}">${chg(q) == null ? '' : signed(chg(q), 2) + '%'}</span></div>
+        <div class="grid3">
+          <div class="stat"><span>Bid / ask</span><b class="num small-b">${fmtN(q.bid)} / ${fmtN(q.ask)}</b></div>
+          <div class="stat"><span>High / low</span><b class="num small-b">${fmtN(q.high)} / ${fmtN(q.low)}</b></div>
+          <div class="stat"><span>VWAP</span><b class="num small-b">${fmtN(q.vwap)}</b></div>
+          <div class="stat"><span>Prev close</span><b class="num small-b">${fmtN(q.close)}</b></div>
+          <div class="stat"><span>OI</span><b class="num small-b">${fmtN(q.oi, 0)}</b></div>
+          <div class="stat"><span>ATM IV</span><b class="num small-b">${iv && iv.iv != null ? (iv.iv * 100).toFixed(1) + '%' : '—'}</b></div></div>
+        ${c.next ? `<div class="row small" style="margin-top:8px"><span class="muted">Roll to</span><b>${esc(c.next)}${c.next_expiry ? ' · ' + esc(c.next_expiry) : ''}${r.next && r.next.ltp && q.ltp ? ` · spread ${signed(r.next.ltp - q.ltp, 2)}` : ''}</b></div>` : ''}
+        ${c.opt_expiry ? `<div class="row small"><span class="muted">Options expire</span><b>${esc(c.opt_expiry)}</b></div>` : ''}
+        ${eng.length ? `<div class="row small"><span class="muted">Hedging</span><b>${esc(eng.join(' + '))}${hg.double ? ' · <span class="warn">double</span>' : ''}</b></div>` : ''}</div>
+      ${of ? `<div class="h2">Order flow · today</div><div class="card"><div class="grid3">
+          <div class="stat"><span>Bought</span><b class="num pos small-b">${fmtN(of.buy, 0)}</b></div>
+          <div class="stat"><span>Sold</span><b class="num neg small-b">${fmtN(of.sell, 0)}</b></div>
+          <div class="stat"><span>Net</span><b class="num small-b ${cls(of.delta)}">${signed(of.delta)}</b></div></div>
+          <div class="muted small" style="margin-top:8px">Last 15 min: net <b class="num ${cls(of.recent_delta)}">${signed(of.recent_delta)}</b></div>
+          <a class="btn wide link-btn" href="/orderflow">Footprint chart →</a></div>` : ''}
+      <div class="h2">Events · next 72 h</div><div class="card">${eventRows(evs)}
+        <form class="ev-form" id="ev-form"><input name="title" placeholder="Event, e.g. OPEC meeting" required>
+          <input name="at" type="datetime-local" required><button class="btn primary">Add</button></form>
+        <div class="muted small">EIA and other weekly releases are added automatically. An event added here shows for ${esc(SCRIP_LABEL[k])} only.</div></div>
+      <div class="btn-row" style="margin-top:12px"><button class="btn" data-go-vol="${k}">IV chart</button>${S.books && S.books.books && S.books.books[k] ? `<button class="btn" data-go-book="${k}">Payoff</button>` : ''}</div>`;
+    openInfo(SCRIP_LABEL[k], sub, html, (b) => {
+      $$('[data-ev-del]', b).forEach((x) => x.addEventListener('click', async () => {
+        if (!confirm('Remove this event?')) return;
+        try { await post(`/api/events/${encodeURIComponent(x.dataset.evDel)}/delete`); _meta = null; openMarket(k); } catch (err) { toast(err.message); }
+      }));
+      $('#ev-form', b).addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const f = new FormData(e.target);
+        try { await post('/api/events', { title: f.get('title'), at: f.get('at'), scrips: [k] }, true); toast('Event added'); _meta = null; openMarket(k); }
+        catch (err) { toast('Not added: ' + err.message); }
+      });
+      $$('[data-go-vol]', b).forEach((x) => x.addEventListener('click', () => { $('#info-sheet').hidden = true; S.volScrip = k; go('vol'); }));
+      $$('[data-go-book]', b).forEach((x) => x.addEventListener('click', () => { $('#info-sheet').hidden = true; S.book = k; S.what = null; go('books'); }));
+    });
+  }
+  function eventRows(evs) {
+    if (!evs.length) return '<div class="muted small">Nothing scheduled.</div>';
+    return evs.map((e) => `<div class="row small"><span>${esc(e.title)}<div class="muted">${esc(dmy(e.at))} · ${e.in_min < 0 ? Math.abs(e.in_min) + ' min ago' : e.in_min < 120 ? 'in ' + e.in_min + ' min' : 'in ' + Math.round(e.in_min / 60) + ' h'}</div></span>
+      ${e.kind === 'custom' && e.id ? `<button class="btn" data-ev-del="${esc(e.id)}">Remove</button>` : `<span class="tag">${esc(e.kind)}</span>`}</div>`).join('');
+  }
+
+  // ── limit orders still working ──
+  function limitCard() {
+    const rows = S.limits || [];
+    if (!rows.length) return '';
+    return `<div class="h2">Working limit orders</div><div class="card">${rows.map((o) => `<div class="row">
+      <span><b class="${o.transaction_type === 'SELL' ? 'side-s' : 'side-b'}">${esc(o.transaction_type)} ${esc(o.quantity)}</b> ${esc(o.tradingsymbol)}
+        <div class="muted small num">@ ${fmtN(o.price)} · ${esc(o.placed_at)}${o.dry_run ? ' · paper' : ''}</div></span>
+      <button class="btn danger" data-cancel-order="${o.id}">Cancel</button></div>`).join('')}</div>`;
+  }
+  function wireLimits(el) {
+    $$('[data-cancel-order]', el).forEach((b) => b.addEventListener('click', async () => {
+      if (!confirm('Cancel this limit order?')) return;
+      b.disabled = true;
+      try { await post('/control/voice/proxy/cancel-order', { order_id: +b.dataset.cancelOrder }, true); toast('Order cancelled'); }
+      catch (err) { toast('Not cancelled: ' + err.message); }
+      refresh();
+    }));
+  }
+
+  // ── schedule + session ──
+  function scheduleCard() {
+    const st = S.settings;
+    if (!st) return '';
+    const all = st.schedule || [];
+    const show = S.schedAll ? all : all.filter((e) => e.status === 'next' || e.status === 'later').slice(0, 4);
+    const mark = { off: '<span class="muted">off</span>', done: '<span class="pos">✓</span>', next: '<b class="accent">next</b>', later: '<span class="muted">–</span>' };
+    return `<div class="h2">Today's schedule</div><div class="card">
+      ${st.weekend ? '<div class="warn small">Weekend — markets closed; jobs idle.</div>' : ''}
+      ${show.length ? show.map((e) => `<div class="sched ${e.status}"><span class="num">${esc(e.hhmm)}</span><span>${esc(e.label)}${e.note ? `<span class="muted small"> · ${esc(e.note)}</span>` : ''}</span><span>${mark[e.status] || ''}</span></div>`).join('')
+        : '<div class="muted small">Nothing left today.</div>'}
+      <button class="btn wide" id="sched-more">${S.schedAll ? 'Show only what is left' : `All ${all.length} jobs`}</button></div>`;
+  }
+  function sessionRow() {
+    const s = S.settings && S.settings.session;
+    if (!s) return '';
+    return `<div class="row"><span>Kite session</span><b class="${s.valid ? 'pos' : 'neg'}">${s.valid ? 'Valid' : 'Invalid'}${s.age_hours != null ? ` · ${Number(s.age_hours).toFixed(1)} h old` : ''}</b></div>
+      ${s.valid ? '' : '<a class="btn wide link-btn danger" href="/kite/login">Log in to Kite again</a>'}`;
+  }
+
+  // ── books: ±3% table, close at fair, fair jobs ──
+  function moveTable(b) {
+    const rows = [];
+    for (let i = -6; i <= 6; i++) {
+      const p = i / 2, F = b.S0 * (1 + p / 100), a = bookPnl(b, F, 0), e = bookPnl(b, F, (b.nearest_t || 0) + 1e-9);
+      rows.push(`<tr class="${i === 0 ? 'now' : ''}"><td class="num">${p > 0 ? '+' : p < 0 ? '−' : ''}${Math.abs(p).toFixed(1)}%</td><td class="num">${fmtN(F)}</td>
+        <td class="num ${cls(a)}">${signed(a)}</td><td class="num ${cls(e)}">${signed(e)}</td></tr>`);
+    }
+    return `<div class="h2">If futures move</div><div class="card tbl-card"><table class="tbl"><thead><tr><th>Move</th><th>Futures</th><th>P&amp;L now</th><th>At expiry</th></tr></thead>
+      <tbody>${rows.join('')}</tbody></table></div>`;
+  }
+  async function closeAtFair(leg) {
+    const side = leg.qty < 0 ? 'BUY' : 'SELL';
+    openInfo('Close at fair', esc(leg.sym), '<div class="card empty">Pricing…</div>');
+    let p;
+    try { p = await post('/api/fair/preview', { legs: [{ sym: leg.sym, side, qty: Math.abs(leg.qty) }] }, true); }
+    catch (err) { openInfo('Close at fair', esc(leg.sym), `<div class="card empty">${esc(err.message)}</div>`); return; }
+    const L = (p.legs || [])[0] || {};
+    const blocked = (p.blocked || []).slice();
+    if (!p.token && !blocked.length && !L.fair) blocked.push('no fair value');
+    openInfo('Close at fair', `${esc(side)} ${esc(L.lots || '')} lot${L.lots === 1 ? '' : 's'} · ${esc(leg.sym)}`, `
+      <div class="card"><div class="grid3">
+        <div class="stat"><span>Bid</span><b class="num small-b">${fmtN(L.bid)}</b></div>
+        <div class="stat"><span>Fair</span><b class="num small-b">${fmtN(L.fair)}</b></div>
+        <div class="stat"><span>Ask</span><b class="num small-b">${fmtN(L.ask)}</b></div>
+        <div class="stat"><span>Starts at</span><b class="num small-b">${fmtN(L.start)}</b></div>
+        <div class="stat"><span>${side === 'BUY' ? 'Cap' : 'Floor'}</span><b class="num small-b">${fmtN(L.bound)}</b></div>
+        <div class="stat"><span>Fair IV</span><b class="num small-b">${L.fair_iv ? (L.fair_iv * 100).toFixed(1) + '%' : '—'}</b></div></div>
+        <div class="muted small" style="margin-top:10px">Starts at fair and walks ${p.band_pct != null ? fmtN(p.band_pct, 1) + '% ' : ''}toward the ${side === 'BUY' ? 'cap' : 'floor'} over ${esc(p.max_reprices || '—')} re-prices, ${esc(p.reprice_sec || '—')} s apart, then cancels. ${p.paper ? '<b class="warn">PAPER — simulated.</b>' : ''}</div>
+        ${(p.warnings || []).map((w) => `<div class="warn small" style="margin-top:6px">${esc(w)}</div>`).join('')}
+        ${blocked.map((w) => `<div class="neg small" style="margin-top:6px">Blocked: ${esc(w)}</div>`).join('')}
+        <button class="btn primary wide" id="fair-go"${p.token ? '' : ' disabled'}>Place at fair</button></div>
+      <div class="muted small">Fair = Black-76 at the neighbouring strikes' IV, latest F and days to expiry.</div>`, (b) => {
+      const go2 = $('#fair-go', b);
+      go2.addEventListener('click', async () => {
+        if (!confirm(`${side} ${L.lots} × ${leg.sym} starting at ${fmtN(L.start)}?`)) return;
+        go2.disabled = true;
+        try { const j = await post('/api/fair/execute', { token: p.token }, true); toast('Working: job ' + (j.id || '')); $('#info-sheet').hidden = true; loadFairJobs(); }
+        catch (err) { toast('Not placed: ' + err.message); go2.disabled = false; }
+      });
+    });
+  }
+  async function loadFairJobs() {
+    const box = $('#fair-jobs');
+    if (!box) return;
+    let jobs = [];
+    try { jobs = (await getJSON('/api/fair/jobs.json')).jobs || []; } catch (_) { box.innerHTML = ''; return; }
+    const recent = jobs.slice(-5).reverse();
+    box.innerHTML = recent.length ? `<div class="h2">Fair-price orders</div><div class="card">${recent.map((j) => `<div class="row">
+        <span><b>${esc(j.status)}</b> ${(j.legs || []).map((l) => esc(l.side + ' ' + l.lots + '× ' + l.sym)).join(', ')}
+          <div class="muted small">${esc((j.created_at || '').slice(11, 16))}${j.paper ? ' · paper' : ''}${(j.log || []).length ? ' · ' + esc(j.log[j.log.length - 1]) : ''}</div></span>
+        ${j.status === 'RUNNING' ? `<button class="btn danger" data-job-cancel="${esc(j.id)}">Cancel</button>` : ''}</div>`).join('')}</div>` : '';
+    $$('[data-job-cancel]', box).forEach((b) => b.addEventListener('click', async () => {
+      try { await post(`/api/fair/jobs/${encodeURIComponent(b.dataset.jobCancel)}/cancel`); toast('Cancelling'); } catch (err) { toast(err.message); }
+      loadFairJobs();
+    }));
+  }
+
+  // ── books: order history ──
+  S.actSeg = 'orders'; S.actDays = 1;
+  async function loadActivity() {
+    const box = $('#books-act');
+    if (!box) return;
+    const segs = [['orders', 'Orders'], ['gtts', 'Stops (GTT)'], ['closed', 'Closed']];
+    const days = [[1, 'Today'], [3, '3D'], [7, '7D'], [0, 'All']];
+    box.innerHTML = `<div class="h2">History</div>
+      <div class="chips">${segs.map(([k, l]) => `<button data-seg="${k}" aria-pressed="${k === S.actSeg}">${l}</button>`).join('')}</div>
+      <div class="seg" style="margin-bottom:10px">${days.map(([d, l]) => `<button data-days="${d}" aria-pressed="${d === S.actDays}">${l}</button>`).join('')}</div>
+      <div id="act-body"><div class="card empty">Loading…</div></div>`;
+    $$('[data-seg]', box).forEach((b) => b.addEventListener('click', () => { S.actSeg = b.dataset.seg; loadActivity(); }));
+    $$('[data-days]', box).forEach((b) => b.addEventListener('click', () => { S.actDays = +b.dataset.days; loadActivity(); }));
+    let d;
+    try { d = await getJSON(`/api/app/activity?seg=${S.actSeg}&days=${S.actDays}`); }
+    catch (err) { if ($('#act-body')) $('#act-body').innerHTML = `<div class="card empty">${esc(err.message)}</div>`; return; }
+    if (!$('#act-body')) return;
+    const rows = d.rows || [];
+    let html = '';
+    if (S.actSeg === 'orders') {
+      const tot = rows.reduce((a, r) => a + (r.pnl || 0), 0);
+      html = rows.length ? `<div class="card"><div class="muted small">Closed P&amp;L in window <b class="num ${cls(tot)}">${signed(tot)}</b> · ${rows.length} orders</div>${rows.map((r) => `<div class="leg">
+          <span class="${r.side === 'SELL' ? 'side-s' : 'side-b'}">${esc(r.side)} ${esc(r.lots)}</span>
+          <span>${esc(r.sym)}<div class="muted small num">${esc(dmy(r.t))}${r.entry != null ? ' · in ' + fmtN(r.entry) : ''}${r.sl != null ? ' · SL ' + fmtN(r.sl) : ''}${r.target != null ? ' · tgt ' + fmtN(r.target) : ''}</div></span>
+          <span class="right"><b class="num ${cls(r.pnl)}">${r.pnl != null ? signed(r.pnl) : ''}</b><div><span class="tag${r.status === 'OPEN' ? ' on' : ''}">${esc(r.status)}</span></div></span></div>`).join('')}</div>`
+        : '<div class="card empty">No orders in this window.</div>';
+    } else if (S.actSeg === 'gtts') {
+      html = rows.length ? `<div class="card">${rows.map((r) => `<div class="leg two">
+          <span>${esc(r.sym)}<div class="muted small num">SL ${fmtN(r.sl)} · target ${fmtN(r.target)} · at ${fmtN(r.at)} · ${esc(dmy(r.t))}</div></span>
+          <span class="muted small">${r.kite ? 'Kite ' + esc(r.kite) : ''}</span></div>`).join('')}</div>`
+        : '<div class="card empty">No active stops in this window.</div>';
+    } else {
+      const live = rows.filter((r) => !r.paper), tot = live.reduce((a, r) => a + r.pnl, 0);
+      html = perfCard(d.perf_days || []) + (rows.length ? `<div class="card"><div class="muted small">Live P&amp;L in window <b class="num ${cls(tot)}">${signed(tot)}</b>${rows.length > live.length ? ` · ${rows.length - live.length} paper not counted` : ''}</div>${rows.map((r) => `<div class="leg two">
+          <span>${esc(r.sym)}<div class="muted small">${esc(dmy(r.t))} · ${esc((r.reason || '').replace(/_/g, ' ').toLowerCase())}${r.paper ? ' · paper' : ''}</div></span>
+          <b class="num ${cls(r.pnl)}">${signed(r.pnl)}</b></div>`).join('')}</div>` : '<div class="card empty">Nothing closed in this window.</div>');
+    }
+    $('#act-body').innerHTML = html;
+  }
+  function perfCard(pd) {
+    if (!pd.length) return '';
+    let cum = 0, pk = 0, dd = 0;
+    const eq = pd.map(([, v]) => { cum += v; pk = Math.max(pk, cum); dd = Math.min(dd, cum - pk); return cum; });
+    const wins = pd.filter(([, v]) => v > 0).length;
+    const best = Math.max(...pd.map(([, v]) => v)), worst = Math.min(...pd.map(([, v]) => v));
+    const lo = Math.min(0, ...eq), hi = Math.max(0, ...eq), W = 320, H = 90;
+    const X = (i) => eq.length > 1 ? (i / (eq.length - 1)) * W : W / 2, Y = (v) => H - 4 - ((v - lo) / ((hi - lo) || 1)) * (H - 8);
+    const path = eq.map((v, i) => (i ? 'L' : 'M') + X(i).toFixed(1) + ' ' + Y(v).toFixed(1)).join(' ');
+    return `<div class="card"><div class="row"><span class="muted small">Live P&amp;L · 90 days · by day</span><b class="num ${cls(cum)}">${signed(cum)}</b></div>
+      <svg class="eq" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none"><line x1="0" x2="${W}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" class="zero"/><path d="${path}" class="${cum >= 0 ? 'up' : 'down'}"/></svg>
+      <div class="grid3"><div class="stat"><span>Win days</span><b class="num">${wins}/${pd.length}</b></div>
+        <div class="stat"><span>Best / worst</span><b class="num small-b">${signed(best)} / ${signed(worst)}</b></div>
+        <div class="stat"><span>Drawdown</span><b class="num neg small-b">${signed(dd)}</b></div></div></div>`;
+  }
+
+  // ── vol: agent verdict, screener, probe ──
+  let _recs = null, _recsAt = 0;
+  async function agentCard(scrip) {
+    const box = $('#ivc-agent');
+    if (!box) return;
+    try {
+      if (!_recs || Date.now() - _recsAt > 120000) { _recs = await getJSON('/commodity-agents/recommendations'); _recsAt = Date.now(); }
+    } catch (err) { box.innerHTML = ''; return; }
+    if (!$('#ivc-agent') || S.volScrip !== scrip) return;
+    const r = (_recs.recommendations || {})[scrip], run = (_recs.last_runs || {})[scrip];
+    const noTrade = r && (r.strategy_type === 'NO_TRADE' || r.direction === 'NO_TRADE');
+    const verdict = !r ? 'No verdict yet' : r.risk_vetoed ? 'Vetoed by risk' : noTrade ? 'No trade' : `${esc(r.direction || '')} ${esc((r.strategy_type || '').replace(/_/g, ' ').toLowerCase())}`;
+    const conf = r && r.confidence != null ? Math.round(r.confidence <= 1 ? r.confidence * 100 : r.confidence) : null;
+    box.innerHTML = `<div class="agent"><div class="row"><span><span class="muted small">Agent desk verdict</span><div><b>${verdict}</b>${conf != null ? ` · ${conf}% conf.` : ''}${r && r.suggested_lots ? ` · ${esc(r.suggested_lots)} lot${r.suggested_lots === 1 ? '' : 's'}` : ''}</div></span>
+        <button class="btn" id="agent-run">Run fresh</button></div>
+      ${r && r.headline ? `<div class="small" style="margin-top:4px">${esc(r.headline)}</div>` : ''}
+      ${r && (r.plain_reasons || []).length ? `<ul class="small muted reasons">${r.plain_reasons.slice(0, 3).map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+      <div class="muted small">${r ? 'From ' + esc(dmy(r.created_at)) : ''}${run && run.status && !/sample/i.test(run.status) ? ' · last run ' + esc(String(run.status).toLowerCase()) : ''} · <a href="/commodity-agents/desk">full desk</a></div></div>`;
+    $('#agent-run', box).addEventListener('click', async (e) => {
+      e.target.disabled = true;
+      try { const d = await post('/commodity-agents/run', { commodity: scrip }, true); toast(`Analysis started${d && d.backend ? ' on ' + d.backend : ''} — a few minutes`); }
+      catch (err) { toast(err.message); e.target.disabled = false; }
+    });
+  }
+  S.ivSort = 'ratio';
+  async function loadScreener() {
+    const box = $('#vol-screen');
+    if (!box) return;
+    let d;
+    try { d = await getJSON('/api/iv-screen.json?limit=15&sort=' + S.ivSort); } catch (err) { box.innerHTML = ''; return; }
+    if (!$('#vol-screen')) return;
+    const sorts = [['ratio', 'IV / HV'], ['iv', 'Raw IV'], ['percentile', 'IV %ile']];
+    box.innerHTML = `<div class="h2">F&amp;O IV screener</div><div class="card">
+      ${!d.enabled ? '<div class="warn small" style="margin-bottom:8px">Screener is off — turn on "F&amp;O IV screener" under Autopilot → Programs &amp; protection.</div>' : ''}
+      <div class="seg">${sorts.map(([k, l]) => `<button data-sort="${k}" aria-pressed="${k === S.ivSort}">${l}</button>`).join('')}</div>
+      ${d.rows.length ? `<table class="tbl"><thead><tr><th>Symbol</th><th>ATM IV</th><th>HV20</th><th>IV/HV</th><th>%ile</th></tr></thead><tbody>
+        ${d.rows.map((r) => `<tr><td>${esc(r.underlying)}</td><td class="num">${fmtN(r.atm_iv_pct, 1)}</td><td class="num">${fmtN(r.hv20_pct, 1)}</td>
+          <td class="num ${r.iv_hv_ratio > 1.2 ? 'warn' : ''}">${fmtN(r.iv_hv_ratio, 2)}</td><td class="num">${r.iv_percentile == null ? '—' : fmtN(r.iv_percentile, 0)}</td></tr>`).join('')}</tbody></table>`
+        : '<div class="muted small" style="margin-top:8px">No usable rows yet.</div>'}
+      <div class="muted small" style="margin-top:6px">${d.at ? 'Scan ' + esc(dmy(d.at)) + ' · ' : ''}${d.usable}/${d.scanned} usable · IV/HV above 1 = options price more movement than delivered.</div></div>`;
+    $$('[data-sort]', box).forEach((b) => b.addEventListener('click', () => { S.ivSort = b.dataset.sort; loadScreener(); }));
+  }
+  function probeCard() {
+    return `<div class="h2">Ad-hoc IV probe</div><div class="card"><form id="probe-form" class="probe">
+      <input name="symbol" placeholder="Any F&amp;O symbol, e.g. RELIANCE" autocapitalize="characters" required value="${esc(S.probeSym || '')}">
+      <div class="probe-row"><select name="days"><option value="7">7 days</option><option value="14">14 days</option><option value="30" selected>30 days</option><option value="45">45 days</option></select>
+      <select name="strikes"><option value="3">ATM ±3</option><option value="5" selected>ATM ±5</option><option value="8">ATM ±8</option></select>
+      <button class="btn primary">Fetch IV</button></div></form>
+      <div class="muted small">5-min BSM IV, dynamic ATM. First run for a symbol takes 30–60 s; results cache 30 min.</div>
+      <div id="probe-out"></div></div>`;
+  }
+  function wireProbe(el) {
+    const f = $('#probe-form', el);
+    if (!f) return;
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = Object.fromEntries(new FormData(f));
+      S.probeSym = String(v.symbol || '').trim().toUpperCase();
+      try { const j = await post('/api/iv-adhoc', { symbol: S.probeSym, days: +v.days, strikes: +v.strikes }, true); pollProbe(j.key); }
+      catch (err) { $('#probe-out').innerHTML = `<div class="neg small">${esc(err.message)}</div>`; }
+    });
+    if (S.probeKey) pollProbe(S.probeKey);
+  }
+  async function pollProbe(key) {
+    S.probeKey = key;
+    const out = $('#probe-out');
+    if (!out) return;
+    let j;
+    try { j = await getJSON('/control/iv-adhoc/status.json?key=' + encodeURIComponent(key)); }
+    catch (err) { out.innerHTML = `<div class="neg small">${esc(err.message)}</div>`; S.probeKey = null; return; }
+    if (j.has_plot) {
+      const stats = j.stats && typeof j.stats === 'object' ? Object.entries(j.stats).filter(([, v]) => typeof v !== 'object').slice(0, 9) : [];
+      out.innerHTML = `<img class="probe-img" alt="IV over time for ${esc(j.symbol)}" src="/control/iv-adhoc/plot.png?key=${encodeURIComponent(key)}">
+        ${stats.length ? `<div class="grid3">${stats.map(([k, v]) => `<div class="stat"><span>${esc(k.replace(/_/g, ' '))}</span><b class="num small-b">${esc(typeof v === 'number' ? fmtN(v) : v)}</b></div>`).join('')}</div>` : ''}
+        <a class="muted small" href="/control/iv-adhoc/data.csv?key=${encodeURIComponent(key)}">Download CSV</a>`;
+      return;
+    }
+    if (j.error || /error|fail/i.test(j.status || '')) { out.innerHTML = `<div class="neg small">${esc(j.error || j.status)}</div>`; S.probeKey = null; return; }
+    out.innerHTML = `<div class="muted small">${esc(j.symbol)} · ${esc(j.progress || j.status || 'working')}…</div>`;
+    setTimeout(() => { if (S.probeKey === key && $('#probe-out')) pollProbe(key); }, 3000);
+  }
+
+  // ── autopilot: account, risk limits, scrip pickers ──
+  function settingsTiles() {
+    const st = S.settings;
+    const ovr = st ? st.risk.filter((r) => r.overridden).length : 0;
+    const cap = st ? (st.risk.find((r) => r.key === 'max_daily_loss') || {}).value : null;
+    return `<div class="h2">Account &amp; limits</div><div class="scrip-grid">
+      <button class="scrip" data-set="account" style="--c:#4F8CFF"><span class="nm">Account</span>
+        <span class="ct">${st ? (st.paper ? 'PAPER' : 'LIVE') : '…'}</span>
+        <span class="tags"><span class="tag ${st && st.session.valid ? 'on' : 'warn'}">Kite ${st && st.session.valid ? 'OK' : 'check'}</span></span><span class="chev">›</span></button>
+      <button class="scrip" data-set="risk" style="--c:#FF5A5F"><span class="nm">Risk limits</span>
+        <span class="ct num">${cap != null ? inr(cap) : '…'}<small> loss cap</small></span>
+        <span class="tags">${ovr ? `<span class="tag warn">${ovr} changed</span>` : '<span class="tag">defaults</span>'}</span><span class="chev">›</span></button>
+      <button class="scrip" data-set="scrips" style="--c:#2FBF71"><span class="nm">Scrip selection</span>
+        <span class="ct num">${st ? st.ema.active.length + st.orderflow.active.length : '…'}<small> picked</small></span>
+        <span class="tags"><span class="tag">EMA analyzer · order flow</span></span><span class="chev">›</span></button>
+    </div>`;
+  }
+  function paintSettingsTiles() {
+    const box = $('#auto-settings');
+    if (!box) return;
+    box.innerHTML = settingsTiles();
+    $$('[data-set]', box).forEach((b) => b.addEventListener('click', () => openSetting(b.dataset.set)));
+  }
+  async function loadSettings() {
+    try { S.settings = await getJSON('/api/app/settings'); } catch (_) { /* keep the last copy */ }
+    return S.settings;
+  }
+  function openSetting(which) {
+    const st = S.settings;
+    if (!st) { toast('Settings still loading'); return; }
+    if (which === 'risk') {
+      const ew = st.entry_window;
+      openInfo('Risk limits', 'same values as the classic desk · guard new entries', `
+        <form id="risk-form"><div class="card">${st.risk.map((r) => `<label class="field"><span>${esc(r.label)}${r.overridden ? `<span class="warn small"> · changed, default ${fmtN(r.default)}</span>` : ''}</span>
+            <span class="ctl"><input type="number" inputmode="decimal" step="any" name="${esc(r.key)}" value="${r.value == null ? '' : r.value}"><span class="unit">${esc(r.unit)}</span></span></label>`).join('')}
+          <label class="field"><span>Entry window</span><span class="ctl"><input type="time" name="entry_window_start" value="${esc(ew.start)}"><span class="unit">to</span><input type="time" name="entry_window_end" value="${esc(ew.end)}"></span></label>
+          <label class="field"><span>Block SELL entries on expiry day</span><span class="ctl"><select name="no_entry_on_expiry_day"><option value="1"${ew.no_entry_on_expiry_day ? ' selected' : ''}>Yes</option><option value="0"${ew.no_entry_on_expiry_day ? '' : ' selected'}>No</option></select></span></label></div>
+          <button class="btn primary wide" id="risk-save" disabled>Save</button>
+          <button class="btn wide" type="button" id="risk-reset">Reset all to .env defaults</button></form>`, (b) => {
+        const f = $('#risk-form', b), save = $('#risk-save', b);
+        const dirty = new Set();
+        $$('input,select', f).forEach((i) => { const mark = () => { dirty.add(i.name); save.disabled = false; }; i.addEventListener('input', mark); i.addEventListener('change', mark); });
+        f.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const body = {};
+          dirty.forEach((n) => { body[n] = f.elements[n].value; });
+          try { await post('/control/risk', body); toast('Risk limits saved'); } catch (err) { toast('Not saved: ' + err.message); }
+          await loadSettings(); openSetting('risk'); refresh();
+        });
+        $('#risk-reset', b).addEventListener('click', async () => {
+          if (!confirm('Put every risk limit back to its .env default?')) return;
+          try { await post('/control/risk', { reset: '1' }); toast('Back to defaults'); } catch (err) { toast(err.message); }
+          await loadSettings(); openSetting('risk'); refresh();
+        });
+      });
+    } else if (which === 'scrips') {
+      const chips = (kind, url) => st[kind].allowed.map((s) => `<button data-pick="${esc(s)}" data-url="${url}" aria-pressed="${st[kind].active.includes(s)}">${esc(s)}</button>`).join('');
+      openInfo('Scrip selection', 'which scrips each program watches', `
+        <div class="card"><b>EMA analyzer</b><div class="muted small">1-min EMA crossover → long CE/PE. Its on/off is under Programs &amp; protection.</div>
+          <div class="chips wrap">${chips('ema', '/control/ema-analyzer/underlyings')}</div></div>
+        <div class="card"><b>Order-flow recorder</b><div class="muted small">Bid×ask footprint off the tick stream, no quote cost. On/off is under Programs &amp; protection.</div>
+          <div class="chips wrap">${chips('orderflow', '/control/orderflow/symbols')}</div></div>`, (b) => {
+        $$('[data-pick]', b).forEach((x) => x.addEventListener('click', async () => {
+          x.disabled = true;
+          try { await post(x.dataset.url, { symbol: x.dataset.pick }); } catch (err) { toast(err.message); }
+          await loadSettings(); openSetting('scrips');
+        }));
+      });
+    } else {
+      const target = st.paper ? 'LIVE' : 'PAPER';
+      openInfo('Account', '', `
+        <div class="card">${sessionRow()}<a class="btn wide link-btn" href="/kite/login">Re-login to Kite</a></div>
+        <div class="card"><div class="row"><span>Trading mode</span><b class="${st.paper ? 'warn' : 'pos'}">${st.paper ? 'PAPER' : 'LIVE'}</b></div>
+          ${st.live_allowed || !st.paper ? `<button class="btn wide ${target === 'LIVE' ? 'danger' : ''}" id="mode-flip">Switch to ${target}</button>
+            <div class="muted small" style="margin-top:6px">Refused while the broker shows any open leg. Rows already open keep the mode they were placed in.</div>`
+            : '<div class="muted small">This instance is paper-only — set in its .env, not here.</div>'}</div>
+        <div class="card"><div class="row"><span>Voice &amp; quick-trade channel</span><b id="voice-st">…</b></div>
+          <button class="btn wide" id="voice-flip" disabled>Toggle</button>
+          <div class="muted small" style="margin-top:6px">Ask uses this channel to turn a sentence into an order preview.</div></div>`, async (b) => {
+        const mf = $('#mode-flip', b);
+        if (mf) mf.addEventListener('click', async () => {
+          const typed = prompt(`Type ${target} to switch the bot to ${target}.`);
+          if (typed == null) return;
+          if (typed.trim().toUpperCase() !== target) { toast('Not switched — the word did not match'); return; }
+          try { await post('/control/paper-mode/toggle', { confirm: target }); toast('Now ' + target); }
+          catch (err) { toast('Refused: ' + err.message); }
+          await loadSettings(); refresh(); openSetting('account');
+        });
+        const vs = $('#voice-st', b), vf = $('#voice-flip', b);
+        const paint = (d) => {
+          const on = d && typeof d.voice_channel_enabled === 'boolean' ? d.voice_channel_enabled : null;
+          vs.textContent = on == null ? 'unknown' : on ? 'ON' : 'OFF'; vs.className = on ? 'pos' : 'muted';
+          vf.disabled = false; vf.textContent = on ? 'Turn off' : 'Turn on';
+        };
+        try { paint(await getJSON('/control/voice/proxy/status')); } catch (err) { vs.textContent = 'unavailable'; }
+        vf.addEventListener('click', async () => { vf.disabled = true; try { paint(await post('/control/voice/proxy/toggle', null, true)); } catch (err) { toast(err.message); vf.disabled = false; } });
+      });
+    }
+  }
+  // the buttons a desk row carried beside its on/off
+  function extrasHtml(s) {
+    if (!s.extras || !s.extras.length) return '';
+    return `<div class="extras"><div class="btn-row">${s.extras.map((x, i) => `<button class="btn" data-extra="${esc(s.key)}" data-i="${i}">${esc(x.label)}${x.value ? `: <b>${esc(x.value)}</b>` : ''}${x.kind === 'cycle' ? ' ⟳' : ''}</button>`).join('')}</div>
+      ${s.extras.filter((x) => x.note).map((x) => `<div class="muted small">${esc(x.note)}</div>`).join('')}</div>`;
+  }
+  async function runExtra(key, i) {
+    const s = scrips().flatMap((sc) => sc.switches).find((x) => x.key === key);
+    const x = s && s.extras && s.extras[i];
+    if (!x) return;
+    const q = x.kind === 'cycle' ? `Change ${short(s)} ${x.label.toLowerCase()} from ${x.value} to ${x.next || 'the next one'}?`
+      : x.kind === 'toggle' ? `Turn ${x.label} ${x.value === 'ON' ? 'OFF' : 'ON'}?` : `${x.label} — ${short(s)}?`;
+    if (!confirm(q)) return;
+    try { await post(x.url); toast('Done'); } catch (err) { toast(err.message); }
+    await loadAuto();
+    if (!$('#scrip-sheet').hidden) renderScrip();
+  }
+
   // ── sheets + safety ────────────────────────────────────────────────────────
   function openSheet(id) { $(id).hidden = false; }
   $$('.sheet').forEach((s) => s.addEventListener('click', (e) => { if (e.target === s || e.target.hasAttribute('data-close')) s.hidden = true; }));
@@ -759,7 +1273,7 @@
     const used = sm.max_loss ? Math.min(100, 100 * (sm.today_loss || 0) / sm.max_loss) : 0;
     $('#safety-body').innerHTML = `
       <div class="row"><span>Mode</span><b>${sm.paper ? 'PAPER' : 'LIVE'}</b></div>
-      <div class="muted small">${S.me && !S.me.live_allowed ? 'This instance is paper-only — set in its .env, not here.' : 'Mode changes on the classic desk, and only while the broker book is flat.'}</div>
+      <div class="muted small">${S.me && !S.me.live_allowed ? 'This instance is paper-only — set in its .env, not here.' : 'Switch PAPER / LIVE under Autopilot → Account; it is refused while any leg is open.'}</div>
       <div class="row" style="margin-top:8px"><span>Daily loss cap</span><b class="num">${inr(sm.today_loss)} of ${inr(sm.max_loss)}</b></div>
       <div class="meter"><i style="width:${used}%;background:${used > 75 ? 'var(--neg)' : 'var(--pos)'}"></i></div>`;
     $('#estop-btn').textContent = sm.emergency_stop ? 'Resume new entries' : 'Stop all new entries';

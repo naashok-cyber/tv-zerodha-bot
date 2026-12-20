@@ -3253,6 +3253,34 @@ async def api_inbox(
     })
 
 
+@app.get("/api/app/inbox")
+async def aegis_inbox(
+    _: None = Depends(_auth_guard),
+    session: Session = Depends(get_db_session),
+) -> JSONResponse:
+    """The queue with its answers, for /app to approve or reject in place.
+
+    Separate from /api/inbox on purpose: that one is polled by the badge on
+    every page and carries no confirm tokens. This is fetched only by the app
+    that renders the buttons, the same thing /control does server-side.
+    """
+    items = inbox.collect(session)
+    return JSONResponse({
+        "count": len(items),
+        "expiring": sum(1 for d in items if d.expiring),
+        "items": [{"key": d.key, "source": d.source, "title": d.title,
+                   "expires_in_sec": d.expires_in_sec, "detail": d.detail,
+                   "blocked": d.blocked, "paper": d.paper,
+                   "approve": _decide_json(d.approve), "reject": _decide_json(d.reject)}
+                  for d in items],
+    }, headers={"Cache-Control": "no-store"})
+
+
+def _decide_json(dec: "inbox.Decide") -> dict:
+    return {"kind": dec.kind, "url": dec.url, "fields": dict(dec.fields),
+            "confirm_first": dec.confirm_first}
+
+
 @app.get("/book")
 async def book_page(
     session: Session = Depends(get_db_session),
@@ -3764,6 +3792,30 @@ def _todays_schedule(settings: Settings) -> tuple[str, str]:
     Returns (rail_html, next_label) where next_label describes the first
     upcoming enabled job ("NATURALGAS straddle ×1 in 41m") or "" if none left.
     """
+    entries, next_label, weekend_day = _schedule_entries(settings)
+    rows: list[str] = []
+    for e in entries:
+        cls, status = {"off": ("r-off", "off"), "done": ("r-done", "&#x2713;"),
+                       "next": ("r-next", "&#x25CF; next")}.get(e["status"], ("", "&ndash;"))
+        note_html = f" <span style='color:#AEAEB2'>&middot; {e['note']}</span>" if e["note"] else ""
+        rows.append(
+            f"<li class='{cls}' data-t='{e['t']}' data-en='{1 if e['enabled'] else 0}'>"
+            f"<span class='rt'>{e['hhmm']}</span>"
+            f"<span class='re'>{e['label']}{note_html}</span>"
+            f"<span class='rs'>{status}</span></li>"
+        )
+    weekend = (
+        "<li><span class='rt'></span><span class='re' style='color:#C93400'>"
+        "Weekend &mdash; markets closed; cron jobs idle</span><span class='rs'></span></li>"
+        if weekend_day else ""
+    )
+    return "<ul class='rail'>" + weekend + "".join(rows) + "</ul>", next_label
+
+
+def _schedule_entries(settings: Settings) -> tuple[list[dict], str, bool]:
+    """Today's automated jobs, in time order, each with its status
+    (off / done / next / later). Labels and notes are HTML fragments.
+    Returns (entries, next_label, is_weekend)."""
     from app import switches as _sw
     from app.window_straddle import WINDOW_STRADDLE_CFG
 
@@ -3806,34 +3858,24 @@ def _todays_schedule(settings: Settings) -> tuple[str, str]:
     items.sort(key=lambda it: (it[0], it[2]))
     now_m = now.hour * 60 + now.minute
 
-    rows: list[str] = []
+    entries: list[dict] = []
     next_label = ""
     for t, hhmm, label, enabled, note in items:
         if not enabled:
-            cls, status = "r-off", "off"
+            status = "off"
         elif t <= now_m:
-            cls, status = "r-done", "&#x2713;"
+            status = "done"
         elif not next_label:
-            cls, status = "r-next", "&#x25CF; next"
+            status = "next"
             dt_min = t - now_m
             plain = label.replace("&times;", "×")
             next_label = (f"{plain} in {dt_min // 60}h {dt_min % 60:02d}m"
                           if dt_min >= 60 else f"{plain} in {dt_min}m")
         else:
-            cls, status = "", "&ndash;"
-        note_html = f" <span style='color:#AEAEB2'>&middot; {note}</span>" if note else ""
-        rows.append(
-            f"<li class='{cls}' data-t='{t}' data-en='{1 if enabled else 0}'>"
-            f"<span class='rt'>{hhmm}</span>"
-            f"<span class='re'>{label}{note_html}</span>"
-            f"<span class='rs'>{status}</span></li>"
-        )
-    weekend = (
-        "<li><span class='rt'></span><span class='re' style='color:#C93400'>"
-        "Weekend &mdash; markets closed; cron jobs idle</span><span class='rs'></span></li>"
-        if today_wd >= 5 else ""
-    )
-    return "<ul class='rail'>" + weekend + "".join(rows) + "</ul>", next_label
+            status = "later"
+        entries.append({"t": t, "hhmm": hhmm, "label": label, "enabled": enabled,
+                        "note": note, "status": status})
+    return entries, next_label, today_wd >= 5
 
 
 def _switch_rows(settings: Settings, extras: dict[str, str] | None = None) -> str:
@@ -5439,6 +5481,43 @@ async def aegis_update_tunables(
     return JSONResponse({"applied": applied, "tunables": _tunables_json(settings, slug)})
 
 
+def _next_mode(modes: tuple[str, ...], current: str) -> str:
+    """What one tap of a cycle button moves to — same rule as the state cyclers."""
+    return modes[(modes.index(current) + 1) % len(modes)] if current in modes else modes[0]
+
+
+def _switch_extras(key: str, settings: Settings) -> list[dict]:
+    """The buttons a /control row carries beside its on/off: mode cycles,
+    resets and the GOLDM tier toggles. Each posts to the existing route."""
+    if key == "silverm_fastmove":
+        cur = state.get_silverm_fastmove_mode(settings.SILVERM_FASTMOVE_MODE)
+        return [{"label": "Mode", "value": cur, "next": _next_mode(state._SILVERM_FASTMOVE_MODES, cur),
+                 "url": "/control/silverm-fastmove/mode", "kind": "cycle",
+                 "note": "ALERT only messages; AUTO δ-neutralizes"},
+                {"label": "Reset today's fires", "url": "/control/silverm-fastmove/reset", "kind": "action"}]
+    if key == "goldm_fastmove":
+        cur = state.get_goldm_fastmove_mode(settings.GOLDM_FASTMOVE_MODE)
+        return [{"label": "Mode", "value": cur, "next": _next_mode(state._GOLDM_FASTMOVE_MODES, cur),
+                 "url": "/control/goldm-fastmove/mode", "kind": "cycle",
+                 "note": "ALERT only messages; AUTO squares off the shorts"},
+                {"label": "Reset today's fires", "url": "/control/goldm-fastmove/reset", "kind": "action"}]
+    if key == "goldm_hedge":
+        t2 = state.is_goldm_hedge_fallback_fut_enabled(settings.GOLDM_HEDGE_FALLBACK_FUT_ENABLED)
+        t3 = state.is_goldm_hedge_fallback_buyopt_enabled(settings.GOLDM_HEDGE_FALLBACK_BUYOPT_ENABLED)
+        return [{"label": "Tier 2 · BUY option", "value": "ON" if t3 else "OFF",
+                 "url": "/control/goldm-hedge/fallback-buyopt/toggle", "kind": "toggle"},
+                {"label": "Tier 3 · futures", "value": "ON" if t2 else "OFF",
+                 "url": "/control/goldm-hedge/fallback-fut/toggle", "kind": "toggle"}]
+    if key == "straddle_defense":
+        from app.straddle_defense import effective_mode as _sd_eff
+        mode = state.get_straddle_defense_mode(settings.STRADDLE_DEFENSE_MODE)
+        eff = _sd_eff(settings)
+        return [{"label": "Mode", "value": mode, "next": _next_mode(state._SD_MODES, mode),
+                 "url": "/control/straddle-defense/mode", "kind": "cycle",
+                 "note": "" if eff == mode else f"acting as {eff} — AUTO is armed only in .env"}]
+    return []
+
+
 @app.get("/api/app/autopilot")
 async def aegis_autopilot(_: None = Depends(_auth_guard),
                           settings: Settings = Depends(get_current_settings)) -> JSONResponse:
@@ -5452,6 +5531,13 @@ async def aegis_autopilot(_: None = Depends(_auth_guard),
         slug = sw.tunables_slug if sw else None
         if slug:
             r["tunables"] = _tunables_json(settings, slug)
+        try:
+            extras = _switch_extras(r["key"], settings)
+        except Exception:
+            log.exception("[aegis] extras for %s failed", r["key"])
+            extras = []
+        if extras:
+            r["extras"] = extras
     try:
         guard = authority.status()
     except Exception:
@@ -5493,6 +5579,176 @@ async def aegis_hedges(days: int = 7, _: None = Depends(_auth_guard)) -> JSONRes
                          "orders": sum(r["orders"] for r in rows),
                          "fills": sum(r["fills"] for r in rows),
                          "realized": round(sum(r["realized"] for r in rows), 2)})
+
+
+# ── /app: the rest of the classic desk, as JSON ─────────────────────────────
+# Everything below feeds a part of /control that the phone app now shows
+# itself. They read the same state getters and tables those pages read, and
+# change nothing: every write still goes to the route /control posts to.
+
+# (form field, label, unit, state getter, Settings attr, scale shown → stored)
+_RISK_FIELDS: tuple[tuple[str, str, str, str, str, float], ...] = (
+    ("max_daily_loss", "Max daily loss", "₹", "get_max_daily_loss", "MAX_DAILY_LOSS_ABS", 1),
+    ("max_trades_per_day", "Max trades / day", "trades", "get_max_trades_per_day", "MAX_TRADES_PER_DAY", 1),
+    ("max_open_positions", "Max open positions", "positions", "get_max_open_positions", "MAX_OPEN_POSITIONS", 1),
+    ("consecutive_losses_limit", "Consecutive-loss limit", "losses", "get_consecutive_losses_limit",
+     "CONSECUTIVE_LOSSES_LIMIT", 1),
+    ("daily_profit_target", "Daily profit target", "₹", "get_daily_profit_target", "DAILY_PROFIT_TARGET", 1),
+    ("max_lots", "Max lots / trade", "lots", "get_max_lots", "MAX_LOTS_PER_TRADE", 1),
+    ("capital_per_trade", "Capital / trade", "₹", "get_capital_per_trade", "CAPITAL_PER_TRADE", 1),
+    ("sl_pct", "Stop-loss (options)", "%", "get_sl_pct", "SL_PREMIUM_PCT", 100),
+    ("rr_ratio", "Reward : risk", "×", "get_rr_ratio", "RR_RATIO", 1),
+    ("sell_options_profit_pct", "Sell-options profit", "%", "get_sell_options_profit_pct",
+     "SELL_OPTIONS_PROFIT_PCT", 100),
+    ("adx_threshold", "ADX threshold (range sell)", "ADX", "get_adx_threshold", "ADX_THRESHOLD", 1),
+)
+
+
+def _plain(html_text: str) -> str:
+    import html as _html
+    return _html.unescape(re.sub(r"<[^>]+>", "", html_text or ""))
+
+
+@app.get("/api/app/settings")
+async def aegis_settings(
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+) -> JSONResponse:
+    """Schedule, broker session, risk limits and scrip pickers for /app."""
+    from app import instance as _instance
+    entries, next_label, weekend = _schedule_entries(settings)
+    try:
+        info = get_session_manager().get_token_info()
+        sess = {"valid": bool(info.get("is_valid")), "age_hours": info.get("age_hours")}
+    except Exception as exc:
+        sess = {"valid": False, "age_hours": None, "error": str(exc)[:120]}
+    if not isinstance(sess.get("age_hours"), (int, float)):
+        sess["age_hours"] = None
+    risk = []
+    for key, label, unit, getter, attr, scale in _RISK_FIELDS:
+        default = getattr(settings, attr, None)
+        value = getattr(state, getter)(default)
+        risk.append({"key": key, "label": label, "unit": unit,
+                     "value": None if value is None else round(float(value) * scale, 4),
+                     "default": None if default is None else round(float(default) * scale, 4),
+                     "overridden": value != default})
+    win_s = state.get_entry_window_start(settings.ENTRY_WINDOW_START)
+    win_e = state.get_entry_window_end(settings.ENTRY_WINDOW_END)
+    no_exp = state.get_no_entry_on_expiry_day(settings.NO_ENTRY_ON_EXPIRY_DAY)
+    return JSONResponse({
+        "schedule": [{**e, "label": _plain(e["label"]), "note": _plain(e["note"])} for e in entries],
+        "next_label": next_label, "weekend": weekend,
+        "session": sess,
+        "paper": _dry_run(settings), "live_allowed": _instance.live_allowed(settings),
+        "risk": risk,
+        "entry_window": {"start": win_s, "end": win_e, "no_entry_on_expiry_day": bool(no_exp)},
+        "ema": {"active": state.get_ema_analyzer_underlyings(settings.EMA_ANALYZER_UNDERLYINGS),
+                "allowed": list(settings.EMA_ANALYZER_ALLOWED_UNDERLYINGS)},
+        "orderflow": {"active": state.get_orderflow_symbols(settings.ORDERFLOW_SYMBOLS),
+                      "allowed": list(settings.ORDERFLOW_ALLOWED_SYMBOLS)},
+        "fair_exec_live": bool(getattr(settings, "FAIR_EXEC_LIVE_ENABLED", False)),
+    })
+
+
+@app.get("/api/app/activity")
+async def aegis_activity(
+    session: Session = Depends(get_db_session),
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+    seg: str = Query(default="orders"),
+    days: int = Query(default=1, ge=0, le=365),
+) -> JSONResponse:
+    """The Book's Orders / GTTs / Closed segments as rows (no webhook Signals)."""
+    since = datetime.now(IST) - timedelta(days=days) if days > 0 else None
+    out: dict[str, Any] = {"seg": seg, "days": days, "rows": []}
+    if seg == "orders":
+        q = (session.query(Order, Position, Gtt, ClosedTrade)
+             .outerjoin(Position, Position.order_id == Order.id)
+             .outerjoin(Gtt, Gtt.order_id == Order.id)
+             .outerjoin(ClosedTrade, ClosedTrade.position_id == Position.id))
+        if since:
+            q = q.filter(Order.placed_at >= since)
+        for o, pos, g, ct in q.order_by(Order.placed_at.desc()).limit(200).all():
+            if ct is not None:
+                status = ct.exit_reason or "CLOSED"
+            elif o.status == "DRY_RUN":
+                status = "PAPER"
+            elif o.status in ("PENDING", "COMPLETE"):
+                status = "OPEN"
+            else:
+                status = o.status
+            out["rows"].append({
+                "t": o.placed_at.isoformat() if o.placed_at else None,
+                "sym": o.tradingsymbol, "side": o.transaction_type,
+                "lots": (pos.quantity // pos.lot_size) if (pos and pos.lot_size) else (o.quantity or 0),
+                "entry": pos.entry_premium if pos else None,
+                "sl": g.sl_trigger if g else None, "target": g.target_trigger if g else None,
+                "pnl": ct.pnl if ct else None, "status": status, "paper": bool(o.dry_run)})
+    elif seg == "gtts":
+        q = session.query(Gtt).filter(Gtt.status == "ACTIVE")
+        if since:
+            q = q.filter(Gtt.placed_at >= since)
+        rows = q.order_by(Gtt.placed_at.desc()).limit(200).all()
+        live: dict[int, str] = {}
+        if rows and not _dry_run(settings):
+            try:
+                live = {g["id"]: g["status"] for g in get_session_manager().get_kite().get_gtts()}
+            except Exception as exc:
+                log.warning("app activity: live GTTs unavailable: %s", exc)
+        for g in rows:
+            out["rows"].append({
+                "t": g.placed_at.isoformat() if g.placed_at else None, "sym": g.tradingsymbol,
+                "sl": g.sl_trigger, "target": g.target_trigger, "at": g.last_price_at_placement,
+                "status": g.status, "kite": live.get(g.kite_gtt_id) if g.kite_gtt_id else None})
+    elif seg == "closed":
+        q = session.query(ClosedTrade)
+        if since:
+            q = q.filter(ClosedTrade.closed_at >= since)
+        for r in q.order_by(ClosedTrade.closed_at.desc()).limit(200).all():
+            out["rows"].append({"t": r.closed_at.isoformat() if r.closed_at else None,
+                                "sym": r.tradingsymbol, "pnl": r.pnl or 0,
+                                "reason": r.exit_reason, "paper": bool(r.dry_run)})
+        try:
+            out["perf_days"] = _performance_blocks(session)[2]
+        except Exception:
+            log.exception("[app] performance blocks failed")
+            out["perf_days"] = []
+    else:
+        raise HTTPException(status_code=404, detail="unknown segment")
+    return JSONResponse(out)
+
+
+@app.get("/api/iv-screen.json")
+async def iv_screen_json(
+    session: Session = Depends(get_db_session),
+    _: None = Depends(_auth_guard),
+    settings: Settings = Depends(get_current_settings),
+    sort: str = Query(default="ratio"),
+    limit: int = Query(default=25, ge=5, le=250),
+) -> JSONResponse:
+    """The /iv screener's latest scan, ranked, for the /app Vol tab."""
+    from app.iv_scanner import latest_scan
+    at, rows = latest_scan(session)
+    usable = [r for r in rows if not r["skipped_reason"]]
+    ranked = sorted(usable, key=lambda r: _iv_rank_key(r, sort), reverse=True)[:limit]
+    clean = [{k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items()} for r in ranked]
+    return JSONResponse({
+        "enabled": bool(state.is_iv_scanner_enabled(settings.IV_SCANNER_ENABLED)),
+        "at": at.isoformat() if hasattr(at, "isoformat") else at,
+        "scanned": len(rows), "usable": len(usable), "rows": clean})
+
+
+@app.post("/api/iv-adhoc")
+async def iv_adhoc_start(request: Request, _: None = Depends(_auth_guard)) -> JSONResponse:
+    """Same job as /control's Fetch IV form, answered in JSON instead of a redirect."""
+    from app.iv_adhoc import start_job
+    try:
+        body = await request.json()
+        job = start_job(str(body.get("symbol") or ""), days=int(body.get("days") or 30),
+                        strikes_half=int(body.get("strikes") or 5))
+    except (TypeError, ValueError) as exc:
+        return JSONResponse({"detail": str(exc)[:200] or "bad request"}, status_code=422)
+    return JSONResponse(job.public())
 
 
 @app.post("/api/ledger/reconcile")

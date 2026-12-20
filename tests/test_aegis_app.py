@@ -172,3 +172,116 @@ def test_threshold_route_is_behind_the_login_guard():
 
 def test_shell_has_the_scrip_sheet(client):
     assert 'id="scrip-sheet"' in client.get("/app").text
+
+
+# ── the rest of the classic desk, as JSON for /app ──────────────────────────
+
+def test_settings_feed_has_schedule_session_risk_and_pickers(client, cfg):
+    d = client.get("/api/app/settings").json()
+    assert d["schedule"] and {"hhmm", "label", "status", "enabled"} <= set(d["schedule"][0])
+    assert all("&" not in e["label"] for e in d["schedule"])        # plain text, no entities
+    assert d["session"]["valid"] is True and d["session"]["age_hours"] == 1.0
+    keys = {r["key"] for r in d["risk"]}
+    assert {"max_daily_loss", "max_trades_per_day", "sl_pct"} <= keys
+    sl = next(r for r in d["risk"] if r["key"] == "sl_pct")
+    assert sl["value"] == pytest.approx(cfg.SL_PREMIUM_PCT * 100)  # shown in % like the form takes
+    assert set(d["ema"]) == {"active", "allowed"} and set(d["orderflow"]) == {"active", "allowed"}
+    assert {"start", "end", "no_entry_on_expiry_day"} <= set(d["entry_window"])
+
+
+def test_schedule_html_unchanged_by_the_split(cfg):
+    from app.main import _schedule_entries, _todays_schedule
+    html, nxt = _todays_schedule(cfg)
+    entries, nxt2, _ = _schedule_entries(cfg)
+    assert nxt == nxt2
+    assert html.count("<li class=") >= len(entries)
+    for e in entries:
+        assert e["hhmm"] in html
+
+
+def test_activity_segments(client):
+    for seg in ("orders", "gtts", "closed"):
+        r = client.get(f"/api/app/activity?seg={seg}&days=7")
+        assert r.status_code == 200, seg
+        assert isinstance(r.json()["rows"], list)
+    assert "perf_days" in client.get("/api/app/activity?seg=closed&days=0").json()
+    assert client.get("/api/app/activity?seg=signals").status_code == 404
+
+
+def test_activity_lists_a_closed_trade(client):
+    import random
+    from datetime import datetime
+    import app.main as _main
+    from app.config import IST
+    from app.storage import ClosedTrade
+    sym = f"NATURALGAS26JAN{random.randint(100000, 999999)}CE"
+    with _main._SessionFactory() as s:
+        row = ClosedTrade(position_id=random.randint(10**8, 10**9), exchange="MCX", tradingsymbol=sym,
+                          entry_premium=10.0, exit_premium=12.0, pnl=2500.0, exit_reason="TARGET",
+                          dry_run=True, opened_at=datetime.now(IST), closed_at=datetime.now(IST))
+        s.add(row)
+        s.commit()
+        rid = row.id
+    try:
+        rows = client.get("/api/app/activity?seg=closed&days=1").json()["rows"]
+        assert any(r["sym"] == sym and r["pnl"] == 2500.0 and r["paper"] for r in rows)
+    finally:
+        with _main._SessionFactory() as s:
+            s.query(ClosedTrade).filter(ClosedTrade.id == rid).delete()
+            s.commit()
+
+
+def test_inbox_items_carry_their_answers(client, monkeypatch):
+    from app import inbox
+    item = inbox.PendingDecision(
+        source=inbox.HEDGE, key="h1", title="Buy NG wing", detail="drawdown",
+        approve=inbox.Decide("form", "/control/straddle-defense/hedge/decision", (("id", 7), ("ok", 1))),
+        reject=inbox.Decide("json", "/x/reject", (), True))
+    monkeypatch.setattr("app.main.inbox.collect", lambda session: [item])
+    assert "approve" not in client.get("/api/inbox").json()["items"][0]   # badge feed stays bare
+    r = client.get("/api/app/inbox")
+    assert r.headers["cache-control"] == "no-store"
+    it = r.json()["items"][0]
+    assert it["approve"] == {"kind": "form", "url": "/control/straddle-defense/hedge/decision",
+                             "fields": {"id": 7, "ok": 1}, "confirm_first": False}
+    assert it["reject"]["confirm_first"] is True and it["detail"] == "drawdown"
+
+
+def test_iv_screen_json(client):
+    d = client.get("/api/iv-screen.json").json()
+    assert {"enabled", "rows", "scanned", "usable"} <= set(d)
+
+
+def test_iv_adhoc_json_refuses_bad_symbol(client, monkeypatch):
+    import sys
+    import types
+    def boom(symbol, days, strikes_half):
+        raise ValueError("unknown symbol")
+    # app.iv_adhoc imports matplotlib at module load; the route only needs start_job
+    monkeypatch.setitem(sys.modules, "app.iv_adhoc", types.SimpleNamespace(start_job=boom))
+    r = client.post("/api/iv-adhoc", json={"symbol": "ZZZ"})
+    assert r.status_code == 422 and "unknown" in r.json()["detail"]
+
+
+def test_autopilot_carries_mode_buttons(client):
+    d = client.get("/api/app/autopilot").json()
+    rows = [s for b in d["books"] for s in b["switches"]] + d["other"]
+    by = {r["key"]: r for r in rows}
+    sil = by["silverm_fastmove"]["extras"]
+    assert sil[0]["kind"] == "cycle" and sil[0]["url"] == "/control/silverm-fastmove/mode"
+    modes = ("DISABLED", "ALERT", "AUTO")                 # state._SILVERM_FASTMOVE_MODES
+    assert sil[0]["next"] == modes[(modes.index(sil[0]["value"]) + 1) % 3]
+    gold = {e["label"]: e for e in by["goldm_hedge"]["extras"]}
+    # Tier 2 is the BUY-option fallback in goldm_delta_hedge, Tier 3 the futures one
+    assert gold["Tier 2 · BUY option"]["url"].endswith("fallback-buyopt/toggle")
+    assert gold["Tier 3 · futures"]["url"].endswith("fallback-fut/toggle")
+
+
+def test_new_app_routes_are_behind_the_login_guard():
+    paths = {"/api/app/settings", "/api/app/activity", "/api/iv-screen.json", "/api/iv-adhoc", "/api/app/inbox"}
+    seen = set()
+    for r in app.routes:
+        if getattr(r, "path", None) in paths:
+            assert _auth_guard in {d.call for d in r.dependant.dependencies}, r.path
+            seen.add(r.path)
+    assert seen == paths

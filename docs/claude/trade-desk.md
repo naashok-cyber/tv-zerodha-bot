@@ -324,7 +324,8 @@ All read-only; nothing here places an order.
 
 `GET /app` renders `templates/aegis.html` + `static/aegis.{css,js}`: four tabs
 (Now, Books, Vol, Autopilot) plus an Ask sheet and the Safety sheet. It owns **no
-decisions and no new data routes** except `GET /api/app/autopilot` (switch
+decisions**; its own read-only routes are `/api/app/settings`, `/api/app/activity`,
+`/api/app/hedges`, `/api/iv-screen.json` (see below) and `GET /api/app/autopilot` (switch
 registry rows grouped per book via `_AEGIS_BOOKS` + Guardian shadow/authority +
 the double-hedging flag). Everything else it reads from routes /control already
 uses (`/api/control/summary`, `/api/payoff/books.json`, `/api/inbox`,
@@ -359,3 +360,38 @@ action posts to an existing route (`/api/switch/{key}`,
   sticky` inside an overflowing grid mis-rendered).
 - Type scale is 17px base (34px titles, 48px hero) — 15px read small on the
   phone next to the desktop page.
+- **Vol tab IV chart** (Dec 2026): a sparkline tile per scrip doubles as the
+  selector; the selected scrip gets the desk's IV-over-time chart (SVG, same
+  EMA-slope trend colours and index-based x axis as `vol-grid.js`, 1D/3D/7D/All,
+  touch scrub) from `/commodity-agents/{scrip}/iv-history`, then the agent desk
+  verdict with a Run fresh button (`/commodity-agents/recommendations`, `POST
+  /commodity-agents/run`), the hourly heatmap, the F&O IV screener
+  (`GET /api/iv-screen.json`) and the ad-hoc IV probe (`POST /api/iv-adhoc`,
+  JSON twin of the `/control/iv-adhoc/fetch` form; polls the existing
+  `status.json` / `plot.png`).
+- **Everything else from /control lives in /app now** (Dec 2026, user ask: "bring
+  all of them"). TradingView-alert-only controls stay on the classic desk: trade
+  mode, stock mode and the Book's Signals segment. Price alerts stay there too
+  (they only send Telegram, which is not used).
+  - Now: inbox items answered in place (`GET /api/app/inbox` items carry `approve`
+    / `reject` = `inbox.Decide` as JSON; `confirm_first` does the agent two-step;
+    `/api/inbox` stays bare — every page's badge polls it),
+    six live futures tiles → a sheet with contract/roll, quote stats, ATM IV,
+    order flow and the scrip's events (add/remove via `/api/events`), working
+    limit orders with Cancel, Kite session, today's schedule.
+  - Books: ±3% move table (browser B76, today and at expiry), per-leg *Close* →
+    `/api/fair/preview` → *Place at fair* (`/api/fair/execute`), recent fair jobs
+    with Cancel, and History (Orders / GTTs / Closed + 90-day daily P&L curve)
+    from `GET /api/app/activity`. The full what-if builder stays a link to
+    `/payoff`.
+  - Autopilot: Account (Kite session, PAPER/LIVE flip through the 409-guarded
+    route, voice channel), Risk limits (`/control/risk`), Scrip selection (EMA
+    analyzer + order-flow chips). Engine cards carry the desk's extra buttons —
+    fast-move mode cycle + reset, GOLDM tier 2/3, straddle-defense mode — from
+    `_switch_extras` in the autopilot feed (`next` names the mode a tap moves to).
+  - `GET /api/app/settings` feeds schedule (`_schedule_entries`, which
+    `_todays_schedule` now renders from), session, risk fields (`_RISK_FIELDS`,
+    shown in the units the form takes: SL and sell-profit in %), pickers.
+  - `post()` uses `redirect: 'manual'`: the /control form routes answer 302 →
+    /control, which is taken as success; an expired login (303 → /login) is
+    caught by a follow-up `/api/me`.
