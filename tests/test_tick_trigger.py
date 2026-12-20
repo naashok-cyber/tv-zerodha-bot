@@ -253,16 +253,20 @@ def _html(client):
     return r.text
 
 
-@pytest.mark.parametrize("slug,label", [("ng_roll", "NG Deep-ITM Roll"),
-                                        ("ng_tick", "NG Live-Price Wake"),
-                                        ("crudeoilm_tick", "CRUDEOILM Live-Price Wake"),
-                                        ("goldm_tick", "GOLDM Live-Price Wake"),
-                                        ("silverm_tick", "SILVERM Live-Price Wake")])
+@pytest.mark.parametrize("slug,label", [("ng_roll", "NATURALGAS deep-ITM roll"),
+                                        ("ng_tick", "NATURALGAS live-price wake"),
+                                        ("crudeoilm_tick", "CRUDEOILM live-price wake"),
+                                        ("goldm_tick", "GOLDM live-price wake"),
+                                        ("silverm_tick", "SILVERM live-price wake")])
 def test_job_row_button_toggles_and_persists(client, cfg, slug, label):
+    """The row is generated from app/switches.py (key == tunable slug) and posts
+    to /api/switch/<slug>; the older /control/hedge-engine/<slug>/toggle route
+    stays for bookmarks and is what this exercises."""
     from app import hedge_tunables
 
     html = _html(client)
-    assert label in html and f"/control/hedge-engine/{slug}/toggle" in html
+    assert label in html and f"data-switch='{slug}'" in html
+    assert f"/api/switch/{slug}" in html
     assert hedge_tunables.effective(cfg, slug, "enabled") == 0
     r = client.post(f"/control/hedge-engine/{slug}/toggle", follow_redirects=False)
     assert r.status_code == 302
