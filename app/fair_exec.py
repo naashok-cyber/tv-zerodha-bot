@@ -372,10 +372,11 @@ class FairExecutor:
         from app.orders import backoff_call
         try:
             if L.order_id is None:
-                L.order_id = str(backoff_call(
-                    kite.place_order, variety="regular", exchange=L.exchange, tradingsymbol=L.sym,
+                from app import gateway
+                L.order_id = str(gateway.submit(kite, dict(
+                    variety="regular", exchange=L.exchange, tradingsymbol=L.sym,
                     transaction_type=L.side, quantity=L.qty, order_type="LIMIT", product="NRML",
-                    price=lim, tag=TAG))
+                    price=lim, tag=TAG), source="fair_exec.place"))
                 L.status, L.price = "OPEN", lim
                 job.note(f"{L.side} {L.sym} ×{L.qty} LIMIT {lim:g} (fair {L.fair:.2f}, bound {L.bound:g}) → {L.order_id}")
             elif L.price is None or abs(lim - L.price) >= L.tick / 2:
@@ -473,9 +474,11 @@ class FairExecutor:
                 job.flatten.append({"sym": L.sym, "side": side, "qty": qty, "order_id": "paper"})
                 continue
             try:
-                oid = backoff_call(kite.place_order, variety="regular", exchange=L.exchange,
-                                   tradingsymbol=L.sym, transaction_type=side, quantity=qty,
-                                   order_type="MARKET", product="NRML", market_protection=-1, tag=TAG)
+                from app import gateway
+                oid = gateway.submit(kite, dict(variety="regular", exchange=L.exchange,
+                                     tradingsymbol=L.sym, transaction_type=side, quantity=qty,
+                                     order_type="MARKET", product="NRML", market_protection=-1,
+                                     tag=TAG), source="fair_exec.flatten")
                 job.flatten.append({"sym": L.sym, "side": side, "qty": qty, "order_id": str(oid)})
             except Exception as exc:
                 job.note(f"FLATTEN FAILED for {L.sym}: {exc} — naked {L.kind} short of {excess} lot(s); act manually")

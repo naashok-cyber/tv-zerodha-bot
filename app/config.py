@@ -81,6 +81,18 @@ class Settings(BaseSettings):
     TELEGRAM_BOT_TOKEN: str = ""  # notifier is a no-op when empty
     TELEGRAM_CHAT_ID: str = ""
 
+    # ── Aegis Phase 1: ledger + order gateway (shadow) ───────────────────────
+    # Which account this process trades. Every ledger event carries it, so a
+    # second instance (the spouse's account) can share the database later
+    # without its rows mixing with this one's.
+    INSTANCE_ID: str = "A"
+    # Append-only event ledger (app/ledger.py). Shadow only: nothing reads it to
+    # trade, so turning it off changes no order the bot places.
+    LEDGER_ENABLED: bool = True
+    # The gateway notes (never blocks, in Phase 1) a second identical order from
+    # the same engine inside this window.
+    GATEWAY_DUPLICATE_WINDOW_SEC: float = 20.0
+
     # ── Risk ──────────────────────────────────────────────────────────────────
     DAILY_PROFIT_TARGET: float = 0.0   # ₹ daily profit cap; 0 = disabled; new entries blocked once hit
     CAPITAL_PER_TRADE: float = 100_000.0      # ₹ premium budget per trade

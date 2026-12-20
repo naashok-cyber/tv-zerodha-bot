@@ -41,6 +41,8 @@ CRON_SLOTS: dict[str, tuple[str, int]] = {
     "goldm_delta_hedge":     ("*", 45),
     "straddle_defense":      ("*", 50),
     "ng_fmove_hedge":        ("*", 55),
+    # orders()/positions() only — no quote calls, so off the :05-stepped grid
+    "ledger_reconcile":      ("*/15", 58),
 }
 
 
@@ -1095,6 +1097,24 @@ def make_scheduler(
             settings.SILVERM_LADDER_ACTIVE_DATE,
             settings.SILVERM_LADDER_ENABLED,
         )
+
+    # Aegis Phase 1 replay check: ledger snapshot + fills vs kite.positions().
+    # Read-only (orders()/positions(), no quotes); no-ops when LEDGER_ENABLED=false.
+    from app.ledger import run_reconcile_job
+    _lr_min, _lr_sec = CRON_SLOTS["ledger_reconcile"]
+    scheduler.add_job(
+        run_reconcile_job,
+        trigger="cron",
+        day_of_week="mon-fri",
+        hour="9-23",
+        minute=_lr_min,
+        second=_lr_sec,
+        kwargs={"settings": settings},
+        id="ledger_reconcile",
+        misfire_grace_time=120,
+        max_instances=1,
+        coalesce=True,
+    )
 
     # Registered unconditionally so the /control switch can arm the straddle
     # without a restart: the timer wakes, run_scheduled_straddle re-reads

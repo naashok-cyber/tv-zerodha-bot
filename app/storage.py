@@ -500,6 +500,37 @@ def booked_partial_pnl(position: Any) -> float:
     return float(getattr(position, "partial_booked_pnl", 0.0) or 0.0)
 
 
+class LedgerEvent(Base):
+    """Append-only record of what happened to the book (app/ledger.py).
+
+    Phase 1 of the Aegis plan: written *next to* the existing tables and JSON
+    state files, read by nothing that trades. Rows are never updated or
+    deleted. `dedupe_key` makes re-recording the same broker fact a no-op
+    (a fill seen on the socket and again in the 15-min backfill); SQLite lets
+    any number of rows carry NULL there.
+    """
+
+    __tablename__ = "ledger_events"
+    __table_args__ = (
+        UniqueConstraint("instance", "dedupe_key", name="uq_ledger_dedupe"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    instance: Mapped[str] = mapped_column(String(16), nullable=False, default="A", index=True)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    source: Mapped[str | None] = mapped_column(String(96))
+    kite_order_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    dedupe_key: Mapped[str | None] = mapped_column(String(64))
+    exchange: Mapped[str | None] = mapped_column(String(8))
+    tradingsymbol: Mapped[str | None] = mapped_column(String(64))
+    product: Mapped[str | None] = mapped_column(String(8))
+    side: Mapped[str | None] = mapped_column(String(4))
+    qty: Mapped[int | None] = mapped_column(Integer)
+    price: Mapped[float | None] = mapped_column(Float)
+    payload: Mapped[str | None] = mapped_column(Text)
+
+
 def init_db(database_url: str | None = None) -> Engine:
     """Create SQLAlchemy engine and all tables.
 

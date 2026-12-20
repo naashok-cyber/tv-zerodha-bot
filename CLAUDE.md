@@ -26,6 +26,8 @@ app/
   storage.py         — SQLAlchemy ORM models + init_db()
   orders.py          — place_entry, place_gtt_oco, modify_gtt, cancel_gtt, square_off, throttled_quote_call
   watcher.py         — OrderWatcher: WebSocket fill detection + 7s fallback poll
+  gateway.py         — the one caller of kite.place_order: attributes the engine, shadow-checks, writes the ledger
+  ledger.py          — append-only LedgerEvent log (orders, fills, snapshots) + 15-min replay-vs-Kite reconcile
   trailing.py        — Tick-driven SL trailing, 30s GTT throttle
   scheduler.py       — APScheduler jobs + _PreciseTimer; EOD squareoffs
   strike_selector.py — Delta-based strike selection with liquidity guardrails
@@ -115,6 +117,7 @@ POST /webhook → AlertPayload validation → IP + HMAC check → idempotency de
 16. **Orders outside the entry→GTT flow must carry a watcher-ignored Kite tag** (`watcher.IGNORED_TAGS`, e.g. `fairexec`). The watcher books every untagged, unwatched COMPLETE order as a GTT exit of any open bot Position on that symbol — ClosedTrade + straddle paired-leg squareoff. `FAIR_EXEC_LIVE_ENABLED` is env-only, like rule 10.
 17. **Every on/off control comes from `app/switches.py`** — the row, the annunciator pill, the Telegram text and `POST /api/switch/{key}` are all generated from one `Switch` entry. Adding a feature toggle means adding a registry entry, never a hand-written block plus a route; anything that asks "is X on?" reads the registry or a `state` getter, never `settings.X_ENABLED` directly, or the UI and the engine drift apart. `STRADDLE_DEFENSE_AUTO_EXECUTE` stays out of the registry (see rule 10). A new override key must be added to **both** `_save_overrides` and `load_overrides_from_disk` in `app/state.py` — the NG F-move toggle was read but never written, so it reset on every deploy; `tests/test_switches.py` now compares the two key sets.
 18. **PAPER/LIVE cannot be flipped against an open book** — `POST /control/paper-mode/toggle` 409s while `kite.positions()` reports any non-zero leg, and refuses just as hard when that call fails. Existing rows keep the `dry_run` they were stamped with; what the flip changes is every hedge, wing and exit placed for them from that moment.
+19. **Every Kite order goes through `app/gateway.submit`** — never call `kite.place_order` directly (only `gateway.py` may). It names the engine that sent the order and writes `ORDER_PLACED` to the ledger; a direct call is invisible to the replay check (`POST /api/ledger/reconcile`). The gateway is **shadow** in Aegis Phase 1: its estop/duplicate checks only record `would_block`, and nothing that trades reads the ledger. Ledger writes must never raise into the order path.
 
 ## Debugging quick map
 

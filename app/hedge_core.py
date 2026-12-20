@@ -475,17 +475,12 @@ def _nearby_chain_ivs(session: Any, kite: Any, spec: Any, expiry: Any, K: float,
 
 
 def _telegram_notify(settings: Any, text: str) -> None:
-    """Best-effort Telegram send. No-op if creds missing."""
-    if not settings.TELEGRAM_BOT_TOKEN or not settings.TELEGRAM_CHAT_ID:
-        return
+    """Best-effort Telegram send. No-op if creds missing; a refused send is
+    logged once and shown on the status strip (app/commodity_agents/notify.py)."""
+    from app.commodity_agents.notify import send_telegram
     try:
-        import requests
-        requests.post(
-            f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": settings.TELEGRAM_CHAT_ID, "text": text},
-            timeout=5,
-        )
-    except Exception as exc:
+        send_telegram(settings, text, html=False)
+    except Exception as exc:  # pragma: no cover - network best-effort
         log.warning("%s telegram notify failed: %s", _LOG_PREFIX, exc)
 
 

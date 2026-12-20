@@ -13,6 +13,8 @@ from kiteconnect.exceptions import InputException, NetworkException, TokenExcept
 from app.storage import Instrument
 from app.symbol_mapper import round_to_tick
 
+from app import gateway as _gateway  # noqa: E402
+
 log = logging.getLogger(__name__)
 
 _MAX_RETRIES = 3
@@ -141,7 +143,7 @@ def place_entry(
     if order_type in ("SL-M", "SL") and trigger_price is not None:
         params["trigger_price"] = float(round_to_tick(trigger_price, tick))
 
-    order_id: str = backoff_call(kite_client.place_order, **params)
+    order_id: str = _gateway.submit(kite_client, params)
     log.info(
         "Placed entry order %s: %s %s qty=%d type=%s",
         order_id, side, instrument.tradingsymbol, qty, order_type,
@@ -401,7 +403,7 @@ def square_off(
                 "market_protection": -1,
             }
 
-        order_id: str = backoff_call(kite_client.place_order, **params)
+        order_id: str = _gateway.submit(kite_client, params)
         _recent_squareoffs[symbol] = now_mono
         log.info(
             "Square-off order %s: %s %d %s %s (kite_net_qty=%d)",

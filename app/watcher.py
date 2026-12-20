@@ -291,6 +291,14 @@ class OrderWatcher:
         status = data.get("status", "")
         log.info("Order update: id=%s status=%s", order_id, status)
 
+        # Ledger first, before any filter below: the replay must see every fill
+        # on the account — manual, GTT-triggered and tagged ones included.
+        try:
+            from app import ledger
+            ledger.record_order_update(data)
+        except Exception:
+            log.exception("ledger record failed for order %s", order_id)
+
         if status != "COMPLETE":
             return
 

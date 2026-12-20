@@ -662,6 +662,25 @@ def _on_gtt_filled(event: GttFilledEvent) -> None:
             log.error("_on_gtt_filled: no Order for position %d", position.id)
             return
 
+        # Shadow check (Aegis Phase 1): a GTT exit is placed by Kite, never by
+        # the gateway. An order the gateway *did* place landing here is a bot
+        # order — a hedge buyback, typically — being booked as this position's
+        # exit, with the straddle pair squared off below. Recorded, not stopped.
+        from app import ledger as _ledger
+        _bot_src = _ledger.origin_of(event.kite_order_id)
+        if _bot_src is not None:
+            log.warning("_on_gtt_filled: order %s from %s booked as exit of %s (straddle=%s)",
+                        event.kite_order_id, _bot_src, event.tradingsymbol,
+                        entry_order.straddle_id)
+            _ledger.append("BOT_ORDER_AS_EXIT", source=_bot_src,
+                           kite_order_id=event.kite_order_id,
+                           dedupe_key=f"BOT_ORDER_AS_EXIT:{event.kite_order_id}",
+                           tradingsymbol=event.tradingsymbol, side=event.transaction_type,
+                           qty=event.fill_qty, price=event.fill_price,
+                           payload={"position_id": position.id,
+                                    "position_qty": position.quantity,
+                                    "straddle_id": entry_order.straddle_id})
+
         entry_price = Decimal(str(position.entry_premium))
         fill_price = Decimal(str(event.fill_price))
         qty = Decimal(str(event.fill_qty))
@@ -1146,8 +1165,13 @@ async def lifespan(app: FastAPI):
         engine = init_db(get_settings().DATABASE_URL)
         _SessionFactory = sessionmaker(bind=engine, expire_on_commit=False)
         _register_factory(_SessionFactory)
+        from app import ledger as _ledger
+        _ledger.configure(_SessionFactory)
         from app.trade_review import register_hook as _register_trade_review
         _register_trade_review(_SessionFactory, get_settings())
+    from app.commodity_agents.notify import token_problem as _tg_problem
+    if (_tg := _tg_problem(get_settings())):
+        log.error("[startup] telegram alerts will NOT be delivered: %s", _tg)
     from app.trailing import TrailingSlManager
     _trailing_manager = TrailingSlManager(
         session_factory=_SessionFactory,
@@ -2493,6 +2517,8 @@ def _status_strip(settings: Settings) -> tuple[str, str]:
                 f"{label} {'ON' if on else 'OFF'}</span>")
 
     n_ovr = _override_count(overrides)
+    from app.commodity_agents.notify import token_problem
+    tg_problem = token_problem(settings)
 
     strip_html = (
         "<div class='strip'>"
@@ -2505,6 +2531,8 @@ def _status_strip(settings: Settings) -> tuple[str, str]:
         + "".join(spill(_sw.strip_label(s["key"]), s["on"], s["key"])
                   for s in _sw.strip_states(settings))
         + spill("Voice", is_voice_enabled())
+        + (f"<span class='pill pr' title='{_hesc(tg_problem)}'><span class='sdot'></span>"
+           "Telegram BROKEN</span>" if tg_problem else "")
         + (f"<span class='pill pa'><span class='sdot'></span>{n_ovr} overrides</span>" if n_ovr else "")
         + "</div>"
     )
@@ -5198,6 +5226,31 @@ _ENGINE_TOGGLES = {
     "goldm_tick": "GOLDM Live-Price Wake",
     "silverm_tick": "SILVERM Live-Price Wake",
 }
+
+
+# ── Ledger (Aegis Phase 1, shadow) ───────────────────────────────────────────
+
+@app.get("/api/ledger/events")
+async def ledger_events(
+    limit: int = 100,
+    kind: str | None = None,
+    _: None = Depends(_auth_guard),
+) -> JSONResponse:
+    from app import ledger
+    kinds = tuple(k.strip().upper() for k in kind.split(",")) if kind else None
+    return JSONResponse({"events": ledger.recent(max(1, min(limit, 1000)), kinds)})
+
+
+@app.post("/api/ledger/reconcile")
+async def ledger_reconcile(_: None = Depends(_auth_guard)) -> JSONResponse:
+    """Run the replay check now: backfill, snapshot (once a day), compare."""
+    from app import ledger
+    try:
+        kite = get_session_manager().get_kite()
+        res = await asyncio.to_thread(ledger.reconcile, kite)
+    except Exception as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503)
+    return JSONResponse(res)
 
 
 @app.post("/control/hedge-engine/{slug}/toggle")
